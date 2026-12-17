@@ -1,0 +1,28 @@
+listen = "127.0.0.1:13382"
+bundle_dir = "/var/lib/rouse-control/bundles"
+max_bundle_bytes = 67108864
+
+# Non-loopback plaintext listener запрещён без явного подтверждения TLS reverse proxy.
+trusted_tls_proxy = false
+
+# Prometheus-совместимый API для fail-closed SLI gates (опционально).
+# prometheus_url = "http://127.0.0.1:9090"
+gate_staleness_secs = 60
+
+# Период фонового тика планировщика rollout и лимиты HTTP.
+tick_interval_ms = 500
+max_request_bytes = 1048576
+max_concurrent_requests = 256
+
+# NATS JetStream (KV + Object Store), доступен при сборке с фичей `control-nats`.
+# nats_url = "nats://127.0.0.1:4222"
+
+# Опциональный P2P-раздатчик опубликованных бандлов (фича `p2p`).
+# Control наблюдает за rollout-манифестами и раздаёт байты из bundle_dir по `/rouse/bundle/1`.
+# [p2p]
+# listen = "0.0.0.0:13392"
+# bootstrap_peers = []
+# distribution_group = "fleet"
+# region = "eu-1"
+# chunk_bytes = 262144
+# announce_interval_ms = 5000
