@@ -45,9 +45,20 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 Перед передачей изменений на ревью и перед сборкой релиза запускается единый скрипт:
 
 ```sh
-./scripts/verify.sh           # полный прогон (включая живые Docker/P2P-тесты)
-./scripts/verify.sh --quick   # без живых Docker/P2P/NATS-тестов
+./scripts/verify.sh                        # полный прогон (включая живые Docker/P2P-тесты)
+./scripts/verify.sh --quick                # без живых Docker/P2P/NATS-тестов
+./scripts/verify.sh --offline-security     # cargo-deny/cargo-audit по локальному кэшу advisory-db
+./scripts/verify.sh --quick --offline-security  # сочетание флагов в любом порядке
 ```
+
+По умолчанию шаги `cargo deny` и `cargo audit` работают в **fail-closed** режиме: при сбое
+скачивания свежей advisory-базы (например, из-за отсутствия сети) скрипт завершается с ненулевым
+кодом. Для офлайн-разработки предусмотрен явный флаг `--offline-security`: перед запуском
+`cargo deny --offline` и `cargo audit --no-fetch` проверяется локальный кэш `$CARGO_HOME/advisory-db`
+(должен быть git-репозиторием с последним коммитом не старше `ROUSE_MAX_ADVISORY_AGE_HOURS` часов,
+по умолчанию 24; значение должно быть целым числом > 0). При отсутствии кэша или его устаревании
+скрипт также завершается с ошибкой. Для релизной сборки рекомендуется онлайн-прогон без
+`--offline-security`.
 
 Скрипт подключает `/www/rouse/.cache/env.sh`, выставляет `CARGO_INCREMENTAL=0` и `TMPDIR` и выполняет
 шесть шагов:
@@ -76,8 +87,10 @@ produce/WAL/DLQ/commit/restart/rebalance и SASL/SCRAM проверяют гор
 - Политика зависимостей хранится в `deny.toml`: разрешён только `crates.io` index,
   неизвестные registry/git-источники запрещены, нежелательные лицензии и `yanked`-версии блокируются.
 - `cargo-deny` и `cargo-audit` установлены локально в `/www/rouse/.cache/cargo/bin` и входят в
-  `./scripts/verify.sh`. При недоступности сети скрипт автоматически повторяет проверку с локальным
-  кэшем advisory-базы (`--offline` / `--no-fetch`). При необходимости переустановки в локальный префикс:
+  `./scripts/verify.sh`. По умолчанию проверки выполняются в режиме fail-closed: при недоступности
+  сети для обновления advisory-базы скрипт падает с ошибкой. Для явного офлайн-запуска по свежему
+  локальному кэшу используйте флаг `--offline-security` (лимит возраста кэша — `ROUSE_MAX_ADVISORY_AGE_HOURS`,
+  по умолчанию 24 ч). При необходимости переустановки в локальный префикс:
 
 ```sh
 cargo install --root /www/rouse/.cache/cargo --locked cargo-deny cargo-audit
