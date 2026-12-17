@@ -1,0 +1,74 @@
+[package]
+name = "rouse-edge"
+description = "Rouse Edge 2.0: reverse-proxy перед ClickHouse с admission-лимитами и RouseStream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+otel = [
+    "rouse-telemetry/otel",
+    "rouse-agent/otel",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:tracing-opentelemetry",
+]
+
+[dependencies]
+rouse-core = { workspace = true }
+rouse-proto = { workspace = true }
+rouse-telemetry = { workspace = true }
+anyhow = "1"
+base64 = "0.22"
+bytes = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http2"] }
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+reqwest = { workspace = true }
+rustls = "0.23"
+rustls-pki-types = { version = "1.16", features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tonic = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+criterion = { workspace = true }
+lz4_flex = { workspace = true }
+proptest = { workspace = true }
+rcgen = "0.14"
+rouse-agent = { version = "1.0.0", path = "../rouse-agent" }
+rouse-codec = { workspace = true }
+rouse-store = { workspace = true }
+tempfile = { workspace = true }
+zstd = { workspace = true }
+
+[lints.cargo]
+# В крейте с lib + bin зависимости composition root используются только бинарём.
+unused_dependencies = "allow"
+
+[[bin]]
+name = "rouse-edge"
+path = "src/main.rs"
+
+[[bench]]
+name = "transport_compare"
+harness = false
