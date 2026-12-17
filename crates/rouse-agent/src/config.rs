@@ -531,12 +531,12 @@ pub struct UdpIngressConfig {
     pub udp_ack: bool,
 }
 
-fn default_udp_max_datagram_bytes() -> usize {
+pub(crate) fn default_udp_max_datagram_bytes() -> usize {
     // Консервативный лимит под типичный path MTU 1500 (без учёта IP/UDP-заголовков).
     1400
 }
 
-fn default_udp_stream() -> String {
+pub(crate) fn default_udp_stream() -> String {
     "db.events".to_owned()
 }
 
@@ -546,6 +546,13 @@ pub struct IngressConfig {
     /// Адрес gRPC ingest (`Ingest/PushBatch`). Если не задан — gRPC-сервер не поднимается.
     #[serde(default)]
     pub listen_grpc: Option<SocketAddr>,
+    /// Единый адрес приёма HTTP/1.1, gRPC (HTTP/2 prior knowledge) и UDP на одном порту.
+    ///
+    /// TCP-диспетчер распознаёт preface HTTP/2 и передаёт соединение в gRPC, иначе — в HTTP/1.1;
+    /// UDP-сокет открывается на том же [`SocketAddr`] в надёжном режиме с ACK после записи в WAL.
+    /// Несовместим с [`Self::listen_grpc`] и [`Self::udp`] и не должен пересекаться с `listen_http`.
+    #[serde(default)]
+    pub listen_unified: Option<SocketAddr>,
     /// Максимальный размер одного входящего батча в байтах.
     #[serde(default = "default_max_ingress_bytes")]
     pub max_ingress_bytes: u64,
@@ -570,6 +577,7 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             listen_grpc: None,
+            listen_unified: None,
             max_ingress_bytes: default_max_ingress_bytes(),
             max_in_flight_requests: default_max_in_flight_requests(),
             max_in_flight_body_bytes: default_max_in_flight_body_bytes(),
@@ -577,6 +585,41 @@ impl Default for IngressConfig {
             retry_after_secs: default_retry_after_secs(),
             udp: None,
         }
+    }
+}
+
+impl IngressConfig {
+    /// Проверяет совместимость сетевых слушателей до открытия сокетов.
+    ///
+    /// Единый слушатель `listen_unified` занимает один номер порта для TCP (HTTP/1.1 + gRPC)
+    /// и UDP, поэтому не может соседствовать с отдельными `listen_grpc`, `[ingress.udp]`
+    /// или пересекаться по адресу и порту с обязательным `listen_http`.
+    pub fn validate(&self, listen_http: SocketAddr) -> Result<(), ConfigError> {
+        let Some(unified) = self.listen_unified else {
+            return Ok(());
+        };
+        if self.listen_grpc.is_some() {
+            return Err(ConfigError::Parse(
+                "ingress.listen_unified нельзя сочетать с ingress.listen_grpc: выберите либо единый порт, либо отдельный gRPC-слушатель"
+                    .to_owned(),
+            ));
+        }
+        if self.udp.is_some() {
+            return Err(ConfigError::Parse(
+                "ingress.listen_unified нельзя сочетать с ingress.udp: UDP-сокет уже открывается на адресе listen_unified"
+                    .to_owned(),
+            ));
+        }
+        if unified.port() == listen_http.port()
+            && (unified.ip() == listen_http.ip()
+                || unified.ip().is_unspecified()
+                || listen_http.ip().is_unspecified())
+        {
+            return Err(ConfigError::Parse(format!(
+                "ingress.listen_unified ({unified}) конфликтует с listen_http ({listen_http}) по адресу и порту: выберите разные порты"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1213,6 +1256,11 @@ impl StartupConfig {
                 field: "ingress.listen_grpc",
             });
         }
+        if self.ingress.listen_unified != next.ingress.listen_unified {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.listen_unified",
+            });
+        }
         if self.ingress.udp != next.ingress.udp {
             return Err(ConfigError::StartupOnlyChanged {
                 field: "ingress.udp",
@@ -1654,6 +1702,85 @@ weight = 10
             src.apply_text(&changed_bytes, ConfigFormat::Toml),
             Err(ConfigError::StartupOnlyChanged {
                 field: "max_outbox_bytes"
+            })
+        ));
+        assert_eq!(store.load().generation, good.generation);
+        assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn listen_unified_rejects_conflicts_and_startup_only_reload() {
+        let http_addr: SocketAddr = "127.0.0.1:13380".parse().unwrap();
+        let unified_addr: SocketAddr = "127.0.0.1:13381".parse().unwrap();
+
+        // Валидная конфигурация: отдельный HTTP и единый порт без listen_grpc/udp.
+        let mut ingress = IngressConfig {
+            listen_unified: Some(unified_addr),
+            ..IngressConfig::default()
+        };
+        assert!(ingress.validate(http_addr).is_ok());
+
+        // Конфликт с отдельным gRPC-слушателем.
+        ingress.listen_grpc = Some("127.0.0.1:13382".parse().unwrap());
+        assert!(matches!(
+            ingress.validate(http_addr),
+            Err(ConfigError::Parse(ref msg)) if msg.contains("ingress.listen_grpc")
+        ));
+        ingress.listen_grpc = None;
+
+        // Конфликт с секцией [ingress.udp].
+        ingress.udp = Some(UdpIngressConfig {
+            listen: "127.0.0.1:13383".parse().unwrap(),
+            max_datagram_bytes: 1400,
+            default_stream: "db.events".to_owned(),
+            udp_ack: false,
+        });
+        assert!(matches!(
+            ingress.validate(http_addr),
+            Err(ConfigError::Parse(ref msg)) if msg.contains("ingress.udp")
+        ));
+        ingress.udp = None;
+
+        // Конфликт с listen_http: точное совпадение и wildcard-адрес на том же порту.
+        assert!(matches!(
+            ingress.validate(unified_addr),
+            Err(ConfigError::Parse(ref msg)) if msg.contains("listen_http")
+        ));
+        let wildcard: SocketAddr = "0.0.0.0:13381".parse().unwrap();
+        assert!(matches!(
+            ingress.validate(wildcard),
+            Err(ConfigError::Parse(ref msg)) if msg.contains("listen_http")
+        ));
+        assert!(matches!(
+            ingress.validate("127.0.0.1:13381".parse().unwrap()),
+            Err(ConfigError::Parse(ref msg)) if msg.contains("listen_http")
+        ));
+
+        // Hot-reload отклоняет изменение listen_unified как startup-only.
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let initial = format!(
+            "{}\n[ingress]\nlisten_unified = \"127.0.0.1:13381\"\n",
+            valid_toml(1)
+        );
+        let good = src.apply_text(&initial, ConfigFormat::Toml).unwrap();
+        let changed = initial
+            .replace("generation = 1", "generation = 2")
+            .replace("127.0.0.1:13381", "127.0.0.1:13384");
+        assert!(matches!(
+            src.apply_text(&changed, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.listen_unified"
+            })
+        ));
+        let added_grpc = changed.replace(
+            "listen_unified = \"127.0.0.1:13384\"",
+            "listen_unified = \"127.0.0.1:13381\"\nlisten_grpc = \"127.0.0.1:13382\"",
+        );
+        assert!(matches!(
+            src.apply_text(&added_grpc, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.listen_grpc"
             })
         ));
         assert_eq!(store.load().generation, good.generation);

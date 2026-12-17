@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Serialize;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use rouse_core::{
@@ -41,33 +41,7 @@ pub async fn serve_http(
                 let (stream, peer) = accept?;
                 let core = core.clone();
                 let conn_cancel = cancel.child_token();
-                tasks.spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |req| {
-                        let core = core.clone();
-                        async move { Ok::<_, Infallible>(handle_request(core, req).await) }
-                    });
-                    let mut builder = http1::Builder::new();
-                    builder
-                        .timer(TokioTimer::new())
-                        .max_buf_size(MAX_HEADER_BUF)
-                        .half_close(true)
-                        .keep_alive(true);
-                    let mut conn = std::pin::pin!(builder.serve_connection(io, service));
-                    tokio::select! {
-                        res = &mut conn => {
-                            if let Err(err) = res {
-                                tracing::debug!(%peer, error = %err, "HTTP ingress соединение завершено с ошибкой");
-                            }
-                        }
-                        _ = conn_cancel.cancelled() => {
-                            conn.as_mut().graceful_shutdown();
-                            if let Err(err) = conn.await {
-                                tracing::debug!(%peer, error = %err, "ошибка при graceful shutdown HTTP-соединения");
-                            }
-                        }
-                    }
-                });
+                tasks.spawn(serve_http_connection(stream, peer, core, conn_cancel));
             }
             Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(err) = res {
@@ -78,6 +52,42 @@ pub async fn serve_http(
     }
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+/// Обслуживает одно HTTP/1.1-соединение до закрытия клиентом или graceful shutdown по `cancel`.
+///
+/// Используется как в отдельном HTTP-слушателе, так и в едином диспетчере `listen_unified`.
+pub(super) async fn serve_http_connection(
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    core: IngressCore,
+    conn_cancel: CancellationToken,
+) {
+    let io = TokioIo::new(stream);
+    let service = service_fn(move |req| {
+        let core = core.clone();
+        async move { Ok::<_, Infallible>(handle_request(core, req).await) }
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .max_buf_size(MAX_HEADER_BUF)
+        .half_close(true)
+        .keep_alive(true);
+    let mut conn = std::pin::pin!(builder.serve_connection(io, service));
+    tokio::select! {
+        res = &mut conn => {
+            if let Err(err) = res {
+                tracing::debug!(%peer, error = %err, "HTTP ingress соединение завершено с ошибкой");
+            }
+        }
+        _ = conn_cancel.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            if let Err(err) = conn.await {
+                tracing::debug!(%peer, error = %err, "ошибка при graceful shutdown HTTP-соединения");
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]

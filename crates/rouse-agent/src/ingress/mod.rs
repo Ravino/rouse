@@ -4,10 +4,16 @@
 //! **строго после** durable ACK из [`Outbox`]. При переполнении WAL возвращается retryable
 //! backpressure (HTTP 429 + `Retry-After`, gRPC `RESOURCE_EXHAUSTED`). Повтор по `BatchId`
 //! идемпотентен и не создаёт вторую запись в журнале.
+//!
+//! Помимо отдельных `listen_grpc` и `[ingress.udp]`, поддерживается единый слушатель
+//! `ingress.listen_unified`: на одном `SocketAddr` поднимаются UDP-сокет (с ACK после WAL)
+//! и TCP-диспетчер, который по preface HTTP/2 направляет соединение в tonic gRPC,
+//! а иначе — в HTTP/1.1 обработчик.
 
 mod grpc;
 mod http;
 mod udp;
+mod unified;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -421,6 +427,11 @@ impl IngressCore {
         self.config.max_ingress_bytes
     }
 
+    /// Максимальное число одновременно обрабатываемых запросов.
+    pub(crate) fn max_in_flight_requests(&self) -> usize {
+        self.config.max_in_flight_requests.max(1)
+    }
+
     /// Режим долговечности ingress.
     pub fn durability(&self) -> Durability {
         self.config.durability
@@ -470,9 +481,28 @@ impl IngressServers {
         if let Some(telemetry) = telemetry {
             metrics.attach_telemetry(telemetry);
         }
+        config
+            .ingress
+            .validate(config.listen_http)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let core = IngressCore::new(outbox, snapshot_store, config.ingress.clone(), metrics);
         let tracker = TaskTracker::new();
         let udp_stats = Arc::new(UdpIngressStats::default());
+
+        // Все fallible bind выполняются до первого spawn: при ошибке открытия сокета
+        // не должно оставаться фоновых задач без handle для shutdown.
+        let unified_sockets = if let Some(unified_addr) = config.ingress.listen_unified {
+            let tcp = TcpListener::bind(unified_addr).await?;
+            let udp = tokio::net::UdpSocket::bind(unified_addr).await?;
+            Some((tcp, udp))
+        } else {
+            None
+        };
+        let grpc_listener = if let Some(grpc_addr) = config.ingress.listen_grpc {
+            Some(TcpListener::bind(grpc_addr).await?)
+        } else {
+            None
+        };
 
         let http_core = core.clone();
         let http_cancel = cancel.child_token();
@@ -482,32 +512,62 @@ impl IngressServers {
             }
         });
 
-        if let Some(grpc_addr) = config.ingress.listen_grpc {
+        if let (Some(unified_addr), Some((unified_listener, unified_udp))) =
+            (config.ingress.listen_unified, unified_sockets)
+        {
+            let unified_core = core.clone();
+            let unified_cancel = cancel.child_token();
+            tracker.spawn(async move {
+                tracing::info!(listen = %unified_addr, "unified ingress (HTTP/1.1 + gRPC + UDP) запущен");
+                if let Err(err) =
+                    unified::serve_unified(unified_listener, unified_core, unified_cancel).await
+                {
+                    tracing::error!(error = %err, "unified ingress завершился с ошибкой");
+                }
+            });
+
+            let udp_core = core.clone();
+            let udp_cancel = cancel.child_token();
+            let stats = Arc::clone(&udp_stats);
+            let udp_tracker = tracker.clone();
+            let udp_cfg = crate::config::UdpIngressConfig {
+                listen: unified_addr,
+                max_datagram_bytes: crate::config::default_udp_max_datagram_bytes(),
+                default_stream: crate::config::default_udp_stream(),
+                // На едином порту нет отдельной секции [ingress.udp]: подтверждение WAL включено.
+                udp_ack: true,
+            };
+            tracker.spawn(async move {
+                if let Err(err) = udp::serve_udp_on_socket(
+                    unified_udp,
+                    udp_cfg,
+                    udp_core,
+                    stats,
+                    udp_tracker,
+                    udp_cancel,
+                )
+                .await
+                {
+                    tracing::error!(error = %err, "unified UDP ingress завершился с ошибкой");
+                }
+            });
+        }
+
+        if let (Some(grpc_addr), Some(listener)) = (config.ingress.listen_grpc, grpc_listener) {
             let grpc_core = core.clone();
             let grpc_cancel = cancel.child_token();
-            let listener = TcpListener::bind(grpc_addr).await?;
-            let max_concurrency = config.ingress.max_in_flight_requests.max(1);
             let max_decoding_bytes =
-                usize::try_from(config.ingress.max_ingress_bytes.saturating_add(64 << 10))
-                    .unwrap_or(usize::MAX)
-                    .max(1024);
+                grpc::max_grpc_decoding_bytes(config.ingress.max_ingress_bytes);
             tracker.spawn(async move {
-                let service = IngestGrpcService::new(grpc_core);
+                tracing::info!(listen = %grpc_addr, "gRPC ingress запущен");
                 let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-                // ConcurrencyLimitLayer с load_shed отклоняет лишние запросы до декодирования
-                // тела сообщения, а max_decoding_message_size согласован с лимитом батча.
-                if let Err(err) = tonic::transport::Server::builder()
-                    .load_shed(true)
-                    .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency))
-                    .add_service(
-                        rouse_proto::v1::ingest_server::IngestServer::new(service)
-                            .max_decoding_message_size(max_decoding_bytes),
-                    )
-                    .serve_with_incoming_shutdown(
-                        incoming,
-                        async move { grpc_cancel.cancelled().await },
-                    )
-                    .await
+                if let Err(err) = grpc::serve_grpc_with_incoming(
+                    grpc_core,
+                    max_decoding_bytes,
+                    incoming,
+                    grpc_cancel,
+                )
+                .await
                 {
                     tracing::error!(error = %err, "gRPC ingress завершился с ошибкой");
                 }

@@ -94,6 +94,7 @@ async fn run() -> Result<()> {
     let config = local_source
         .load_agent_config()
         .with_context(|| format!("загрузка конфига {}", path.display()))?;
+    config.ingress.validate(config.listen_http)?;
 
     if let Some(control) = &config.control {
         control.validate()?;
@@ -318,7 +319,11 @@ async fn run_data_plane(
     )
     .await
     .context("запуск push ingress серверов")?;
-    info!(listen = %config.listen_http, "rouse-agent запущен (HTTP/gRPC/UDP push ingress + /metrics)");
+    info!(
+        listen = %config.listen_http,
+        listen_unified = ?config.ingress.listen_unified,
+        "rouse-agent запущен (HTTP/gRPC/UDP push ingress + /metrics)"
+    );
 
     let delivery_exit = async {
         #[cfg(feature = "clickhouse")]

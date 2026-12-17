@@ -52,7 +52,20 @@ pub(super) async fn serve_udp(
     tracker: TaskTracker,
     cancel: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let socket = Arc::new(UdpSocket::bind(config.listen).await?);
+    let socket = UdpSocket::bind(config.listen).await?;
+    serve_udp_on_socket(socket, config, core, stats, tracker, cancel).await
+}
+
+/// Запускает UDP ingress поверх уже открытого сокета (используется единым портом `listen_unified`).
+pub(super) async fn serve_udp_on_socket(
+    socket: UdpSocket,
+    config: UdpIngressConfig,
+    core: IngressCore,
+    stats: Arc<UdpIngressStats>,
+    tracker: TaskTracker,
+    cancel: CancellationToken,
+) -> Result<(), std::io::Error> {
+    let socket = Arc::new(socket);
     let (tx, rx) =
         mpsc::channel::<(ParsedDatagram, std::net::SocketAddr, OtelSpan)>(UDP_QUEUE_CAPACITY);
     let rx = Arc::new(tokio::sync::Mutex::new(rx));

@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use rouse_proto::v1::ingest_server::Ingest;
 use rouse_proto::v1::{PushBatchRequest, PushBatchResponse};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, metadata::MetadataValue};
 
 use rouse_store::Durability;
@@ -13,6 +15,43 @@ use super::{
     IngestError, IngressCore, ingest_error_type, record_decode_format, record_receive_batch,
     start_decode_span,
 };
+
+/// Согласует лимит декодирования gRPC-сообщения с максимальным размером батча ingress.
+pub(super) fn max_grpc_decoding_bytes(max_ingress_bytes: u64) -> usize {
+    usize::try_from(max_ingress_bytes.saturating_add(64 << 10))
+        .unwrap_or(usize::MAX)
+        .max(1024)
+}
+
+/// Запускает tonic gRPC-сервер поверх произвольного потока входящих соединений.
+///
+/// Общая точка для отдельного `listen_grpc` и gRPC-ветки единого диспетчера `listen_unified`:
+/// сохраняет `load_shed`, ограничение конкурентности и graceful shutdown по `cancel`.
+pub(super) async fn serve_grpc_with_incoming<I, IO, IE>(
+    core: IngressCore,
+    max_decoding_bytes: usize,
+    incoming: I,
+    cancel: CancellationToken,
+) -> Result<(), tonic::transport::Error>
+where
+    I: futures_util::Stream<Item = Result<IO, IE>> + Send + 'static,
+    IO: AsyncRead + AsyncWrite + tonic::transport::server::Connected + Unpin + Send + 'static,
+    IE: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let max_concurrency = core.max_in_flight_requests();
+    let service = IngestGrpcService::new(core);
+    // ConcurrencyLimitLayer с load_shed отклоняет лишние запросы до декодирования
+    // тела сообщения, а max_decoding_message_size согласован с лимитом батча.
+    tonic::transport::Server::builder()
+        .load_shed(true)
+        .layer(tower::limit::ConcurrencyLimitLayer::new(max_concurrency))
+        .add_service(
+            rouse_proto::v1::ingest_server::IngestServer::new(service)
+                .max_decoding_message_size(max_decoding_bytes),
+        )
+        .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })
+        .await
+}
 
 /// Реализация gRPC-сервиса надёжного приёма батчей поверх WAL.
 #[derive(Clone)]

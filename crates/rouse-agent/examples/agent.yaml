@@ -14,6 +14,11 @@ ingress:
   #   max_datagram_bytes: 1400
   #   default_stream: "db.events"
   #   udp_ack: false
+  # Единый мультипротокольный вход на одном порту (startup-only):
+  # TCP-диспетчер принимает HTTP/1.1 и gRPC (HTTP/2 prior knowledge), а на том же
+  # адресе открывается UDP-сокет с подтверждением ACK после записи в WAL.
+  # Нельзя сочетать с listen_grpc, udp или портом listen_http.
+  # listen_unified: "127.0.0.1:13383"
 routes:
   db.events:
     default_pool: default
