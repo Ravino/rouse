@@ -1,0 +1,661 @@
+//! Прямая доставка батчей в ClickHouse по HTTP (`FORMAT Native` / `FORMAT RowBinary`).
+//!
+//! Использует `reqwest` с rustls, `wait_end_of_query=1`, стабильный `insert_deduplication_token`
+//! из [`EgressBatch`] и новый `query_id` на каждую попытку. Классифицирует ошибки ClickHouse
+//! в [`EgressError::Backpressure`], [`EgressError::Transient`] и [`EgressError::Permanent`].
+
+use std::time::Duration;
+
+use bytes::BytesMut;
+use reqwest::header::{CONTENT_ENCODING, HeaderMap, HeaderValue};
+use rouse_codec::clickhouse::compress_body;
+use rouse_core::{Compression, DeliveryAck, PayloadFormat};
+use serde::Deserialize;
+
+use crate::egress::{Egress, EgressBatch, EgressError, EgressTarget};
+
+/// Конфигурация HTTP-подключения к ClickHouse.
+#[derive(Debug, Clone)]
+pub struct ClickHouseHttpConfig {
+    /// Базовый URL HTTP-интерфейса ClickHouse (например, `http://127.0.0.1:8123`).
+    pub url: String,
+    /// Имя пользователя.
+    pub username: String,
+    /// Пароль пользователя.
+    pub password: String,
+    /// Общий таймаут одной попытки запроса.
+    pub request_timeout: Duration,
+    /// Таймаут установления TCP/TLS-соединения.
+    pub connect_timeout: Duration,
+    /// Максимум одновременных запросов к узлу (размер пула keep-alive соединений).
+    pub max_concurrency: usize,
+    /// Максимум байт тела ошибки, читаемых в диагностическое сообщение.
+    pub max_error_body_bytes: usize,
+}
+
+impl ClickHouseHttpConfig {
+    /// Создаёт конфигурацию с безопасными значениями по умолчанию.
+    pub fn new(
+        url: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            username: username.into(),
+            password: password.into(),
+            request_timeout: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(5),
+            max_concurrency: 32,
+            max_error_body_bytes: 4096,
+        }
+    }
+}
+
+/// Сводка выполнения запроса из заголовка `X-ClickHouse-Summary`.
+///
+/// ClickHouse сериализует счётчики в этом заголовке как JSON-строки (`"written_rows":"2"`),
+/// но при тестировании/проксировании возможны и JSON-числа — принимаем оба варианта.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ClickHouseSummary {
+    /// Число прочитанных строк.
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub read_rows: u64,
+    /// Прочитанные байты.
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub read_bytes: u64,
+    /// Число записанных строк.
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub written_rows: u64,
+    /// Записанные байты.
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub written_bytes: u64,
+    /// Общее время выполнения в наносекундах.
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub elapsed_ns: u64,
+}
+
+fn deserialize_u64_flexible<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct U64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for U64Visitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("u64 или строка с u64")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<u64, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<u64, E>
+        where
+            E: serde::de::Error,
+        {
+            u64::try_from(v).map_err(|_| E::custom("отрицательное значение"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<u64, E>
+        where
+            E: serde::de::Error,
+        {
+            v.trim().parse::<u64>().map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(U64Visitor)
+}
+
+/// Клиент прямой отправки батчей в ClickHouse HTTP.
+pub struct ClickHouseHttpEgress {
+    client: reqwest::Client,
+    config: ClickHouseHttpConfig,
+    limiter: tokio::sync::Semaphore,
+}
+
+impl std::fmt::Debug for ClickHouseHttpEgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickHouseHttpEgress")
+            .field("url", &self.config.url)
+            .field("username", &self.config.username)
+            .field("max_concurrency", &self.config.max_concurrency)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClickHouseHttpEgress {
+    /// Создаёт клиента с rustls и ограничением параллелизма.
+    pub fn new(config: ClickHouseHttpConfig) -> Result<Self, EgressError> {
+        if config.max_concurrency == 0 {
+            return Err(EgressError::Config(
+                "max_concurrency должен быть больше нуля".into(),
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        let user_agent =
+            HeaderValue::from_static(concat!("rouse-agent/", env!("CARGO_PKG_VERSION")));
+        headers.insert(reqwest::header::USER_AGENT, user_agent);
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .pool_max_idle_per_host(config.max_concurrency)
+            .build()
+            .map_err(|err| EgressError::Config(format!("reqwest client: {err}")))?;
+        let limiter = tokio::sync::Semaphore::new(config.max_concurrency);
+        Ok(Self {
+            client,
+            config,
+            limiter,
+        })
+    }
+
+    /// Возвращает базовый URL узла.
+    pub fn url(&self) -> &str {
+        &self.config.url
+    }
+
+    async fn execute(
+        &self,
+        batch: &EgressBatch,
+        attempt_ctx: Option<&rouse_core::TraceContext>,
+    ) -> Result<DeliveryAck, EgressError> {
+        #[cfg(not(feature = "otel"))]
+        let _ = attempt_ctx;
+        if batch.target != EgressTarget::DirectHttp {
+            return Err(EgressError::Config(format!(
+                "ожидался DirectHttp, получен {:?}",
+                batch.target
+            )));
+        }
+        let table = format_table_name(&batch.metadata.stream)?;
+        let format = match batch.metadata.format {
+            PayloadFormat::Native => "Native",
+            PayloadFormat::RowBinary => "RowBinary",
+            PayloadFormat::ArrowIpc => {
+                return Err(EgressError::Config(
+                    "ArrowIpc должен быть закодирован в Native/RowBinary до вызова Egress".into(),
+                ));
+            }
+            other => {
+                return Err(EgressError::Config(format!(
+                    "неподдерживаемый формат payload {other:?}"
+                )));
+            }
+        };
+        // ClickHouse принимает insert_deduplication_token только в AST SETTINGS запроса INSERT,
+        // URL-параметр с таким именем игнорируется сервером (проверено на CH 25.8).
+        let escaped_token = batch.dedup_token.replace('\\', "\\\\").replace('\'', "\\'");
+        let query = format!(
+            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
+        );
+
+        let (body, content_encoding) = match batch.metadata.compression {
+            Compression::None => (batch.payload.clone(), None),
+            compression => {
+                let mut compressed = BytesMut::with_capacity(batch.payload.len() / 2 + 64);
+                compress_body(&batch.payload, compression, &mut compressed).map_err(|err| {
+                    EgressError::Config(format!("не удалось сжать тело запроса: {err}"))
+                })?;
+                let enc = match compression {
+                    Compression::Zstd { .. } => "zstd",
+                    Compression::Lz4 => "lz4",
+                    Compression::None => unreachable!(),
+                };
+                (compressed.freeze(), Some(enc))
+            }
+        };
+
+        let base_request = self
+            .client
+            .post(self.config.url.as_str())
+            .basic_auth(&self.config.username, Some(&self.config.password))
+            .query(&[
+                ("query", query.as_str()),
+                ("wait_end_of_query", "1"),
+                ("async_insert", "0"),
+                ("query_id", batch.query_id.as_str()),
+            ]);
+        // Только sampled attempt получает `log_comment` для поиска в `system.query_log`;
+        // unsampled span не экспортируется и не меняет HTTP-параметры ClickHouse.
+        #[cfg(feature = "otel")]
+        let request = {
+            let mut req = base_request;
+            if let Some(ctx) = attempt_ctx
+                && ctx.is_sampled()
+            {
+                let comment = format_trace_log_comment(ctx);
+                req = req.query(&[("log_comment", comment.as_str())]);
+            }
+            req
+        };
+        #[cfg(not(feature = "otel"))]
+        let request = base_request;
+        let response = request
+            .headers({
+                let mut headers = HeaderMap::new();
+                if let Some(enc) = content_encoding {
+                    headers.insert(CONTENT_ENCODING, HeaderValue::from_static(enc));
+                }
+                #[cfg(feature = "otel")]
+                if let Some(ctx) = attempt_ctx {
+                    rouse_telemetry::otel::inject_into_headers(&mut headers, ctx);
+                }
+                headers
+            })
+            .body(body)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+
+        let status = response.status();
+        let summary = response
+            .headers()
+            .get("X-ClickHouse-Summary")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| serde_json::from_str::<ClickHouseSummary>(raw).ok());
+        let exception_code = response
+            .headers()
+            .get("X-ClickHouse-Exception-Code")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<u32>().ok());
+
+        if status.is_success() {
+            let rows_written = summary
+                .as_ref()
+                .map_or(batch.metadata.row_count, |s| s.written_rows);
+            let mut ack = DeliveryAck::delivered(batch.metadata.batch_id, rows_written);
+            ack.message = summary
+                .map(|s| format!("elapsed_ns={}", s.elapsed_ns))
+                .unwrap_or_default();
+            return Ok(ack);
+        }
+
+        let code = exception_code.or_else(|| extract_exception_code_from_url_hint(status.as_u16()));
+        let body_text = read_bounded_body(response, self.config.max_error_body_bytes).await;
+        let code = code.or_else(|| parse_code_from_message(&body_text));
+        let message = sanitize_error_body(&body_text, self.config.max_error_body_bytes);
+        Err(classify_clickhouse_error(status.as_u16(), code, message))
+    }
+}
+
+impl Egress for ClickHouseHttpEgress {
+    async fn send(&self, batch: EgressBatch) -> Result<DeliveryAck, EgressError> {
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|_| EgressError::Cancelled)?;
+        #[cfg(feature = "otel")]
+        let span = rouse_telemetry::otel_span!(
+            rouse_telemetry::OtelSpanKind::Client,
+            "rouse.ch_insert_attempt",
+            batch.trace_context()
+        );
+        #[cfg(feature = "otel")]
+        if span.is_active() {
+            span.set_str("db.system", "clickhouse");
+            span.set_str("db.operation.name", "INSERT");
+            span.set_str("rouse.target", "direct_http");
+            span.set_u64("rouse.attempt", u64::from(batch.attempt));
+            span.set_str("ch.query_id", &batch.query_id);
+            if let Some(pool) = batch.trace_pool() {
+                span.set_str("rouse.pool", pool);
+            }
+        }
+        #[cfg(feature = "otel")]
+        let attempt_ctx = span.context();
+        #[cfg(not(feature = "otel"))]
+        let attempt_ctx: Option<rouse_core::TraceContext> = None;
+
+        let result = self.execute(&batch, attempt_ctx.as_ref()).await;
+        #[cfg(feature = "otel")]
+        if let Err(err) = &result {
+            span.set_error(err.error_type());
+        }
+        result
+    }
+}
+
+/// Форматирует `rouse_trace=<32 lowercase hex>;rouse_span=<16 lowercase hex>`.
+#[cfg(feature = "otel")]
+fn format_trace_log_comment(ctx: &rouse_core::TraceContext) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(72);
+    let _ = write!(
+        out,
+        "rouse_trace={:032x};rouse_span={:016x}",
+        u128::from_be_bytes(ctx.trace_id()),
+        u64::from_be_bytes(ctx.span_id())
+    );
+    out
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> EgressError {
+    if err.is_timeout() || err.is_connect() || err.is_request() {
+        EgressError::Transient(format!("http: {err}"))
+    } else if err.is_body() || err.is_decode() {
+        EgressError::Transient(format!("http body: {err}"))
+    } else {
+        EgressError::Transient(format!("http: {err}"))
+    }
+}
+
+fn format_table_name(stream: &str) -> Result<String, EgressError> {
+    let base = stream.rsplit_once('@').map_or(stream, |(base, _)| base);
+    let parts: Vec<&str> = base.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err(EgressError::Config(format!(
+            "некорректное имя потока {stream:?}; ожидалось db.table или table"
+        )));
+    }
+    if base.contains([';', '-', '/', '*', '\0']) || base.contains("--") {
+        return Err(EgressError::Config(format!(
+            "недопустимые символы в имени потока {stream:?}"
+        )));
+    }
+    let quoted: Vec<String> = parts
+        .iter()
+        .map(|part| format!("`{}`", part.replace('`', "``")))
+        .collect();
+    Ok(quoted.join("."))
+}
+
+async fn read_bounded_body(response: reqwest::Response, max_bytes: usize) -> String {
+    use futures_util::StreamExt;
+
+    let limit = max_bytes.min(64 * 1024);
+    let mut stream = response.bytes_stream();
+    let mut buf = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                let remaining = limit.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn sanitize_error_body(raw: &str, max_bytes: usize) -> String {
+    let truncated: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .take(max_bytes)
+        .collect();
+    truncated.trim().to_owned()
+}
+
+fn extract_exception_code_from_url_hint(_status: u16) -> Option<u32> {
+    None
+}
+
+fn parse_code_from_message(message: &str) -> Option<u32> {
+    let start = message.find("Code:")?;
+    let rest = message[start + 5..].trim_start();
+    let digits: usize = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
+
+/// Классифицирует ошибку ClickHouse по HTTP-статусу и коду исключения (ADR-0003, раздел 2).
+///
+/// Известный код исключения имеет приоритет над HTTP-статусом и текстом тела:
+/// 159 (`TIMEOUT_EXCEEDED`) всегда retryable, 242 (`TABLE_IS_READ_ONLY`) — permanent,
+/// 252 (`TOO_MANY_PARTS`) — backpressure.
+pub fn classify_clickhouse_error(
+    http_status: u16,
+    code: Option<u32>,
+    message: String,
+) -> EgressError {
+    if code == Some(159) {
+        return EgressError::Transient(format!(
+            "CH timeout http={http_status} code=159: {message}"
+        ));
+    }
+    let permanent_code = matches!(
+        code,
+        Some(
+            6 | 16
+                | 20
+                | 21
+                | 27
+                | 33
+                | 36
+                | 50
+                | 53
+                | 55
+                | 60
+                | 62
+                | 70
+                | 73
+                | 81
+                | 82
+                | 100
+                | 107
+                | 117
+                | 242
+        )
+    );
+    let backpressure_code = matches!(code, Some(202 | 203 | 241 | 252));
+    let backpressure_msg = message.contains("Too many simultaneous queries")
+        || message.contains("Memory limit exceeded")
+        || message.contains("Too many parts");
+
+    if backpressure_code || backpressure_msg {
+        return EgressError::Backpressure {
+            retry_after: Duration::from_millis(250),
+            reason: format!("CH http={http_status} code={code:?}: {message}"),
+        };
+    }
+    if permanent_code {
+        return EgressError::Permanent {
+            http_status: Some(http_status),
+            code,
+            message,
+        };
+    }
+    if http_status == 429 {
+        return EgressError::Backpressure {
+            retry_after: Duration::from_millis(250),
+            reason: format!("CH http={http_status} code={code:?}: {message}"),
+        };
+    }
+    if (400..500).contains(&http_status) {
+        return EgressError::Permanent {
+            http_status: Some(http_status),
+            code,
+            message,
+        };
+    }
+    EgressError::Transient(format!("CH http={http_status} code={code:?}: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use rouse_core::{BatchId, BundleHash, Compression, Generation, RouteTarget, SchemaId};
+
+    fn meta(format: PayloadFormat, compression: Compression) -> rouse_core::BatchMetadata {
+        rouse_core::BatchMetadata {
+            batch_id: BatchId::new(),
+            bundle_hash: BundleHash::ZERO,
+            schema_id: SchemaId(1),
+            schema_generation: Generation::INITIAL,
+            route_generation: Generation::INITIAL,
+            stream: "db.events".to_owned(),
+            target: RouteTarget::DefaultPool,
+            format,
+            compression,
+            row_count: 2,
+            uncompressed_bytes: 16,
+            created_at_unix_ms: 1,
+            pinned_route: None,
+        }
+    }
+
+    #[test]
+    fn table_name_is_quoted_and_validated() {
+        assert_eq!(format_table_name("db.events").unwrap(), "`db`.`events`");
+        assert_eq!(format_table_name("events@2").unwrap(), "`events`");
+        assert!(format_table_name("db.t; DROP TABLE x").is_err());
+        assert!(format_table_name("db.").is_err());
+        assert!(format_table_name("a.b.c").is_err());
+    }
+
+    #[test]
+    fn clickhouse_error_taxonomy() {
+        assert!(classify_clickhouse_error(429, Some(202), "too many".into()).is_retryable());
+        assert!(matches!(
+            classify_clickhouse_error(500, Some(241), "memory".into()),
+            EgressError::Backpressure { .. }
+        ));
+        assert!(matches!(
+            classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into()),
+            EgressError::Permanent { .. }
+        ));
+        assert!(matches!(
+            classify_clickhouse_error(400, Some(16), "no such column".into()),
+            EgressError::Permanent { .. }
+        ));
+        assert!(matches!(
+            classify_clickhouse_error(503, None, "unavailable".into()),
+            EgressError::Transient(_)
+        ));
+        // 159 TIMEOUT_EXCEEDED — retryable независимо от HTTP-статуса и текста.
+        for status in [400, 404, 429, 500, 503] {
+            assert!(
+                matches!(
+                    classify_clickhouse_error(status, Some(159), "Timeout exceeded".into()),
+                    EgressError::Transient(_)
+                ),
+                "код 159 при HTTP {status} должен быть Transient"
+            );
+        }
+        // 242 TABLE_IS_READ_ONLY — permanent, а не backpressure.
+        for status in [400, 500, 503, 429] {
+            assert!(
+                matches!(
+                    classify_clickhouse_error(
+                        status,
+                        Some(242),
+                        "Table is in readonly mode".into()
+                    ),
+                    EgressError::Permanent {
+                        code: Some(242),
+                        ..
+                    }
+                ),
+                "код 242 при HTTP {status} должен быть Permanent"
+            );
+        }
+        // 252 TOO_MANY_PARTS — backpressure.
+        for status in [400, 500, 503] {
+            assert!(
+                matches!(
+                    classify_clickhouse_error(
+                        status,
+                        Some(252),
+                        "Code: 252. Too many parts".into()
+                    ),
+                    EgressError::Backpressure { .. }
+                ),
+                "код 252 при HTTP {status} должен быть Backpressure"
+            );
+        }
+        let summary: ClickHouseSummary = serde_json::from_str(
+            r#"{"read_rows":"0","read_bytes":"0","written_rows":"2","written_bytes":"16","result_rows":"0","result_bytes":"0","elapsed_ns":"123456789"}"#,
+        )
+        .unwrap();
+        assert_eq!(summary.written_rows, 2);
+        assert_eq!(summary.elapsed_ns, 123456789);
+        let summary_num: ClickHouseSummary =
+            serde_json::from_str(r#"{"written_rows":3,"elapsed_ns":42}"#).unwrap();
+        assert_eq!(summary_num.written_rows, 3);
+        assert_eq!(summary_num.elapsed_ns, 42);
+        assert_eq!(
+            parse_code_from_message("Code: 60. DB::Exception: x"),
+            Some(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_compresses_payload_and_sets_dedup_params() {
+        use std::io::Read;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (header_end, _) = req.split_once("\r\n\r\n").unwrap();
+            let content_len: usize = header_end
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let body_start = header_end.len() + 4;
+            let mut full = buf[..n].to_vec();
+            while full.len() < body_start + content_len {
+                let m = sock.read(&mut buf).await.unwrap();
+                full.extend_from_slice(&buf[..m]);
+            }
+            let body = &full[body_start..body_start + content_len];
+            let mut decoder = lz4_flex::frame::FrameDecoder::new(body);
+            let mut decoded = Vec::new();
+            decoder.read_to_end(&mut decoded).unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nX-ClickHouse-Summary: {\"read_rows\":\"0\",\"read_bytes\":\"0\",\"written_rows\":\"2\",\"written_bytes\":\"16\",\"result_rows\":\"0\",\"result_bytes\":\"0\",\"elapsed_ns\":\"1000\"}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            (req, decoded)
+        });
+
+        let egress = ClickHouseHttpEgress::new(ClickHouseHttpConfig::new(
+            format!("http://{addr}"),
+            "default",
+            "",
+        ))
+        .unwrap();
+        let batch = EgressBatch::new(
+            meta(PayloadFormat::RowBinary, Compression::Lz4),
+            Bytes::from_static(b"0123456789abcdef"),
+            0,
+            EgressTarget::DirectHttp,
+        );
+        let expected_dedup = batch.dedup_token.clone();
+        let ack = egress.send(batch).await.unwrap();
+        assert_eq!(ack.rows_written, 2);
+        assert_eq!(ack.message, "elapsed_ns=1000");
+        let (req, decoded) = server.await.unwrap();
+        assert!(req.contains("wait_end_of_query=1"));
+        assert!(req.contains("async_insert=0"));
+        assert!(req.to_lowercase().contains("insert_deduplication_token"));
+        assert!(req.contains(&expected_dedup));
+        assert!(req.contains("query_id="));
+        assert!(req.to_lowercase().contains("content-encoding: lz4"));
+        assert_eq!(decoded, b"0123456789abcdef");
+    }
+}
