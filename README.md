@@ -1,6 +1,6 @@
 # Rouse
 
-Rouse — самостоятельный open-source прокси/батчер записи в ClickHouse на Rust (версия `1.0.0`).
+Rouse — самостоятельный open-source прокси/батчер записи в ClickHouse на Rust (версия `1.1.0`).
 Принимает батчи по HTTP, gRPC и UDP, читает потоки из Kafka, надёжно буферизует их в WAL на диске
 и доставляет пачками в ClickHouse напрямую или через reverse-proxy `rouse-edge`.
 
@@ -529,7 +529,7 @@ let engine = KafkaPullEngine::from_snapshot(
 
 ## Статус проекта
 
-Текущая версия — **1.0.0**. Все девять крейтов workspace реализованы, обязательный гейт
+Текущая версия — **1.1.0**. Все девять крейтов workspace реализованы, обязательный гейт
 (`./scripts/verify.sh`) проходит `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny` и `cargo audit`.
 
 Реализованные возможности Rouse 2.0:

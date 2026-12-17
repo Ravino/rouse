@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-agent"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4273,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-codec"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "apache-avro",
  "arrow-array",
@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-control"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -4332,7 +4332,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -4347,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-edge"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-p2p"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-proto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-store"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4452,7 +4452,7 @@ dependencies = [
 
 [[package]]
 name = "rouse-telemetry"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytes",
  "http",
