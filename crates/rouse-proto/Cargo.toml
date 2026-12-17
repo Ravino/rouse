@@ -1,0 +1,23 @@
+[package]
+name = "rouse-proto"
+description = "Семантические wire-контракты Rouse 2.0 (protobuf/tonic baseline для RouseEdge)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true }
+rouse-core = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
