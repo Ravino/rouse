@@ -1,0 +1,59 @@
+[package]
+name = "rouse-codec"
+description = "Контракты декодирования схем, колоночных батчей и трансформаций Rouse 2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema"]
+schemas = ["dep:apache-avro", "dep:jsonschema", "dep:prost-reflect", "dep:prost-types", "dep:protox", "dep:time"]
+clickhouse = ["arrow", "dep:lz4_flex", "dep:zstd"]
+vrl = ["dep:vrl"]
+
+[dependencies]
+rouse-core = { workspace = true }
+apache-avro = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+bytes = { workspace = true }
+jsonschema = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
+prost-reflect = { workspace = true, optional = true }
+prost-types = { workspace = true, optional = true }
+protox = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, optional = true }
+vrl = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+apache-avro = { workspace = true }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-schema = { workspace = true }
+bytes = { workspace = true }
+criterion = { workspace = true }
+flatbuffers = "25.12.19"
+lz4_flex = { workspace = true }
+proptest = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tokio = { workspace = true }
+zstd = { workspace = true }
+
+[lints.cargo]
+# Опциональная `time` включается фичей `schemas`, но нужна только коду `arrow.rs`
+# при одновременно активных фичах `arrow` + `schemas`.
+unused_dependencies = "allow"
+
+[[bench]]
+name = "clickhouse_encode"
+harness = false
+required-features = ["clickhouse"]
