@@ -1,0 +1,43 @@
+[package]
+name = "rouse-telemetry"
+description = "Общие примитивы, Prometheus text encoder, реестр коллекторов и опциональная OpenTelemetry-трассировка Rouse 2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+otel = [
+    "dep:bytes",
+    "dep:http",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tokio",
+    "dep:tonic",
+    "dep:tracing",
+    "dep:tracing-opentelemetry",
+    "dep:tracing-subscriber",
+]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+rouse-core = { workspace = true }
+rustix = { workspace = true, features = ["param"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+tonic = { workspace = true, features = ["tls-aws-lc"], optional = true }
+tracing = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+url = { workspace = true }
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+toml = { workspace = true }
