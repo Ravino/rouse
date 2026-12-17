@@ -1,0 +1,713 @@
+//! Интеграционные тесты reliable push ingress: HTTP, gRPC и UDP поверх реального `WalOutbox`.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use rouse_agent::ingress::{IngressMetrics, IngressServers};
+use rouse_agent::{AgentConfig, IngressConfig, UdpIngressConfig};
+use rouse_core::{
+    BatchId, BundleHash, Compression, Generation, PoolConfig, ReplicaConfig, RouteTarget,
+    RuntimeSnapshot, SchemaId, SchemaSnapshot, ShardPolicy, SnapshotStore, StreamRoute,
+};
+use rouse_proto::v1::ingest_client::IngestClient;
+use rouse_proto::v1::{
+    BatchMetadata as WireMetadata, Compression as WireCompression, PayloadFormat as WireFormat,
+    PushBatchRequest,
+};
+use rouse_store::{Durability, Outbox, OutboxCursor, ReadLimits, WalConfig, WalOutbox};
+use tempfile::TempDir;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio_util::sync::CancellationToken;
+
+fn test_snapshot() -> RuntimeSnapshot {
+    let mut pools = BTreeMap::new();
+    pools.insert(
+        "default".to_owned(),
+        PoolConfig {
+            replicas: vec![ReplicaConfig {
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                weight: 1,
+            }],
+            compression: Compression::None,
+            max_in_flight: 4,
+        },
+    );
+    let mut shards = BTreeMap::new();
+    shards.insert(2, "default".to_owned());
+    let route = StreamRoute {
+        default_pool: "default".to_owned(),
+        policy: ShardPolicy::Explicit,
+        shards,
+        pools,
+    };
+    let mut streams = BTreeMap::new();
+    streams.insert("db.events".to_owned(), route);
+    let mut snap = RuntimeSnapshot {
+        generation: Generation(7),
+        bundle_hash: BundleHash::ZERO,
+        routes: rouse_core::RouteSnapshot {
+            generation: Generation(7),
+            streams,
+        },
+        schemas: SchemaSnapshot {
+            generation: Generation(3),
+            schemas: BTreeMap::new(),
+        },
+        transforms: Vec::new(),
+        created_at_unix_ms: 1_800_000_000_000,
+    };
+    snap.bundle_hash = snap.compute_bundle_hash().unwrap();
+    snap
+}
+
+struct TestHarness {
+    _dir: TempDir,
+    http_addr: SocketAddr,
+    grpc_addr: Option<SocketAddr>,
+    servers: Option<IngressServers>,
+    wal: Option<WalOutbox>,
+    outbox_dir: std::path::PathBuf,
+    cancel: CancellationToken,
+}
+
+impl TestHarness {
+    async fn start(max_wal_bytes: u64, udp: Option<UdpIngressConfig>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let mut snap = test_snapshot();
+        snap.bundle_hash = snap.compute_bundle_hash().unwrap();
+        store.activate(None, snap).unwrap();
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+
+        let wal = WalOutbox::open(WalConfig {
+            dir: dir.path().to_owned(),
+            max_wal_bytes,
+            max_frame_bytes: max_wal_bytes.min(8 << 20),
+            max_segment_bytes: 64 << 20,
+            group_sync_delay: Duration::from_millis(1),
+            ..WalConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let config = AgentConfig {
+            generation: 7,
+            listen_http: http_addr,
+            outbox_dir: dir.path().to_owned(),
+            max_outbox_bytes: max_wal_bytes,
+            ingress: IngressConfig {
+                listen_grpc: Some(grpc_addr),
+                max_ingress_bytes: 4 << 20,
+                durability: Durability::GroupSync,
+                retry_after_secs: 1,
+                udp: udp.clone(),
+                ..IngressConfig::default()
+            },
+            routes: test_snapshot().routes.streams,
+            schemas: BTreeMap::new(),
+            transforms: Vec::new(),
+            control: None,
+            kafka_pull: Vec::new(),
+            p2p: None,
+            otel: None,
+        };
+
+        // Передаём уже связанный gRPC-слушатель через свободный порт ОС.
+        drop(grpc_listener);
+        let cancel = CancellationToken::new();
+        let servers = IngressServers::start(
+            http_listener,
+            &config,
+            store,
+            wal.clone(),
+            Arc::new(IngressMetrics::default()),
+            cancel.child_token(),
+        )
+        .await
+        .unwrap();
+
+        // Даём gRPC/UDP слушателям время занять сокет.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        Self {
+            outbox_dir: dir.path().to_owned(),
+            _dir: dir,
+            http_addr,
+            grpc_addr: Some(grpc_addr),
+            servers: Some(servers),
+            wal: Some(wal),
+            cancel,
+        }
+    }
+
+    async fn reopen_outbox(&mut self) -> WalOutbox {
+        // Сначала останавливаем ingress и исходный WAL, снимая OS-блокировку каталога.
+        self.cancel.cancel();
+        if let Some(servers) = self.servers.take() {
+            servers.shutdown().await;
+        }
+        if let Some(wal) = self.wal.take() {
+            wal.shutdown().await.unwrap();
+        }
+        WalOutbox::open(WalConfig {
+            dir: self.outbox_dir.clone(),
+            max_wal_bytes: 1 << 20,
+            max_frame_bytes: 1 << 20,
+            max_segment_bytes: 64 << 20,
+            group_sync_delay: Duration::from_millis(1),
+            ..WalConfig::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(servers) = self.servers.take() {
+            servers.shutdown().await;
+        }
+    }
+}
+
+async fn http_post(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, Vec<(String, String)>, Bytes) {
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder().method(Method::POST).uri(path);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let hdrs: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_owned()))
+        .collect();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, hdrs, bytes)
+}
+
+#[tokio::test]
+async fn http_ingest_acks_after_wal_recovers_and_deduplicates() {
+    let mut harness = TestHarness::start(1 << 20, None).await;
+    let batch_id = BatchId::new();
+    let batch_hex = batch_id.to_string();
+    let headers = [
+        ("x-rouse-table", "db.events@2"),
+        ("x-rouse-schema-id", "42"),
+        ("x-rouse-batch-id", batch_hex.as_str()),
+        ("x-rouse-format", "raw"),
+        ("content-type", "application/octet-stream"),
+    ];
+    let (status, _, body) =
+        http_post(harness.http_addr, "/v1/batches", &headers, b"hello-wal").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["batch_id"], batch_hex);
+    assert_eq!(json["sequence"], 1);
+    assert_eq!(json["deduplicated"], false);
+
+    // Дубликат по X-Rouse-Batch-Id не пишется дважды, а возвращает исходный sequence.
+    let (dup_status, dup_hdrs, dup_body) =
+        http_post(harness.http_addr, "/write", &headers, b"hello-wal").await;
+    assert_eq!(dup_status, StatusCode::ACCEPTED);
+    assert!(
+        dup_hdrs
+            .iter()
+            .any(|(k, v)| k == "x-rouse-deduplicated" && v == "true")
+    );
+    let dup_json: serde_json::Value = serde_json::from_slice(&dup_body).unwrap();
+    assert_eq!(dup_json["sequence"], 1);
+    assert_eq!(dup_json["deduplicated"], true);
+
+    // Невалидный запрос (неизвестный шард) отклоняется до ACK.
+    let (bad_status, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events@99")],
+        b"data",
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+    // Сжатие без включённой фичи отклоняется явно.
+    let (enc_status, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events"), ("content-encoding", "zstd")],
+        b"compressed",
+    )
+    .await;
+    assert_eq!(enc_status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Рестарт WAL: принятый батч восстанавливается и доступен по курсору.
+    let wal = harness.reopen_outbox().await;
+    let entries = wal
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].metadata.batch_id, batch_id);
+    assert_eq!(entries[0].metadata.target, RouteTarget::Shard(2));
+    assert_eq!(entries[0].metadata.schema_id, SchemaId(42));
+    assert_eq!(entries[0].metadata.bundle_hash, test_snapshot().bundle_hash);
+    assert_eq!(entries[0].payload, Bytes::from_static(b"hello-wal"));
+    wal.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_ingest_returns_429_with_retry_after_on_wal_overflow() {
+    let harness = TestHarness::start(2048, None).await;
+    let (s1, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events")],
+        &[b'a'; 1200],
+    )
+    .await;
+    assert_eq!(s1, StatusCode::ACCEPTED);
+    let (s2, hdrs, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events")],
+        &[b'b'; 1200],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.iter().any(|(k, v)| k == "retry-after" && v == "1"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_ingest_acks_after_wal_recovers_and_reports_resource_exhausted() {
+    let mut harness = TestHarness::start(2500, None).await;
+    let mut client = IngestClient::connect(format!("http://{}", harness.grpc_addr.unwrap()))
+        .await
+        .unwrap();
+    let batch_id = BatchId::new();
+    let request = PushBatchRequest {
+        metadata: Some(WireMetadata {
+            batch_id: batch_id.as_bytes().to_vec(),
+            bundle_hash: vec![0u8; 32],
+            schema_id: 11,
+            schema_generation: 0,
+            route_generation: 0,
+            stream: "db.events".to_owned(),
+            logical_shard: 0,
+            has_explicit_shard: false,
+            format: WireFormat::ArrowIpc as i32,
+            compression: WireCompression::None as i32,
+            compression_level: 0,
+            row_count: 4,
+            uncompressed_bytes: 1500,
+            created_at_unix_ms: 0,
+            dedup_token: String::new(),
+        }),
+        payload: vec![7u8; 1500],
+        dedup_key: String::new(),
+    };
+    let resp = client
+        .push_batch(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.batch_id, batch_id.as_bytes());
+    assert_eq!(resp.sequence, 1);
+    assert!(!resp.deduplicated);
+
+    // Повторная отправка того же батча идемпотентна.
+    let dup = client
+        .push_batch(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(dup.deduplicated);
+    assert_eq!(dup.sequence, 1);
+
+    // Переполнение WAL -> RESOURCE_EXHAUSTED.
+    let mut overflow = request.clone();
+    overflow.metadata.as_mut().unwrap().batch_id = BatchId::new().as_bytes().to_vec();
+    let err = client.push_batch(overflow).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+    // Невалидные метаданные -> INVALID_ARGUMENT.
+    let mut invalid = request;
+    invalid.metadata.as_mut().unwrap().batch_id = vec![1, 2, 3];
+    let err = client.push_batch(invalid).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let wal = harness.reopen_outbox().await;
+    let entries = wal
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].metadata.batch_id, batch_id);
+    assert_eq!(entries[0].payload.len(), 1500);
+    wal.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_ingest_drops_oversized_and_acks_only_after_wal() {
+    let udp_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_socket.local_addr().unwrap();
+    drop(udp_socket);
+    let mut harness = TestHarness::start(
+        1 << 20,
+        Some(UdpIngressConfig {
+            listen: udp_addr,
+            max_datagram_bytes: 256,
+            default_stream: "db.events".to_owned(),
+            udp_ack: true,
+        }),
+    )
+    .await;
+    let servers = harness.servers.as_ref().unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(udp_addr).await.unwrap();
+
+    // Oversized датаграмма отбрасывается без ACK и без записи.
+    client.send(&[b'x'; 512]).await.unwrap();
+    let mut buf = [0u8; 64];
+    let oversized_ack =
+        tokio::time::timeout(Duration::from_millis(150), client.recv(&mut buf)).await;
+    assert!(oversized_ack.is_err(), "oversized не должен подтверждаться");
+
+    // Валидная датаграмма с конвертом RU1.
+    let batch_id = BatchId::new();
+    let mut datagram = Vec::new();
+    datagram.extend_from_slice(b"RU1");
+    datagram.extend_from_slice(&(9u16).to_le_bytes());
+    datagram.extend_from_slice(b"db.events");
+    datagram.push(1);
+    datagram.extend_from_slice(batch_id.as_bytes());
+    datagram.extend_from_slice(b"udp-payload");
+    client.send(&datagram).await.unwrap();
+
+    let mut ack_buf = [0u8; 64];
+    let n = client.recv(&mut ack_buf).await.unwrap();
+    assert_eq!(n, 29);
+    assert_eq!(&ack_buf[0..4], b"RUA1");
+    assert_eq!(&ack_buf[4..20], batch_id.as_bytes());
+    assert_eq!(ack_buf[20], 1, "статус успешной записи в WAL");
+    assert_eq!(u64::from_le_bytes(ack_buf[21..29].try_into().unwrap()), 1);
+
+    assert_eq!(
+        servers
+            .udp_stats
+            .dropped_oversized_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        servers
+            .udp_stats
+            .ack_sent_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    let wal = harness.reopen_outbox().await;
+    let entries = wal
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].metadata.batch_id, batch_id);
+    assert_eq!(entries[0].payload, Bytes::from_static(b"udp-payload"));
+    wal.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_ingest_enforces_concurrency_budget_before_reading_body() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SnapshotStore::default());
+    store.activate(None, test_snapshot()).unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let wal = WalOutbox::open(WalConfig {
+        dir: dir.path().to_owned(),
+        max_wal_bytes: 1 << 20,
+        max_frame_bytes: 1 << 20,
+        ..WalConfig::default()
+    })
+    .await
+    .unwrap();
+    let config = AgentConfig {
+        generation: 1,
+        listen_http: http_addr,
+        outbox_dir: dir.path().to_owned(),
+        max_outbox_bytes: 1 << 20,
+        ingress: IngressConfig {
+            max_in_flight_requests: 1,
+            max_in_flight_body_bytes: 64 << 10,
+            ..IngressConfig::default()
+        },
+        routes: test_snapshot().routes.streams,
+        schemas: BTreeMap::new(),
+        transforms: Vec::new(),
+        control: None,
+        kafka_pull: Vec::new(),
+        p2p: None,
+        otel: None,
+    };
+    let cancel = CancellationToken::new();
+    let servers = IngressServers::start(
+        http_listener,
+        &config,
+        store,
+        wal.clone(),
+        Arc::new(IngressMetrics::default()),
+        cancel.child_token(),
+    )
+    .await
+    .unwrap();
+
+    // Первый клиент отправляет заголовки с Content-Length, но не тело: слот занят до чтения тела.
+    let mut slow = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+    slow.write_all(
+        b"POST /v1/batches HTTP/1.1\r\nhost: localhost\r\nx-rouse-table: db.events\r\ncontent-length: 10\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Второй запрос получает 429 ещё до отправки тела.
+    let (status, hdrs, _) = http_post(
+        http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events")],
+        b"1234567890",
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.iter().any(|(k, _)| k == "retry-after"));
+
+    // После закрытия первого соединения слот освобождается.
+    drop(slow);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (ok_status, _, _) = http_post(
+        http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events")],
+        b"1234567890",
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::ACCEPTED);
+
+    servers.shutdown().await;
+    wal.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn grpc_ingest_empty_batch_id_derives_or_generates_id() {
+    let harness = TestHarness::start(1 << 20, None).await;
+    let mut client = IngestClient::connect(format!("http://{}", harness.grpc_addr.unwrap()))
+        .await
+        .unwrap();
+    let mut wire_meta = WireMetadata {
+        batch_id: Vec::new(),
+        bundle_hash: vec![0u8; 32],
+        schema_id: 1,
+        schema_generation: 0,
+        route_generation: 0,
+        stream: "db.events".to_owned(),
+        logical_shard: 0,
+        has_explicit_shard: false,
+        format: WireFormat::RawBytes as i32,
+        compression: WireCompression::None as i32,
+        compression_level: 0,
+        row_count: 1,
+        uncompressed_bytes: 4,
+        created_at_unix_ms: 0,
+        dedup_token: String::new(),
+    };
+    let keyed = PushBatchRequest {
+        metadata: Some(wire_meta.clone()),
+        payload: b"key".to_vec(),
+        dedup_key: "tenant-42".to_owned(),
+    };
+    let first = client.push_batch(keyed.clone()).await.unwrap().into_inner();
+    assert_eq!(
+        first.batch_id,
+        BatchId::from_dedup_key(b"tenant-42").as_bytes()
+    );
+    let second = client.push_batch(keyed).await.unwrap().into_inner();
+    assert!(second.deduplicated);
+    assert_eq!(second.sequence, first.sequence);
+
+    wire_meta.batch_id = vec![1, 2, 3];
+    let err = client
+        .push_batch(PushBatchRequest {
+            metadata: Some(wire_meta.clone()),
+            payload: b"bad".to_vec(),
+            dedup_key: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    wire_meta.batch_id = Vec::new();
+    let anon = client
+        .push_batch(PushBatchRequest {
+            metadata: Some(wire_meta),
+            payload: b"anon".to_vec(),
+            dedup_key: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(anon.batch_id.len(), 16);
+    assert_ne!(anon.batch_id, first.batch_id);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_ingest_enforces_transport_concurrency_and_decoding_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SnapshotStore::default());
+    store.activate(None, test_snapshot()).unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    drop(grpc_listener);
+
+    let wal = WalOutbox::open(WalConfig {
+        dir: dir.path().to_owned(),
+        max_wal_bytes: 4 << 20,
+        max_frame_bytes: 4 << 20,
+        group_sync_delay: Duration::from_millis(80),
+        ..WalConfig::default()
+    })
+    .await
+    .unwrap();
+    let config = AgentConfig {
+        generation: 1,
+        listen_http: http_listener.local_addr().unwrap(),
+        outbox_dir: dir.path().to_owned(),
+        max_outbox_bytes: 4 << 20,
+        ingress: IngressConfig {
+            listen_grpc: Some(grpc_addr),
+            max_ingress_bytes: 4096,
+            max_in_flight_requests: 1,
+            ..IngressConfig::default()
+        },
+        routes: test_snapshot().routes.streams,
+        schemas: BTreeMap::new(),
+        transforms: Vec::new(),
+        control: None,
+        kafka_pull: Vec::new(),
+        p2p: None,
+        otel: None,
+    };
+    let cancel = CancellationToken::new();
+    let servers = IngressServers::start(
+        http_listener,
+        &config,
+        store,
+        wal.clone(),
+        Arc::new(IngressMetrics::default()),
+        cancel.child_token(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = IngestClient::new(channel);
+    let make_request = |payload_size: usize| PushBatchRequest {
+        metadata: Some(WireMetadata {
+            batch_id: BatchId::new().as_bytes().to_vec(),
+            bundle_hash: vec![0u8; 32],
+            schema_id: 1,
+            schema_generation: 0,
+            route_generation: 0,
+            stream: "db.events".to_owned(),
+            logical_shard: 0,
+            has_explicit_shard: false,
+            format: WireFormat::RawBytes as i32,
+            compression: WireCompression::None as i32,
+            compression_level: 0,
+            row_count: 1,
+            uncompressed_bytes: payload_size as u64,
+            created_at_unix_ms: 0,
+            dedup_token: String::new(),
+        }),
+        payload: vec![7u8; payload_size],
+        dedup_key: String::new(),
+    };
+
+    // Первый запрос удерживает единственный слот на время group commit.
+    let first = tokio::spawn({
+        let mut client = client.clone();
+        async move { client.push_batch(make_request(2048)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Пока слот занят, тяжёлые запросы отклоняются слоем ConcurrencyLimitLayer до декодирования тела.
+    let mut heavy_clients = Vec::new();
+    for _ in 0..4 {
+        let mut heavy_client = client.clone();
+        heavy_clients.push(tokio::spawn(async move {
+            heavy_client.push_batch(make_request(64 << 10)).await
+        }));
+    }
+    let mut shed_count = 0;
+    for handle in heavy_clients {
+        let err = handle.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            err.message().contains("Too many active requests"),
+            "ожидался отказ транспортного лимита до декодирования, получено: {}",
+            err.message()
+        );
+        shed_count += 1;
+    }
+    assert_eq!(shed_count, 4);
+    first.await.unwrap().unwrap();
+
+    // Сообщение сверх max_decoding_message_size отклоняется до попадания в WAL.
+    let oversized = client.push_batch(make_request(80 << 10)).await.unwrap_err();
+    assert_eq!(oversized.code(), tonic::Code::OutOfRange);
+
+    servers.shutdown().await;
+    let entries = wal
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    wal.shutdown().await.unwrap();
+}
