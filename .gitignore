@@ -1,0 +1,9 @@
+# Claude Code — никогда не коммитить
+/.claude/
+/CLAUDE.md
+/.mcp.json
+
+# Rust build artifacts (по умолчанию CARGO_TARGET_DIR=/www/rouse/.cache/target)
+/target/
+**/*.rs.bk
+/.cache/
