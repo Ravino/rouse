@@ -27,17 +27,13 @@ routes:
       0: shard0
     pools:
       default:
-        compression:
-          Zstd:
-            level: 3
+        compression: !Zstd { level: 3 }
         max_in_flight: 8
         replicas:
           - endpoint: "http://127.0.0.1:8123"
             weight: 100
       shard0:
-        compression:
-          Zstd:
-            level: 3
+        compression: !Zstd { level: 3 }
         max_in_flight: 8
         replicas:
           - endpoint: "http://127.0.0.1:8124"
@@ -98,15 +94,14 @@ routes:
 #       max_records: 512
 #       max_bytes: 4194304
 #       max_wait_ms: 20
-#     security:
-#       SaslSsl:
-#         mechanism: ScramSha256
-#         username: "rouse-agent"
-#         password: "change-me"
-#         # ca_pem: |
-#         #   -----BEGIN CERTIFICATE-----
-#         #   ...
-#         #   -----END CERTIFICATE-----
+#     security: !SaslSsl
+#       mechanism: ScramSha256
+#       username: "rouse-agent"
+#       password: "change-me"
+#       # ca_pem: |
+#       #   -----BEGIN CERTIFICATE-----
+#       #   ...
+#       #   -----END CERTIFICATE-----
 
 # OpenTelemetry-трассировка (startup-only, требует сборки с фичей `otel`).
 # Экспорт идёт по OTLP/gRPC; при переполнении очереди spans отбрасываются без влияния на доставку.
