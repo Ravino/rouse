@@ -78,7 +78,7 @@ shutdown_timeout_ms = 2000
 
 Закомментированные примеры секции есть в `crates/rouse-agent/examples/agent.toml`,
 `crates/rouse-agent/examples/agent.yaml` и `crates/rouse-edge/examples/edge.toml`.
-Флаги `rouse-agent --lint` и `rouse-edge --check_config` проверяют секцию без запуска SDK и
+Флаги `rouse-agent --lint` и `rouse-edge --check-config` проверяют секцию без запуска SDK и
 подключения к коллектору.
 
 ### Параметры `[otel]`
