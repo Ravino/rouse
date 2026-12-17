@@ -105,7 +105,7 @@ cargo audit --color never
 1. Прогнать `./scripts/verify.sh`, включая fuzz-smoke тесты (`crates/rouse-store/tests/m14_fuzz_smoke.rs`,
    `crates/rouse-agent/tests/m14_fuzz_smoke.rs`).
 2. Проверить `--lint` и `--print-default-config <toml|yaml>` для `rouse-agent`, а также
-   `--check_config` и `--print-default-config` для `rouse-control`.
+   `--check-config` и `--print-default-config` для `rouse-control`.
 3. Собрать релизные бинарники под целевую платформу (Linux x86_64, `strip` по политике релиза).
 4. Убедиться, что для full-сборки в окружении сборки доступны C/C++ toolchain, `cmake`, `perl`
    (для OpenSSL) и `pkg-config`, а в рантайме — CA-сертификаты.
