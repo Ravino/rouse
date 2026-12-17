@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package rouse.v1;
+
+import "rouse/v1/edge.proto";
+
+// Reliable push ingress Rouse Agent: ACK выдаётся строго после записи батча в локальный WAL
+// с выбранной долговечностью (group fdatasync по умолчанию).
+service Ingest {
+  rpc PushBatch(PushBatchRequest) returns (PushBatchResponse);
+}
+
+message PushBatchRequest {
+  // Метаданные батча. Пустой batch_id допускается: при заданном dedup_key выводится
+  // детерминированный ID (BLAKE3), иначе генерируется новый случайный ID.
+  BatchMetadata metadata = 1;
+  // Нормализованный колоночный payload (Arrow IPC / Native / RowBinary / JSONEachRow / RawBytes).
+  bytes payload = 2;
+  // Опциональный клиентский ключ идемпотентности для детерминированного BatchId (BLAKE3).
+  string dedup_key = 3;
+}
+
+message PushBatchResponse {
+  bytes batch_id = 1;      // 16 байт
+  uint64 sequence = 2;     // порядковый номер записи в WAL
+  uint64 frame_bytes = 3;  // фактический размер кадра WAL на диске
+  bool deduplicated = 4;   // true, если батч с таким BatchId уже был записан ранее
+}
