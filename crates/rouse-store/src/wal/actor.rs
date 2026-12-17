@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::error::OutboxError;
 use crate::outbox::{
     Checkpoint, DlqEntry, DlqReason, Durability, NewOutboxEntry, OutboxAck, OutboxCursor,
-    OutboxEntry, ReadLimits,
+    OutboxEntry, ReadLimits, TableQuota,
 };
 
 use super::WalConfig;
@@ -330,6 +330,16 @@ impl std::fmt::Debug for Command {
     }
 }
 
+/// Незавершённый объём и число батчей одного потока для per-table квот.
+///
+/// Ведётся для всех потоков (даже без квоты), чтобы при hot-reload с включением лимита
+/// уже принятые записи учитывались без переоткрытия WAL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TablePending {
+    bytes: u64,
+    batches: usize,
+}
+
 /// Состояние открытого WAL внутри actor-потока.
 struct WalActor {
     dir: PathBuf,
@@ -342,6 +352,7 @@ struct WalActor {
     dedup_file: File,
     dedup_index: DedupIndex,
     entries: BTreeMap<u64, IndexedEntry>,
+    table_pending: HashMap<String, TablePending>,
     dlq: Vec<DlqEntry>,
     dlq_by_batch: HashMap<BatchId, usize>,
     next_sequence: u64,
@@ -935,6 +946,18 @@ impl WalActor {
         for stored in entries.values_mut() {
             stored._permits = Some(permits.reserve_recovered(stored.frame_bytes));
         }
+        let mut table_pending: HashMap<String, TablePending> = HashMap::new();
+        // Учитываем только Pending: Delivered/Dlq за gap уже не занимают квоту таблицы.
+        for stored in entries
+            .values()
+            .filter(|e| e.status == EntryStatus::Pending)
+        {
+            let pending = table_pending
+                .entry(stored.metadata.stream.clone())
+                .or_default();
+            pending.bytes = pending.bytes.saturating_add(stored.frame_bytes);
+            pending.batches = pending.batches.saturating_add(1);
+        }
         let dlq_count = recovered.dlq.len() as u64;
         let actor = Self {
             dir,
@@ -947,6 +970,7 @@ impl WalActor {
             dedup_file,
             dedup_index: recovered.dedup_index,
             entries,
+            table_pending,
             dlq: recovered.dlq,
             dlq_by_batch: recovered.dlq_by_batch,
             next_sequence: recovered.next_sequence,
@@ -1090,6 +1114,7 @@ impl WalActor {
         encoded_metadata: Vec<u8>,
         version: u8,
         held: HeldPermits,
+        bypass_table_quota: bool,
     ) -> Result<OutboxAck, OutboxError> {
         self.ensure_writable()?;
         let batch_id = entry.metadata.batch_id;
@@ -1104,6 +1129,9 @@ impl WalActor {
             entry.payload.clone(),
             version,
         )?;
+        if !bypass_table_quota {
+            self.check_table_quota(&entry.metadata.stream, entry.table_quota, frame.total_len)?;
+        }
         self.maybe_rotate(frame.total_len)?;
         let offset = self.active_segment.size_bytes;
         #[cfg(test)]
@@ -1154,6 +1182,7 @@ impl WalActor {
         });
         // Неизменяемая запись попадает в индекс чтения ДО вставки в dedup_index и компактификации:
         // активная запись защищена от вытеснения, а сбой компактификации не отменяет durable батч.
+        let stream = entry.metadata.stream.clone();
         self.entries.insert(
             sequence,
             IndexedEntry {
@@ -1167,6 +1196,9 @@ impl WalActor {
                 _permits: Some(held),
             },
         );
+        let pending = self.table_pending.entry(stream).or_default();
+        pending.bytes = pending.bytes.saturating_add(frame.total_len);
+        pending.batches = pending.batches.saturating_add(1);
         self.dedup_index
             .insert(batch_id, sequence, |s| self.entries.contains_key(&s));
         if let Err(err) = self.maybe_compact_dedup() {
@@ -1207,6 +1239,64 @@ impl WalActor {
         Ok(())
     }
 
+    /// Проверяет per-table квоты до записи кадра на диск. `None` и `Some(0)` отключают лимит.
+    fn check_table_quota(
+        &self,
+        stream: &str,
+        quota: TableQuota,
+        frame_bytes: u64,
+    ) -> Result<(), OutboxError> {
+        let max_bytes = quota.max_outbox_bytes.filter(|&limit| limit > 0);
+        let max_batches = quota.max_pending_batches.filter(|&limit| limit > 0);
+        if max_bytes.is_none() && max_batches.is_none() {
+            return Ok(());
+        }
+        let pending = self.table_pending.get(stream);
+        let used_bytes = pending.map_or(0, |p| p.bytes);
+        let used_batches = pending.map_or(0, |p| p.batches);
+        if let Some(limit) = max_bytes
+            && frame_bytes > limit.saturating_sub(used_bytes)
+        {
+            return Err(OutboxError::StorageFull {
+                requested: frame_bytes,
+                available: limit.saturating_sub(used_bytes),
+            });
+        }
+        if let Some(limit) = max_batches
+            && used_batches >= limit
+        {
+            return Err(OutboxError::StorageFull {
+                requested: frame_bytes,
+                available: u64::try_from(limit.saturating_sub(used_batches)).unwrap_or(u64::MAX),
+            });
+        }
+        Ok(())
+    }
+
+    /// Снимает запись потока с per-table учёта после durable-перехода из `Pending`.
+    fn release_table_pending(&mut self, stream: &str, frame_bytes: u64) {
+        let mut remove = false;
+        if let Some(pending) = self.table_pending.get_mut(stream) {
+            let bytes = pending.bytes.checked_sub(frame_bytes);
+            debug_assert!(
+                bytes.is_some(),
+                "per-table bytes underflow для {stream}: {} < {frame_bytes}",
+                pending.bytes
+            );
+            let batches = pending.batches.checked_sub(1);
+            debug_assert!(
+                batches.is_some(),
+                "per-table batches underflow для {stream}"
+            );
+            pending.bytes = bytes.unwrap_or(0);
+            pending.batches = batches.unwrap_or(0);
+            remove = pending.batches == 0 && pending.bytes == 0;
+        }
+        if remove {
+            self.table_pending.remove(stream);
+        }
+    }
+
     fn process_mark_delivered(&mut self, batch_id: BatchId) -> Result<(), OutboxError> {
         self.ensure_writable()?;
         let sequence = self
@@ -1226,6 +1316,7 @@ impl WalActor {
         };
         match stored.status {
             EntryStatus::Pending | EntryStatus::Delivered => {
+                let was_pending = stored.status == EntryStatus::Pending;
                 let frame = PreparedFrame::encode(
                     FrameKind::Delivered,
                     sequence,
@@ -1243,6 +1334,11 @@ impl WalActor {
                 self.active_segment.max_sequence = self.active_segment.max_sequence.max(sequence);
                 if let Some(entry) = self.entries.get_mut(&sequence) {
                     entry.status = EntryStatus::Delivered;
+                    if was_pending {
+                        let stream = entry.metadata.stream.clone();
+                        let frame_bytes = entry.frame_bytes;
+                        self.release_table_pending(&stream, frame_bytes);
+                    }
                 }
                 self.advance_checkpoint()?;
                 Ok(())
@@ -1306,6 +1402,9 @@ impl WalActor {
         self.dlq_count = self.dlq.len() as u64;
         if let Some(entry) = self.entries.get_mut(&sequence) {
             entry.status = EntryStatus::Dlq;
+            let stream = entry.metadata.stream.clone();
+            let frame_bytes = entry.frame_bytes;
+            self.release_table_pending(&stream, frame_bytes);
         }
         self.advance_checkpoint()?;
         Ok(())
@@ -1592,7 +1691,15 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
                     reply,
                     ..
                 } => {
-                    let res = actor.process_append(*entry, encoded_metadata, version, permits);
+                    // `append_dlq` обходит per-table квоту: DLQ не должен блокироваться
+                    // переполненной таблицей, а `process_mark_dlq` сразу снимает учёт записи.
+                    let res = actor.process_append(
+                        *entry,
+                        encoded_metadata,
+                        version,
+                        permits,
+                        dlq.is_some(),
+                    );
                     if let (Ok(ack), Some(reason)) = (&res, dlq)
                         && let Err(err) = actor.process_mark_dlq(ack.batch_id, reason)
                     {

@@ -16,6 +16,18 @@ pub enum Durability {
     Relaxed,
 }
 
+/// Per-table квоты на объём и число незавершённых записей в WAL.
+///
+/// Квоты передаются вместе с записью из актуального снимка маршрутов и не сохраняются
+/// в кадре WAL: формат кадров v1/v2 и `BatchMetadata` не меняются.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableQuota {
+    /// Максимальный объём незавершённых кадров потока в байтах (`None` или `Some(0)` — без лимита).
+    pub max_outbox_bytes: Option<u64>,
+    /// Максимальное число незавершённых батчей потока (`None` или `Some(0)` — без лимита).
+    pub max_pending_batches: Option<usize>,
+}
+
 /// Параметры записи нового батча в Outbox.
 #[derive(Debug, Clone)]
 pub struct NewOutboxEntry {
@@ -25,6 +37,8 @@ pub struct NewOutboxEntry {
     pub payload: Bytes,
     /// Требуемый режим долговечности.
     pub durability: Durability,
+    /// Квоты потока на момент приёма (только для in-memory admission, в WAL не сериализуются).
+    pub table_quota: TableQuota,
     /// W3C trace-контекст, сохраняемый sidecar-блоком WAL frame v2.
     #[cfg(feature = "otel")]
     pub trace_context: Option<rouse_core::TraceContext>,

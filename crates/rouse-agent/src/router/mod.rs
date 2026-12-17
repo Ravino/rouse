@@ -802,6 +802,8 @@ mod tests {
                     )
                 })
                 .collect(),
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         }
     }
 
@@ -1067,6 +1069,8 @@ mod tests {
                         max_in_flight: 4,
                     },
                 )]),
+                max_outbox_bytes: None,
+                max_pending_batches: None,
             },
         )])));
         let flaky = Arc::new(SwitchableEgress {
@@ -1230,6 +1234,8 @@ mod tests {
                         max_in_flight: 2,
                     },
                 )]),
+                max_outbox_bytes: None,
+                max_pending_batches: None,
             };
             let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
                 "db.t", route,

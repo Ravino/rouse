@@ -69,6 +69,7 @@ fn golden_entry() -> NewOutboxEntry {
         metadata: golden_metadata(),
         payload: Bytes::from_static(b"0123456789abcdef"),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     }

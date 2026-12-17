@@ -552,6 +552,7 @@ pub fn new_wal_entry(
         metadata,
         payload,
         durability,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     }

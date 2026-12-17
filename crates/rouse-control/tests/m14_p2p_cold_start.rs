@@ -99,6 +99,8 @@ async fn cold_start_fetch_aborts_on_global_error_budget_despite_healthy_control(
             policy: ShardPolicy::Explicit,
             shards: std::collections::BTreeMap::new(),
             pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         },
     );
     let mut snap = RuntimeSnapshot {

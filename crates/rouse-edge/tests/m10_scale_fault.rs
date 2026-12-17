@@ -1097,6 +1097,7 @@ async fn delivery_loop_auto_egress_edge_kill_restart_and_direct_fallback_live_ch
                 metadata: meta,
                 payload: sample_arrow_pair(id),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })

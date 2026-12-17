@@ -94,6 +94,7 @@ async fn wal_recovery_and_graceful_shutdown_without_registry() {
         metadata: meta.clone(),
         payload: ipc,
         durability: Durability::GroupSync,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     })
@@ -214,6 +215,7 @@ async fn wal_transient_outage_exhausting_attempts_recovers_without_restart() {
         metadata: meta,
         payload: ipc,
         durability: Durability::GroupSync,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     })
@@ -464,6 +466,7 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
                 metadata: meta,
                 payload: ipc,
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -563,6 +566,7 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
             ),
             payload: ipc,
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })

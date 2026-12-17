@@ -387,6 +387,7 @@ async fn delivery_loop_auto_egress_delivers_via_edge_and_direct_fallback() {
                     metadata: meta,
                     payload: sample_arrow_ipc(value),
                     durability: Durability::Relaxed,
+                    table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
                 })

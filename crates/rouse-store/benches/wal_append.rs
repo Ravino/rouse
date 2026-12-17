@@ -36,6 +36,7 @@ fn sample_entry(seq: u64, durability: Durability) -> NewOutboxEntry {
         },
         payload: Bytes::from_static(PAYLOAD),
         durability,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     }

@@ -54,6 +54,7 @@ fn make_entry(
         },
         payload: payload.clone(),
         durability,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };

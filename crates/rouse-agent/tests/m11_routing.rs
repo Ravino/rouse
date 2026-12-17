@@ -238,6 +238,7 @@ async fn append_batch(
             metadata: meta,
             payload: sample_ipc(rows),
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })
@@ -309,6 +310,8 @@ async fn explicit_shards_default_pool_dlq_and_hot_reload() {
             ("default".into(), pool_of(&fast.url, 1)),
             ("overflow".into(), pool_of(&slow.url, 1)),
         ]),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route.clone())));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -378,6 +381,8 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
             ("p_fast".into(), pool_of(&fast_a.url, 1)),
             ("p_mixed".into(), mixed),
         ]),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
@@ -417,6 +422,7 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
                 metadata: meta,
                 payload,
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -476,6 +482,8 @@ async fn hash_missing_key_goes_to_dlq_without_calling_replicas() {
         },
         shards: BTreeMap::new(),
         pools: BTreeMap::from([("p".into(), pool_of(&node.url, 1))]),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -546,6 +554,8 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
             ("p0".into(), pool_of("http://127.0.0.1:18123", 1)),
             ("p1".into(), pool_of("http://127.0.0.1:18124", 1)),
         ]),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -646,6 +656,8 @@ async fn fallback_to_default_handles_missing_arrow_column_but_not_corrupt_ipc() 
             ("p_default".into(), pool_of(&node.url, 1)),
             ("p_other".into(), pool_of("http://127.0.0.1:18125", 1)),
         ]),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let other_schema = Arc::new(Schema::new(vec![
         Field::new("other_id", DataType::Int64, false).with_metadata(
@@ -725,6 +737,8 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -752,6 +766,7 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
             metadata: meta.clone(),
             payload: sample_ipc(1),
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })
@@ -770,6 +785,8 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -819,6 +836,8 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -856,6 +875,8 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             )
         } else {
@@ -942,6 +963,8 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -990,6 +1013,8 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -1042,6 +1067,8 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             ),
         )
@@ -1067,6 +1094,7 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
             },
             payload: sample_ipc(1),
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })
@@ -1084,6 +1112,8 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
                         policy: ShardPolicy::Explicit,
                         shards: BTreeMap::new(),
                         pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
+                        max_outbox_bytes: None,
+                        max_pending_batches: None,
                     },
                 ),
             )

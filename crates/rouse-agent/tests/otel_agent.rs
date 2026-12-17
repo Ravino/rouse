@@ -184,6 +184,8 @@ fn test_snapshot() -> RuntimeSnapshot {
             policy: ShardPolicy::Explicit,
             shards,
             pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         },
     );
     let mut snap = RuntimeSnapshot {
@@ -959,6 +961,7 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
         metadata,
         payload: Bytes::from_static(b"\x02\x02\x01\x00"),
         durability: Durability::Relaxed,
+        table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(root_ctx.clone()),
     })
     .await
@@ -1104,6 +1107,7 @@ async fn direct_ch_insert_unsampled_omits_log_comment_and_exports_no_spans() {
         metadata,
         payload: Bytes::from_static(b"\x02\x02\x01\x00"),
         durability: Durability::Relaxed,
+        table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(unsampled.clone()),
     })
     .await

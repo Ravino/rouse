@@ -330,6 +330,7 @@ async fn deliver_batch(
             },
             payload: ipc,
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })
@@ -551,6 +552,7 @@ async fn clickhouse_25_8_live_golden_matrix() {
                 },
                 payload: ipc,
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })

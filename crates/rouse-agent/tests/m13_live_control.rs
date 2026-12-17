@@ -64,6 +64,8 @@ fn sample_snapshot(generation: u64, extra_stream: Option<&str>) -> RuntimeSnapsh
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
                 pools: pools.clone(),
+                max_outbox_bytes: None,
+                max_pending_batches: None,
             },
         );
     }

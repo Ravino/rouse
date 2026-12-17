@@ -85,6 +85,19 @@ pub struct StreamRoute {
     pub shards: BTreeMap<u32, String>,
     /// Физические пулы реплик.
     pub pools: BTreeMap<String, PoolConfig>,
+    /// Максимальный объём незавершённых записей потока в WAL в байтах.
+    ///
+    /// `None` и `Some(0)` означают отсутствие per-table лимита по байтам (остаётся только
+    /// глобальный `max_outbox_bytes` агента). Поле опущено при сериализации для `None`,
+    /// чтобы canonical JSON и BLAKE3-хеши существующих бандлов не менялись.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outbox_bytes: Option<u64>,
+    /// Максимальное число незавершённых батчей потока в WAL.
+    ///
+    /// `None` и `Some(0)` отключают per-table лимит по числу батчей. При сериализации `None`
+    /// опускается для обратной совместимости canonical JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pending_batches: Option<usize>,
 }
 
 impl StreamRoute {
@@ -582,6 +595,8 @@ mod tests {
                 policy: ShardPolicy::Explicit,
                 shards,
                 pools,
+                max_outbox_bytes: None,
+                max_pending_batches: None,
             },
         );
         RouteSnapshot {
@@ -912,5 +927,68 @@ mod tests {
             date,
             encode_shard_key(&col, &[ShardKeyValue::Int(19_000)]).unwrap()
         );
+    }
+
+    #[test]
+    fn table_quotas_keep_legacy_canonical_json_and_hash_unchanged() {
+        let mut snap = sample_route();
+        let legacy_json = serde_json::to_string(&snap).unwrap();
+        assert!(!legacy_json.contains("max_outbox_bytes"));
+        assert!(!legacy_json.contains("max_pending_batches"));
+
+        // Старый бандл без новых полей десериализуется с None и сериализуется байт-в-байт.
+        let mut from_legacy: RouteSnapshot = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(from_legacy, snap);
+        assert_eq!(serde_json::to_string(&from_legacy).unwrap(), legacy_json);
+
+        // Явный JSON null эквивалентен отсутствию поля и не меняет canonical JSON.
+        from_legacy
+            .streams
+            .get_mut("db.events")
+            .unwrap()
+            .max_outbox_bytes = None;
+        from_legacy
+            .streams
+            .get_mut("db.events")
+            .unwrap()
+            .max_pending_batches = None;
+        assert_eq!(serde_json::to_string(&from_legacy).unwrap(), legacy_json);
+
+        let hash_of = |routes: RouteSnapshot| {
+            crate::RuntimeSnapshot {
+                generation: routes.generation,
+                bundle_hash: crate::BundleHash::ZERO,
+                routes,
+                schemas: crate::SchemaSnapshot {
+                    generation: Generation::INITIAL,
+                    schemas: BTreeMap::new(),
+                },
+                transforms: Vec::new(),
+                created_at_unix_ms: 1_800_000_000_000,
+            }
+            .compute_bundle_hash()
+            .unwrap()
+        };
+        let legacy_hash = hash_of(snap.clone());
+        assert_eq!(hash_of(from_legacy), legacy_hash);
+
+        // Some(0) и положительные квоты валидны, сериализуются и меняют хеш бандла.
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route.max_outbox_bytes = Some(0);
+        route.max_pending_batches = Some(0);
+        snap.validate().unwrap();
+        let zero_json = serde_json::to_string(&snap).unwrap();
+        assert!(zero_json.contains("\"max_outbox_bytes\":0"));
+        assert!(zero_json.contains("\"max_pending_batches\":0"));
+        assert_ne!(hash_of(snap.clone()), legacy_hash);
+
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route.max_outbox_bytes = Some(1 << 20);
+        route.max_pending_batches = Some(128);
+        snap.validate().unwrap();
+        let positive: RouteSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(positive, snap);
+        assert_ne!(hash_of(positive), legacy_hash);
     }
 }

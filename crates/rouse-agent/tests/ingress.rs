@@ -45,6 +45,8 @@ fn test_snapshot() -> RuntimeSnapshot {
         policy: ShardPolicy::Explicit,
         shards,
         pools,
+        max_outbox_bytes: None,
+        max_pending_batches: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert("db.events".to_owned(), route);
@@ -70,6 +72,7 @@ struct TestHarness {
     _dir: TempDir,
     http_addr: SocketAddr,
     grpc_addr: Option<SocketAddr>,
+    store: Arc<SnapshotStore>,
     servers: Option<IngressServers>,
     wal: Option<WalOutbox>,
     outbox_dir: std::path::PathBuf,
@@ -78,10 +81,16 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start(max_wal_bytes: u64, udp: Option<UdpIngressConfig>) -> Self {
+        Self::start_with_snapshot(max_wal_bytes, udp, test_snapshot()).await
+    }
+
+    async fn start_with_snapshot(
+        max_wal_bytes: u64,
+        udp: Option<UdpIngressConfig>,
+        snap: RuntimeSnapshot,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SnapshotStore::default());
-        let mut snap = test_snapshot();
-        snap.bundle_hash = snap.compute_bundle_hash().unwrap();
         store.activate(None, snap).unwrap();
 
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -128,7 +137,7 @@ impl TestHarness {
         let servers = IngressServers::start(
             http_listener,
             &config,
-            store,
+            Arc::clone(&store),
             wal.clone(),
             Arc::new(IngressMetrics::default()),
             cancel.child_token(),
@@ -143,6 +152,7 @@ impl TestHarness {
             _dir: dir,
             http_addr,
             grpc_addr: Some(grpc_addr),
+            store,
             servers: Some(servers),
             wal: Some(wal),
             cancel,
@@ -298,6 +308,97 @@ async fn http_ingest_returns_429_with_retry_after_on_wal_overflow() {
     .await;
     assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS);
     assert!(hdrs.iter().any(|(k, v)| k == "retry-after" && v == "1"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
+    let mut limited = test_snapshot();
+    let base_route = limited.routes.streams["db.events"].clone();
+    limited.routes.streams.insert(
+        "db.limited".to_owned(),
+        StreamRoute {
+            max_outbox_bytes: Some(1024),
+            max_pending_batches: Some(2),
+            ..base_route.clone()
+        },
+    );
+    limited.routes.streams.insert(
+        "db.neighbor".to_owned(),
+        StreamRoute {
+            max_outbox_bytes: Some(0),
+            max_pending_batches: None,
+            ..base_route
+        },
+    );
+    limited.bundle_hash = limited.compute_bundle_hash().unwrap();
+
+    let harness = TestHarness::start_with_snapshot(64 << 10, None, limited.clone()).await;
+    // Первая запись db.limited занимает ~740 байт (< 1024).
+    let (s1, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.limited")],
+        &[b'a'; 600],
+    )
+    .await;
+    assert_eq!(s1, StatusCode::ACCEPTED);
+
+    // Вторая запись превышает per-table квоту 1024 байта -> 429 + Retry-After.
+    let (s2, hdrs, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.limited")],
+        &[b'b'; 600],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS);
+    assert!(hdrs.iter().any(|(k, v)| k == "retry-after" && v == "1"));
+
+    // Соседняя таблица с квотой 0 (безлимит) успешно принимает запись.
+    let (s3, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.neighbor")],
+        &[b'c'; 600],
+    )
+    .await;
+    assert_eq!(s3, StatusCode::ACCEPTED);
+
+    // Hot-reload увеличивает квоту db.limited без переоткрытия WAL.
+    let mut next = limited.clone();
+    next.generation = Generation(8);
+    next.routes.generation = Generation(8);
+    next.routes
+        .streams
+        .get_mut("db.limited")
+        .unwrap()
+        .max_outbox_bytes = Some(4096);
+    next.bundle_hash = next.compute_bundle_hash().unwrap();
+    harness
+        .store
+        .activate(Some(limited.bundle_hash), next)
+        .unwrap();
+
+    let (s4, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.limited")],
+        &[b'd'; 600],
+    )
+    .await;
+    assert_eq!(s4, StatusCode::ACCEPTED);
+    assert_eq!(
+        harness
+            .wal
+            .as_ref()
+            .unwrap()
+            .checkpoint()
+            .await
+            .unwrap()
+            .pending_count,
+        3
+    );
     harness.shutdown().await;
 }
 

@@ -20,6 +20,11 @@ retry_after_secs = 1
 [routes."db.events"]
 default_pool = "default"
 policy = { type = "explicit" }
+# Квота потока на объём незавершённых записей в WAL (0 или отсутствие поля — без лимита).
+max_outbox_bytes = 0
+# Квота потока на число незавершённых батчей в WAL (0 — без лимита; положительное число — квота).
+# Например: max_pending_batches = 1024
+max_pending_batches = 0
 
 [routes."db.events".shards]
 0 = "shard0"

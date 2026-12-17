@@ -194,6 +194,7 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         metadata: metadata(PayloadFormat::ArrowIpc, 1),
         payload: Bytes::from_static(b"broken-arrow-ipc"),
         durability: Durability::GroupSync,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     })
@@ -204,6 +205,7 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         metadata: metadata(PayloadFormat::ArrowIpc, 2),
         payload: sample_ipc(),
         durability: Durability::GroupSync,
+        table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     })

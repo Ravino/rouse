@@ -67,6 +67,8 @@ fn test_snapshot(edge_url: &str) -> RuntimeSnapshot {
             policy: ShardPolicy::Explicit,
             shards,
             pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         },
     );
     let mut snap = RuntimeSnapshot {

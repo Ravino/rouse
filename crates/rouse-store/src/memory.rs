@@ -291,6 +291,7 @@ mod tests {
             },
             payload: Bytes::from(vec![b'x'; size]),
             durability: Durability::GroupSync,
+            table_quota: crate::outbox::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         }

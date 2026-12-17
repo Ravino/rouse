@@ -37,6 +37,7 @@ fn make_entry(seed: u64, size: usize) -> (BatchId, NewOutboxEntry) {
             },
             payload,
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         },

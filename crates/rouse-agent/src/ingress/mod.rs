@@ -23,7 +23,7 @@ use tokio_util::task::TaskTracker;
 use rouse_core::{
     BatchId, BatchMetadata, PayloadFormat, RouteTarget, RuntimeSnapshot, SnapshotStore,
 };
-use rouse_store::{Durability, NewOutboxEntry, Outbox, OutboxError, WalOutbox};
+use rouse_store::{Durability, NewOutboxEntry, Outbox, OutboxError, TableQuota, WalOutbox};
 use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
 
 use crate::config::{AgentConfig, IngressConfig};
@@ -276,6 +276,7 @@ impl IngressCore {
                 &loaded
             }
         };
+        let mut table_quota = TableQuota::default();
         if !snapshot.routes.streams.is_empty() {
             #[cfg(feature = "clickhouse")]
             {
@@ -318,6 +319,17 @@ impl IngressCore {
                     pool: pool.clone(),
                 });
             }
+            // Квоты читаются из того же `RouteSnapshot`, что и `pinned_route`: маршрут и лимит
+            // применяются атомарно для поколения бандла и подхватываются при hot-reload.
+            if let Ok((stream_name, _)) =
+                crate::router::normalize_stream_target(&metadata.stream, metadata.target)
+                && let Some(route) = snapshot.routes.streams.get(stream_name)
+            {
+                table_quota = TableQuota {
+                    max_outbox_bytes: route.max_outbox_bytes,
+                    max_pending_batches: route.max_pending_batches,
+                };
+            }
             metadata.bundle_hash = snapshot.bundle_hash;
             metadata.route_generation = snapshot.routes.generation;
             metadata.schema_generation = snapshot.schemas.generation;
@@ -332,6 +344,7 @@ impl IngressCore {
             metadata,
             payload,
             durability: self.config.durability,
+            table_quota,
             #[cfg(feature = "otel")]
             trace_context: receive_parent,
         };

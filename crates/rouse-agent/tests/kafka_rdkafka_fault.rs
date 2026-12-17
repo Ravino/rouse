@@ -358,6 +358,8 @@ fn test_snapshot() -> Arc<SnapshotStore> {
             policy: ShardPolicy::Explicit,
             shards: BTreeMap::new(),
             pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         },
     );
     let mut schemas = BTreeMap::new();

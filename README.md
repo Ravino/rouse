@@ -21,7 +21,8 @@ Rouse — самостоятельный open-source прокси/батчер �
   (включая Confluent Schema Registry), VRL-трансформации, кодирование в ClickHouse Native и
   RowBinary (в том числе со сжатием Zstd/LZ4).
 - **Маршрутизация и балансировка:** независимые пулы реплик, явные шарды `db.table@N`,
-  взвешенный выбор реплик SWRR с адаптивной обратной связью EWMA и circuit breaker.
+  взвешенный выбор реплик SWRR с адаптивной обратной связью EWMA и circuit breaker,
+  а также per-table квоты на очередь в WAL (`max_outbox_bytes`, `max_pending_batches`).
 - **Транспорт до ClickHouse (`rouse-edge`):** bidirectional gRPC `RouseStream` и компактный
   бинарный протокол `tcp-meow` (`RSM1`) с кредитным окном и подтверждением после ответа ClickHouse;
   отмена запросов через `KILL QUERY ... ASYNC` при разрыве соединения; generic HTTP reverse-proxy.
@@ -152,6 +153,66 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
   повторяется с full-jitter backoff `Uniform(0, min(5 с, 50 мс * 2^attempt))`. Непрерывные
   промежуточные отчёты объединяются до 32 штук и отправляются через `POST /v1/reports/batch`
   (при ответе `404`/`405` старого Control — автоматический fallback на `POST /v1/reports`).
+
+#### Per-table квоты на очередь в WAL
+
+В секции маршрута `[routes."db.table"]` (TOML) или `routes.db.table` (YAML) задаются два
+необязательных поля: `max_outbox_bytes` (байты) и `max_pending_batches` (число батчей):
+
+- **Не задано или равно `0`:** per-table ограничение отключено. Таблица делит только общий
+  лимит инстанса — `max_outbox_bytes` агента (по умолчанию `8589934592`, 8 ГиБ) и глобальный
+  лимит `max_pending_batches` WAL.
+- **Положительное значение:** индивидуальный потолок на суммарный объём или число
+  *недоставленных* записей этой таблицы в WAL.
+- **Отрицательные значения:** отклоняются при парсинге конфигурации (в том числе при `--lint`).
+
+При превышении квоты (новый кадр не помещается в `max_outbox_bytes` или `max_pending_batches`)
+backpressure получает только эта таблица: HTTP-ingress возвращает `429` с заголовком
+`Retry-After: 1` (интервал задаётся `ingress.retry_after_secs`), gRPC — `RESOURCE_EXHAUSTED`.
+Остальные таблицы продолжают писаться, пока не исчерпан глобальный лимит WAL. Гистерезиса у
+per-table квоты нет: как только объём или число недоставленных записей таблицы падает ниже
+лимита, приём возобновляется сразу. Отклонённые по квоте запросы учитываются общим счётчиком
+`rouse_ingress_backpressure_total`.
+
+Учёт ведётся по фактическому размеру кадра WAL на диске (`PreparedFrame.total_len`, включая
+заголовок и метаданные). Ёмкость освобождается сразу после подтверждения доставки записи или её
+перевода в DLQ. Записи напрямую в DLQ (`Outbox::append_dlq`) квотой таблицы не блокируются.
+Счётчики восстанавливаются после рестарта по недоставленным записям WAL. Изменение квот
+применяется через hot-reload без переоткрытия WAL (учёт уже принятых записей ведётся для всех
+таблиц, а формат кадров WAL v1/v2 и `BatchMetadata` не меняются).
+
+Короткий пример TOML с двумя таблицами: `db.events` ограничена 2 ГиБ, а `db.audit` явно
+использует общий лимит инстанса (`0`):
+
+```toml
+[routes."db.events"]
+default_pool = "default"
+policy = { type = "explicit" }
+max_outbox_bytes = 2147483648  # 2 ГиБ недоставленных записей в WAL
+max_pending_batches = 1024     # не более 1024 недоставленных батчей
+
+[routes."db.events".pools.default]
+compression = { Zstd = { level = 3 } }
+max_in_flight = 8
+
+[[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 100
+
+[routes."db.audit"]
+default_pool = "default"
+policy = { type = "explicit" }
+max_outbox_bytes = 0           # per-table лимит по байтам отключён
+max_pending_batches = 0        # per-table лимит по числу батчей отключён
+
+[routes."db.audit".pools.default]
+compression = { Zstd = { level = 3 } }
+max_in_flight = 8
+
+[[routes."db.audit".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 100
+```
 
 ### Control plane и P2P offload
 

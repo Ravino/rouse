@@ -75,6 +75,7 @@ fn wal_entry(trace_context: Option<TraceContext>) -> NewOutboxEntry {
         },
         payload: Bytes::from_static(b"data"),
         durability: Durability::GroupSync,
+        table_quota: rouse_store::TableQuota::default(),
         trace_context,
     }
 }

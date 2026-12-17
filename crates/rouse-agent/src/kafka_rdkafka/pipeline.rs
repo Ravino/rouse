@@ -956,6 +956,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                         metadata: metadata.clone(),
                         payload: payload.clone(),
                         durability: self.config.durability,
+                        table_quota: rouse_store::TableQuota::default(),
                         #[cfg(feature = "otel")]
                         trace_context: trace_context.clone(),
                     },
@@ -1907,6 +1908,8 @@ mod tests {
             policy: ShardPolicy::Explicit,
             shards: BTreeMap::new(),
             pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
         };
         let mut streams = BTreeMap::new();
         streams.insert("db.events".to_owned(), route);
@@ -2227,6 +2230,7 @@ mod tests {
             },
             payload: filler,
             durability: Durability::GroupSync,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })

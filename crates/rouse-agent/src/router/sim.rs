@@ -224,6 +224,8 @@ pub async fn run_cluster_simulation(cfg: ClusterSimConfig, adaptive: bool) -> Cl
                             max_in_flight: cfg.max_in_flight,
                         },
                     )]),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
                 },
             )]),
         },

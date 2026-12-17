@@ -83,6 +83,7 @@ async fn append_ipc<O: Outbox>(outbox: &O, stream: &str, payload: Bytes, rows: u
             metadata: m,
             payload,
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })

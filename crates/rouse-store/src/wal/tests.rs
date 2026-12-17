@@ -16,6 +16,7 @@ use super::frame::{FIXED_HEADER_LEN, FrameKind, PreparedFrame, decode_frame};
 use super::metrics::WalSyncFile;
 use super::*;
 use crate::memory::InMemoryOutbox;
+use crate::outbox::TableQuota;
 
 fn sample_metadata(batch_id: BatchId, size: usize, ts: u64) -> BatchMetadata {
     BatchMetadata {
@@ -41,6 +42,7 @@ fn entry(size: usize, ts: u64) -> NewOutboxEntry {
         metadata: sample_metadata(id, size, ts),
         payload: Bytes::from(vec![b'x'; size]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     }
@@ -102,6 +104,7 @@ async fn exercise_outbox_contract<O: Outbox>(outbox: &O) -> (Vec<u64>, Vec<u64>)
         metadata: sample_metadata(a.batch_id, 100, 10),
         payload: Bytes::from(vec![b'x'; 100]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };
@@ -703,6 +706,7 @@ async fn recovery_reconciles_dedup_log_with_wal_segments() {
         metadata: sample_metadata(b_id, 64, 3),
         payload: Bytes::from(vec![b'x'; 64]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };
@@ -778,6 +782,7 @@ async fn recovery_truncates_torn_dedup_tail_before_append_and_retention() {
             metadata: sample_metadata(id, 64, ts),
             payload: Bytes::from(vec![b'x'; 64]),
             durability: Durability::GroupSync,
+            table_quota: crate::outbox::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         };
@@ -811,6 +816,7 @@ async fn durable_dedup_survives_retention_and_restart() {
         metadata: sample_metadata(a.batch_id, 64, 1),
         payload: Bytes::from(vec![b'x'; 64]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };
@@ -829,6 +835,7 @@ async fn durable_dedup_survives_retention_and_restart() {
         metadata: sample_metadata(a.batch_id, 64, 1),
         payload: Bytes::from(vec![b'x'; 64]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };
@@ -896,6 +903,7 @@ async fn write_faults_roll_back_tails_without_corruption() {
         metadata: sample_metadata(a.batch_id, 64, 2),
         payload: Bytes::from(vec![b'x'; 64]),
         durability: Durability::GroupSync,
+        table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
     };
@@ -980,6 +988,479 @@ async fn wal_metrics_track_group_commit_flush_delivery_and_dlq() {
         .await
         .unwrap();
     assert_eq!(reopened.checkpoint().await.unwrap().dlq_count, 1);
+    reopened.shutdown().await.unwrap();
+}
+
+fn quota_entry(stream: &str, size: usize, ts: u64, table_quota: TableQuota) -> NewOutboxEntry {
+    let mut e = entry(size, ts);
+    e.metadata.stream = stream.to_owned();
+    e.table_quota = table_quota;
+    e
+}
+
+fn quota(max_bytes: Option<u64>, max_batches: Option<usize>) -> TableQuota {
+    TableQuota {
+        max_outbox_bytes: max_bytes,
+        max_pending_batches: max_batches,
+    }
+}
+
+#[tokio::test]
+async fn table_quota_enforces_exact_byte_and_batch_boundaries() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let wal = WalOutbox::open(cfg).await.unwrap();
+
+    // Измеряем фактический размер кадра WAL для точной границы по байтам.
+    let probe = wal
+        .append(quota_entry("db.bytes", 100, 1, TableQuota::default()))
+        .await
+        .unwrap();
+    let frame_bytes = probe.frame_bytes;
+    wal.mark_delivered(probe.batch_id).await.unwrap();
+
+    let byte_quota = quota(Some(frame_bytes), None);
+    let first = wal
+        .append(quota_entry("db.bytes", 100, 2, byte_quota))
+        .await
+        .unwrap();
+    assert_eq!(first.frame_bytes, frame_bytes);
+    // used_bytes == limit: ещё один кадр превышает лимит ровно на frame_bytes.
+    assert!(matches!(
+        wal.append(quota_entry("db.bytes", 100, 3, byte_quota)).await,
+        Err(OutboxError::StorageFull {
+            requested,
+            available: 0
+        }) if requested == frame_bytes
+    ));
+
+    // Освобождение через Delivered позволяет записать ровно один кадр снова.
+    wal.mark_delivered(first.batch_id).await.unwrap();
+    let second = wal
+        .append(quota_entry("db.bytes", 100, 4, byte_quota))
+        .await
+        .unwrap();
+
+    // Кадр, заведомо превышающий квоту в одиночку, отклоняется.
+    wal.mark_delivered(second.batch_id).await.unwrap();
+    assert!(matches!(
+        wal.append(quota_entry(
+            "db.bytes",
+            100,
+            5,
+            quota(Some(frame_bytes - 1), None)
+        ))
+        .await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    // Граница по числу батчей: ровно 2, третий отклоняется, после Delivered принимается снова.
+    let batch_quota = quota(None, Some(2));
+    let b1 = wal
+        .append(quota_entry("db.batches", 10, 10, batch_quota))
+        .await
+        .unwrap();
+    let b2 = wal
+        .append(quota_entry("db.batches", 10, 11, batch_quota))
+        .await
+        .unwrap();
+    assert!(matches!(
+        wal.append(quota_entry("db.batches", 10, 12, batch_quota))
+            .await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    wal.mark_delivered(b1.batch_id).await.unwrap();
+    let b3 = wal
+        .append(quota_entry("db.batches", 10, 13, batch_quota))
+        .await
+        .unwrap();
+    assert!(matches!(
+        wal.append(quota_entry("db.batches", 10, 14, batch_quota))
+            .await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    wal.mark_delivered(b2.batch_id).await.unwrap();
+    wal.append(quota_entry("db.batches", 10, 15, batch_quota))
+        .await
+        .unwrap();
+    wal.mark_delivered(b3.batch_id).await.unwrap();
+    wal.mark_delivered(second.batch_id).await.unwrap();
+}
+#[tokio::test]
+async fn table_quota_isolates_tables_and_zero_only_hits_global_limit() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 4096);
+    cfg.high_watermark_pct = 100;
+    cfg.max_pending_batches = 32;
+    let wal = WalOutbox::open(cfg).await.unwrap();
+
+    let small_quota = quota(Some(1024), Some(2));
+    let mut hot_ids = Vec::new();
+    for i in 0..2u64 {
+        hot_ids.push(
+            wal.append(quota_entry("db.hot", 300, i, small_quota))
+                .await
+                .unwrap()
+                .batch_id,
+        );
+    }
+    // Исчерпана и байтовая, и штучная квота db.hot.
+    assert!(matches!(
+        wal.append(quota_entry("db.hot", 300, 3, small_quota)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    // Соседняя таблица db.cold с той же квотой продолжает писать.
+    wal.append(quota_entry("db.cold", 300, 4, small_quota))
+        .await
+        .unwrap();
+
+    // Квота Some(0) / Some(0) отключает per-table лимит: пишем до глобального лимита WAL.
+    let zero_quota = quota(Some(0), Some(0));
+    let mut accepted = 0usize;
+    for i in 0..32u64 {
+        match wal
+            .append(quota_entry("db.zero", 300, 10 + i, zero_quota))
+            .await
+        {
+            Ok(_) => accepted += 1,
+            Err(OutboxError::StorageFull { .. }) => break,
+            Err(other) => panic!("неожиданная ошибка: {other:?}"),
+        }
+    }
+    assert!(
+        accepted > 2,
+        "per-table квота 0 не должна ограничивать запись"
+    );
+    assert!(accepted < 32, "глобальный лимит WAL обязан сработать");
+    for id in hot_ids {
+        wal.mark_delivered(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn table_quota_released_behind_gap_and_idempotent_marks() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let wal = WalOutbox::open(cfg).await.unwrap();
+    let reason = || DlqReason::clickhouse_permanent(Some(400), Some(60), "bad".into());
+
+    // Голова очереди a1 удерживает contiguous prefix, а b1 завершается за gap.
+    let a1 = wal
+        .append(quota_entry("db.gap", 100, 1, TableQuota::default()))
+        .await
+        .unwrap();
+    let b1 = wal
+        .append(quota_entry("db.gap", 100, 2, TableQuota::default()))
+        .await
+        .unwrap();
+    let c1 = wal
+        .append(quota_entry("db.gap", 100, 3, TableQuota::default()))
+        .await
+        .unwrap();
+    wal.mark_delivered(b1.batch_id).await.unwrap();
+    wal.mark_dlq(c1.batch_id, reason()).await.unwrap();
+    let cp = wal.checkpoint().await.unwrap();
+    assert_eq!(cp.contiguous_sequence, 0, "gap по a1 удерживает префикс");
+    assert_eq!(cp.pending_count, 1);
+
+    // b1 и c1 уже сняты с per-table учёта: при квоте 1 осталась только a1 -> места нет,
+    // а для db.dlq_released проверим, что запись до gap занимает ровно 1 слот.
+    let one = quota(None, Some(1));
+    assert!(matches!(
+        wal.append(quota_entry("db.gap", 100, 4, one)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    // Повторные mark_delivered / mark_dlq идемпотентны и не списывают чужие слоты дважды.
+    wal.mark_delivered(b1.batch_id).await.unwrap();
+    wal.mark_dlq(c1.batch_id, reason()).await.unwrap();
+    assert!(matches!(
+        wal.append(quota_entry("db.gap", 100, 5, one)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    // Закрываем gap a1: теперь можно принять ровно одну запись db.gap.
+    wal.mark_delivered(a1.batch_id).await.unwrap();
+    let a2 = wal
+        .append(quota_entry("db.gap", 100, 6, one))
+        .await
+        .unwrap();
+    assert!(matches!(
+        wal.append(quota_entry("db.gap", 100, 7, one)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    wal.mark_dlq(a2.batch_id, reason()).await.unwrap();
+    wal.mark_dlq(a2.batch_id, reason()).await.unwrap();
+    wal.append(quota_entry("db.gap", 100, 8, one))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn append_dlq_bypasses_exhausted_table_quota() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let wal = WalOutbox::open(cfg).await.unwrap();
+    let reason = || DlqReason::clickhouse_permanent(Some(400), Some(16), "poison".into());
+
+    let a1 = wal
+        .append(quota_entry("db.dlq_full", 64, 1, TableQuota::default()))
+        .await
+        .unwrap();
+    let one = quota(None, Some(1));
+    assert!(matches!(
+        wal.append(quota_entry("db.dlq_full", 64, 2, one)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    // append_dlq обходит per-table квоту, а process_mark_dlq сразу снимает запись с учёта.
+    let dlq_ack = wal
+        .append_dlq(quota_entry("db.dlq_full", 64, 3, one), reason())
+        .await
+        .unwrap();
+    let cp = wal.checkpoint().await.unwrap();
+    assert_eq!(cp.pending_count, 1);
+    assert_eq!(cp.dlq_count, 1);
+    assert_eq!(wal.dlq_entries().await.unwrap().len(), 1);
+    wal.mark_delivered(a1.batch_id).await.unwrap();
+    wal.mark_delivered(dlq_ack.batch_id)
+        .await
+        .expect_err("Dlq -> Delivered запрещён");
+}
+
+#[tokio::test]
+async fn table_quota_recovers_pending_only_and_shrunk_limit_blocks_until_drained() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let reason = || DlqReason::clickhouse_permanent(Some(400), Some(60), "bad".into());
+
+    let (a1_id, a2_id, a3_id, frame_sum) = {
+        let wal = WalOutbox::open(cfg.clone()).await.unwrap();
+        let a1 = wal
+            .append(quota_entry("db.rec", 100, 1, TableQuota::default()))
+            .await
+            .unwrap();
+        let a2 = wal
+            .append(quota_entry("db.rec", 100, 2, TableQuota::default()))
+            .await
+            .unwrap();
+        let a3 = wal
+            .append(quota_entry("db.rec", 100, 3, TableQuota::default()))
+            .await
+            .unwrap();
+        // За gap: один Delivered и один Dlq — после рестарта они не занимают квоту.
+        let d1 = wal
+            .append(quota_entry("db.rec", 100, 4, TableQuota::default()))
+            .await
+            .unwrap();
+        let q1 = wal
+            .append(quota_entry("db.rec", 100, 5, TableQuota::default()))
+            .await
+            .unwrap();
+        wal.mark_delivered(d1.batch_id).await.unwrap();
+        wal.mark_dlq(q1.batch_id, reason()).await.unwrap();
+        wal.shutdown().await.unwrap();
+        drop(wal);
+        (a1.batch_id, a2.batch_id, a3.batch_id, a3.frame_bytes * 3)
+    };
+
+    let wal = WalOutbox::open(cfg.clone()).await.unwrap();
+    // Восстановлено 3 Pending-записи db.rec: квота на 2 блокирует append без паники и удалений.
+    let shrunk = quota(Some(frame_sum), Some(2));
+    assert!(matches!(
+        wal.append(quota_entry("db.rec", 100, 10, shrunk)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    assert_eq!(wal.checkpoint().await.unwrap().pending_count, 3);
+
+    // Точный байтовый лимит на восстановленный объём: 4-й кадр не помещается.
+    let exact_bytes = quota(Some(frame_sum), None);
+    assert!(matches!(
+        wal.append(quota_entry("db.rec", 100, 11, exact_bytes))
+            .await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    // После доставки двух батчей остаётся один Pending: освобождается место и по байтам, и по штукам.
+    wal.mark_delivered(a1_id).await.unwrap();
+    wal.mark_delivered(a2_id).await.unwrap();
+    let next = wal
+        .append(quota_entry("db.rec", 100, 12, shrunk))
+        .await
+        .unwrap();
+    assert!(matches!(
+        wal.append(quota_entry("db.rec", 100, 13, shrunk)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    wal.mark_delivered(a2_id).await.unwrap();
+    wal.mark_delivered(a3_id).await.unwrap();
+    wal.mark_delivered(next.batch_id).await.unwrap();
+    assert_eq!(wal.checkpoint().await.unwrap().pending_count, 0);
+    wal.append(quota_entry("db.rec", 100, 14, shrunk))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn table_quota_hot_reload_counts_entries_accepted_before_quota_enabled() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let wal = WalOutbox::open(cfg).await.unwrap();
+
+    // Принимаем два батча без квоты; учёт в table_pending ведётся для всех потоков.
+    let first = wal
+        .append(quota_entry("db.reload", 64, 1, TableQuota::default()))
+        .await
+        .unwrap();
+    wal.append(quota_entry("db.reload", 64, 2, TableQuota::default()))
+        .await
+        .unwrap();
+
+    // Включаем квоту на 2 без переоткрытия WAL: уже накопленные записи блокируют третью.
+    let reloaded = quota(None, Some(2));
+    assert!(matches!(
+        wal.append(quota_entry("db.reload", 64, 3, reloaded)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    // Соседний поток без квоты продолжает принимать записи.
+    wal.append(quota_entry("db.other", 64, 4, TableQuota::default()))
+        .await
+        .unwrap();
+
+    wal.mark_delivered(first.batch_id).await.unwrap();
+    wal.append(quota_entry("db.reload", 64, 5, reloaded))
+        .await
+        .unwrap();
+
+    // Отключение квоты (Some(0)) через новый снимок сразу снимает ограничение.
+    let disabled = quota(Some(0), Some(0));
+    for i in 6..12u64 {
+        wal.append(quota_entry("db.reload", 64, i, disabled))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn table_quota_faults_do_not_leak_or_double_release_pending() {
+    use crate::wal::actor::FaultKind;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.high_watermark_pct = 100;
+    let reason = || DlqReason::clickhouse_permanent(Some(400), Some(16), "bad".into());
+    let two = quota(None, Some(2));
+
+    let (kept_id, released_id, frame_bytes) = {
+        let wal = WalOutbox::open(cfg.clone()).await.unwrap();
+
+        // 1. Сбои append (short write в dedup.log и ENOSPC в сегменте) не занимают слот квоты.
+        wal.inject_fault(FaultKind::DedupShortWrite).await;
+        assert!(
+            wal.append(quota_entry("db.fault", 100, 1, two))
+                .await
+                .is_err()
+        );
+        wal.inject_fault(FaultKind::SegmentEnospc).await;
+        assert!(
+            wal.append(quota_entry("db.fault", 100, 2, two))
+                .await
+                .is_err()
+        );
+
+        // После двух неудачных append в квоту 2 помещаются ровно два успешных Pending.
+        let first = wal
+            .append(quota_entry("db.fault", 100, 3, two))
+            .await
+            .unwrap();
+        let second = wal
+            .append(quota_entry("db.fault", 100, 4, two))
+            .await
+            .unwrap();
+        assert_eq!(first.frame_bytes, second.frame_bytes);
+        assert!(matches!(
+            wal.append(quota_entry("db.fault", 100, 5, two)).await,
+            Err(OutboxError::StorageFull { .. })
+        ));
+
+        // 2. Сбой mark_delivered (ENOSPC) не списывает слот; повторный mark списывает ровно один раз,
+        // а идемпотентный повтор не списывает чужой слот.
+        wal.inject_fault(FaultKind::DeliveredEnospc).await;
+        assert!(wal.mark_delivered(first.batch_id).await.is_err());
+        assert!(matches!(
+            wal.append(quota_entry("db.fault", 100, 6, two)).await,
+            Err(OutboxError::StorageFull { .. })
+        ));
+        wal.mark_delivered(first.batch_id).await.unwrap();
+        wal.mark_delivered(first.batch_id).await.unwrap();
+        let third = wal
+            .append(quota_entry("db.fault", 100, 7, two))
+            .await
+            .unwrap();
+        assert!(matches!(
+            wal.append(quota_entry("db.fault", 100, 8, two)).await,
+            Err(OutboxError::StorageFull { .. })
+        ));
+
+        // 3. Сбой mark_dlq (ENOSPC) также сохраняет учёт до успешного перехода.
+        wal.inject_fault(FaultKind::DlqEnospc).await;
+        assert!(wal.mark_dlq(second.batch_id, reason()).await.is_err());
+        assert!(matches!(
+            wal.append(quota_entry("db.fault", 100, 9, two)).await,
+            Err(OutboxError::StorageFull { .. })
+        ));
+        wal.mark_dlq(second.batch_id, reason()).await.unwrap();
+        wal.mark_dlq(second.batch_id, reason()).await.unwrap();
+
+        // Третий батч остаётся Pending для проверки recovery.
+        wal.shutdown().await.unwrap();
+        drop(wal);
+        (third.batch_id, second.batch_id, first.frame_bytes)
+    };
+
+    // После переоткрытия восстановлен ровно 1 Pending: по байтам места нет, по штукам — ещё один.
+    let reopened = WalOutbox::open(cfg).await.unwrap();
+    let cp = reopened.checkpoint().await.unwrap();
+    assert_eq!(cp.pending_count, 1);
+    assert_eq!(cp.dlq_count, 1);
+    let byte_quota = quota(Some(frame_bytes), None);
+    assert!(matches!(
+        reopened
+            .append(quota_entry("db.fault", 100, 10, byte_quota))
+            .await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    let extra = reopened
+        .append(quota_entry("db.fault", 100, 11, two))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.append(quota_entry("db.fault", 100, 12, two)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+
+    reopened.mark_delivered(kept_id).await.unwrap();
+    reopened.mark_delivered(kept_id).await.unwrap();
+    let last = reopened
+        .append(quota_entry("db.fault", 100, 13, two))
+        .await
+        .unwrap();
+    reopened
+        .mark_delivered(released_id)
+        .await
+        .expect_err("Dlq -> Delivered запрещён");
+    assert!(matches!(
+        reopened.append(quota_entry("db.fault", 100, 14, two)).await,
+        Err(OutboxError::StorageFull { .. })
+    ));
+    reopened.mark_delivered(extra.batch_id).await.unwrap();
+    reopened.mark_delivered(last.batch_id).await.unwrap();
+    assert_eq!(reopened.checkpoint().await.unwrap().pending_count, 0);
     reopened.shutdown().await.unwrap();
 }
 

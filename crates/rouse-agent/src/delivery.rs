@@ -968,6 +968,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1016,6 +1017,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1065,6 +1067,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1128,6 +1131,7 @@ mod tests {
                 metadata,
                 payload: encode_arrow_ipc(&batch).unwrap(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1174,6 +1178,7 @@ mod tests {
                     metadata: meta(id),
                     payload: sample_arrow_ipc(),
                     durability: Durability::Relaxed,
+                    table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
                 })
@@ -1279,6 +1284,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1324,6 +1330,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1463,6 +1470,7 @@ mod tests {
                         metadata: meta(id),
                         payload: sample_arrow_ipc(),
                         durability: Durability::Relaxed,
+                        table_quota: rouse_store::TableQuota::default(),
                         #[cfg(feature = "otel")]
                         trace_context: None,
                     })
@@ -1560,6 +1568,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })
@@ -1648,6 +1657,7 @@ mod tests {
                 metadata: meta(id),
                 payload: sample_arrow_ipc(),
                 durability: Durability::Relaxed,
+                table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
             })

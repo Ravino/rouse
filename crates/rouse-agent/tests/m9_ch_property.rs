@@ -600,6 +600,7 @@ async fn live_clickhouse_roundtrip_from_reopened_wal_without_registry() {
                     metadata: meta,
                     payload: encode_arrow_ipc(batch).unwrap(),
                     durability: Durability::GroupSync,
+                    table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
                 })
@@ -773,6 +774,7 @@ async fn empty_native_batch_repro() {
             },
             payload: encode_arrow_ipc(&sub).unwrap(),
             durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
         })

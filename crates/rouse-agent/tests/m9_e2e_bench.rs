@@ -301,6 +301,7 @@ async fn e2e_latency_and_throughput() {
                     metadata: meta,
                     payload: ipc.clone(),
                     durability: Durability::Relaxed,
+                    table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
                 })

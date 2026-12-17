@@ -19,6 +19,10 @@ routes:
     default_pool: default
     policy:
       type: explicit
+    # Квота потока на объём незавершённых записей в WAL (0 или null — без лимита).
+    max_outbox_bytes: 0
+    # Квота потока на число незавершённых батчей в WAL (0 или null — без лимита; > 0 — квота).
+    max_pending_batches: 1024
     shards:
       0: shard0
     pools:

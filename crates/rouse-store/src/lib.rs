@@ -17,7 +17,7 @@ pub use error::OutboxError;
 pub use memory::InMemoryOutbox;
 pub use outbox::{
     Checkpoint, DlqEntry, DlqReason, Durability, NewOutboxEntry, Outbox, OutboxAck, OutboxCursor,
-    OutboxEntry, ReadLimits, RecoveryState,
+    OutboxEntry, ReadLimits, RecoveryState, TableQuota,
 };
 pub use pool::{BufferPool, BufferPoolConfig, PooledBuffer};
 pub use wal::{WalConfig, WalOutbox, new_wal_entry};

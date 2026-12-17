@@ -1949,4 +1949,91 @@ otel:
             assert_eq!(otel.max_export_batch_size, 512);
         }
     }
+
+    #[test]
+    fn table_quotas_parse_zero_positive_and_reject_negative() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+
+        let base = src
+            .parse_and_compile(&valid_toml(1), ConfigFormat::Toml)
+            .unwrap();
+        let base_route = &base.routes.streams["db.events"];
+        assert_eq!(base_route.max_outbox_bytes, None);
+        assert_eq!(base_route.max_pending_batches, None);
+
+        // 0 означает отсутствие per-table лимита и проходит валидацию.
+        let zero_toml = valid_toml(2).replace(
+            "policy = { type = \"explicit\" }",
+            "policy = { type = \"explicit\" }\nmax_outbox_bytes = 0\nmax_pending_batches = 0",
+        );
+        let zero = src
+            .parse_and_compile(&zero_toml, ConfigFormat::Toml)
+            .unwrap();
+        let route = &zero.routes.streams["db.events"];
+        assert_eq!(route.max_outbox_bytes, Some(0));
+        assert_eq!(route.max_pending_batches, Some(0));
+
+        let quota_toml = valid_toml(3).replace(
+            "policy = { type = \"explicit\" }",
+            "policy = { type = \"explicit\" }\nmax_outbox_bytes = 1048576\nmax_pending_batches = 512",
+        );
+        let quota = src
+            .parse_and_compile(&quota_toml, ConfigFormat::Toml)
+            .unwrap();
+        let route = &quota.routes.streams["db.events"];
+        assert_eq!(route.max_outbox_bytes, Some(1_048_576));
+        assert_eq!(route.max_pending_batches, Some(512));
+        assert_ne!(quota.bundle_hash, base.bundle_hash);
+
+        let yaml_quota = serde_yaml::to_string(&AgentConfig {
+            generation: 3,
+            listen_http: "127.0.0.1:13380".parse().unwrap(),
+            outbox_dir: PathBuf::from("/var/lib/rouse/outbox"),
+            max_outbox_bytes: 8 << 30,
+            ingress: IngressConfig::default(),
+            routes: quota.routes.streams.clone(),
+            schemas: BTreeMap::new(),
+            transforms: Vec::new(),
+            control: None,
+            kafka_pull: Vec::new(),
+            p2p: None,
+            otel: None,
+        })
+        .unwrap();
+        let from_yaml = src
+            .parse_and_compile(&yaml_quota, ConfigFormat::Yaml)
+            .unwrap();
+        assert_eq!(from_yaml.bundle_hash, quota.bundle_hash);
+
+        // Отрицательные квоты отклоняются десериализацией unsigned-типов через ConfigError::Parse.
+        for (field, value) in [("max_outbox_bytes", "-1"), ("max_pending_batches", "-5")] {
+            let bad_toml = valid_toml(4).replace(
+                "policy = { type = \"explicit\" }",
+                &format!("policy = {{ type = \"explicit\" }}\n{field} = {value}"),
+            );
+            let err = src
+                .parse_and_compile(&bad_toml, ConfigFormat::Toml)
+                .expect_err("отрицательная квота TOML обязана отклоняться");
+            match err {
+                ConfigError::Parse(msg) => {
+                    assert!(msg.contains(field), "в ошибке {msg:?} нет имени {field}");
+                }
+                other => panic!("ожидался ConfigError::Parse, получено {other:?}"),
+            }
+
+            let bad_yaml = format!(
+                "generation: 4\nlisten_http: \"127.0.0.1:13380\"\nroutes:\n  db.events:\n    default_pool: default\n    policy:\n      type: explicit\n    {field}: {value}\n    pools:\n      default:\n        compression: None\n        max_in_flight: 8\n        replicas:\n          - endpoint: \"http://127.0.0.1:8123\"\n            weight: 10\n"
+            );
+            let err = src
+                .parse_and_compile(&bad_yaml, ConfigFormat::Yaml)
+                .expect_err("отрицательная квота YAML обязана отклоняться");
+            match err {
+                ConfigError::Parse(msg) => {
+                    assert!(msg.contains(field), "в ошибке {msg:?} нет имени {field}");
+                }
+                other => panic!("ожидался ConfigError::Parse, получено {other:?}"),
+            }
+        }
+    }
 }
