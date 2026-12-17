@@ -1,0 +1,40 @@
+[package]
+name = "rouse-store"
+description = "Контракты Outbox/WAL, контрольных точек, DLQ и пулов буферов Rouse 2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+otel = ["rouse-telemetry/otel", "dep:tracing"]
+
+[dependencies]
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+crc32c = { workspace = true }
+rouse-core = { workspace = true }
+rouse-telemetry = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[bench]]
+name = "buffer_pool"
+harness = false
+
+[[bench]]
+name = "wal_append"
+harness = false
