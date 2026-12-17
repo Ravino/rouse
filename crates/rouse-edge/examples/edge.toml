@@ -1,0 +1,44 @@
+# Адрес HTTP/1.1 + HTTP/2 (gRPC RouseStream) + GET /.well-known/rouse-edge
+listen = "127.0.0.1:13381"
+# Адрес постоянного бинарного TCP Meow (tcp-meow). Закомментируйте или null для отключения.
+listen_meow = "127.0.0.1:13382"
+
+# Базовый URL ClickHouse HTTP-интерфейса
+upstream = "http://127.0.0.1:8123"
+# Опциональные учётные данные upstream (если клиент не передал Authorization)
+upstream_username = "default"
+upstream_password = ""
+
+# Жёсткий лимит одновременных запросов к ClickHouse (общий для HTTP-прокси и RouseStream)
+max_concurrent_requests = 256
+max_batch_bytes = 67108864
+max_buffer_bytes = 536870912
+
+# Начальное прикладное окно кредитов RouseStream (батчей и байт в полёте)
+max_in_flight_batches = 1024
+max_in_flight_bytes = 536870912
+
+# Сколько ждать свободный слот ClickHouse перед ответом 429/503 + Retry-After (мс)
+admission_timeout_ms = 50
+retry_after_secs = 1
+upstream_timeout_secs = 300
+
+# Опциональный TLS на стороне Edge (HTTP/gRPC и TCP Meow)
+# [tls]
+# cert_path = "/etc/rouse/tls/cert.pem"
+# key_path = "/etc/rouse/tls/key.pem"
+# client_ca_path = "/etc/rouse/tls/ca.pem" # опционально: mTLS
+
+# Опциональная сквозная OpenTelemetry-трассировка (OTLP/gRPC).
+# Раскомментируйте секцию для включения; сборка без фичи `otel` вернёт ошибку при enabled = true.
+# [otel]
+# enabled = true
+# endpoint = "http://127.0.0.1:4317"
+# protocol = "grpc"
+# service_name = "rouse-edge"
+# sample_ratio = 1.0
+# max_queue_size = 2048
+# max_export_batch_size = 512
+# scheduled_delay_ms = 1000
+# export_timeout_ms = 2000
+# shutdown_timeout_ms = 2000
