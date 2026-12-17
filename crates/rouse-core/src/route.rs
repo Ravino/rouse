@@ -530,8 +530,8 @@ impl PoolConfig {
                     endpoint: replica.endpoint.clone(),
                 });
             }
-            let normalized = normalize_endpoint(&replica.endpoint);
-            if !seen.insert(normalized) {
+            let canonical = normalize_endpoint(&replica.endpoint)?;
+            if !seen.insert(endpoint_dedup_key(&canonical)) {
                 return Err(RouteError::DuplicateEndpoint {
                     pool: pool.to_owned(),
                     endpoint: replica.endpoint.clone(),
@@ -545,20 +545,215 @@ impl PoolConfig {
     }
 }
 
-/// Убирает схему и хвостовой `/`, чтобы `http://CH:8123/` и `ch:8123` не считались разными.
-fn normalize_endpoint(endpoint: &str) -> String {
+/// Порт HTTP-интерфейса ClickHouse по умолчанию для короткой записи без порта.
+const DEFAULT_CLICKHOUSE_HTTP_PORT: u16 = 8123;
+
+/// Нормализует адрес реплики ClickHouse в полный HTTP(S) URL.
+///
+/// Запись без схемы дополняется схемой `http://` и портом `8123`, если порт явно не задан:
+/// - `"127.0.0.1"` / `"ch-01.internal"` → `"http://127.0.0.1:8123"` / `"http://ch-01.internal:8123"`;
+/// - `"ch-01.internal:9000"` → `"http://ch-01.internal:9000"`;
+/// - `"127.0.0.1:8123/ "` → `"http://127.0.0.1:8123/"`;
+/// - `"::1"` / `"[::1]"` → `"http://[::1]:8123"`, `"[::1]:9000"` → `"http://[::1]:9000"`.
+///
+/// Адреса с явной схемой `http://` или `https://` проверяются и возвращаются как есть
+/// (включая явные порты 80/443/8443 и пути). Пустые адреса, пробелы внутри хоста,
+/// неподдерживаемые схемы, невалидные IP и порты вне `1..=65535` отклоняются.
+pub fn normalize_endpoint(endpoint: &str) -> Result<String, RouteError> {
     let trimmed = endpoint.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Err(invalid_endpoint(endpoint, "пустой адрес"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid_endpoint(
+            endpoint,
+            "адрес содержит пробелы или управляющие символы",
+        ));
+    }
+
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let (authority, _) = split_authority(&trimmed[scheme_end + 3..]);
+            validate_authority(endpoint, authority, None)?;
+            return Ok(trimmed.to_owned());
+        }
+        return Err(invalid_endpoint(
+            endpoint,
+            "поддерживаются только схемы http:// и https://",
+        ));
+    }
+
+    let (authority, suffix) = split_authority(trimmed);
+    let host_port = validate_authority(endpoint, authority, Some(DEFAULT_CLICKHOUSE_HTTP_PORT))?;
+    Ok(format!("http://{host_port}{suffix}"))
+}
+
+fn invalid_endpoint(endpoint: &str, reason: &'static str) -> RouteError {
+    RouteError::InvalidEndpoint {
+        endpoint: endpoint.to_owned(),
+        reason,
+    }
+}
+
+/// Отделяет authority от пути, query или fragment.
+fn split_authority(rest: &str) -> (&str, &str) {
+    match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    }
+}
+
+/// Ключ поиска дублей: без схемы, хвостовых `/` и с учётом нечувствительности к регистру.
+fn endpoint_dedup_key(canonical: &str) -> String {
+    let without_scheme = match canonical.find("://") {
+        Some(idx)
+            if canonical[..idx].eq_ignore_ascii_case("http")
+                || canonical[..idx].eq_ignore_ascii_case("https") =>
+        {
+            &canonical[idx + 3..]
+        }
+        _ => canonical,
+    };
     without_scheme.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Проверяет authority вида `[userinfo@]host[:port]` и подставляет `default_port`, если задан.
+fn validate_authority(
+    original: &str,
+    authority: &str,
+    default_port: Option<u16>,
+) -> Result<String, RouteError> {
+    if authority.is_empty() {
+        return Err(invalid_endpoint(original, "отсутствует хост"));
+    }
+    let (prefix, host_port) = match authority.rfind('@') {
+        Some(idx) => {
+            let (userinfo, rest) = authority.split_at(idx);
+            if userinfo.is_empty()
+                || rest.len() <= 1
+                || userinfo.contains('@')
+                || !userinfo.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(invalid_endpoint(original, "некорректные учётные данные"));
+            }
+            (&authority[..=idx], &rest[1..])
+        }
+        None => ("", authority),
+    };
+
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| invalid_endpoint(original, "незакрытая скобка IPv6-адреса"))?;
+        let ipv6 = &after_open[..close];
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid_endpoint(original, "некорректный IPv6-адрес"));
+        }
+        let tail = &after_open[close + 1..];
+        if tail.is_empty() {
+            return match default_port {
+                Some(port) => Ok(format!("{prefix}[{ipv6}]:{port}")),
+                None => Ok(format!("{prefix}[{ipv6}]")),
+            };
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            validate_port(original, port)?;
+            return Ok(format!("{prefix}[{ipv6}]:{port}"));
+        }
+        return Err(invalid_endpoint(
+            original,
+            "некорректный суффикс после IPv6-адреса",
+        ));
+    }
+
+    let colon_count = host_port.bytes().filter(|&b| b == b':').count();
+    match colon_count {
+        0 => {
+            validate_hostname(original, host_port)?;
+            match default_port {
+                Some(port) => Ok(format!("{prefix}{host_port}:{port}")),
+                None => Ok(format!("{prefix}{host_port}")),
+            }
+        }
+        1 => {
+            let (host, port) = host_port
+                .split_once(':')
+                .ok_or_else(|| invalid_endpoint(original, "некорректный host:port"))?;
+            validate_hostname(original, host)?;
+            validate_port(original, port)?;
+            Ok(format!("{prefix}{host_port}"))
+        }
+        _ => {
+            if host_port.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(invalid_endpoint(
+                    original,
+                    "некорректный адрес или IPv6 с портом без квадратных скобок",
+                ));
+            }
+            match default_port {
+                Some(port) => Ok(format!("{prefix}[{host_port}]:{port}")),
+                None => Err(invalid_endpoint(
+                    original,
+                    "IPv6-адрес в URL со схемой должен быть в квадратных скобках",
+                )),
+            }
+        }
+    }
+}
+
+fn validate_hostname(original: &str, host: &str) -> Result<(), RouteError> {
+    if host.is_empty() {
+        return Err(invalid_endpoint(original, "отсутствует хост"));
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(invalid_endpoint(original, "некорректный IPv4-адрес"));
+    }
+    let valid_labels = host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    if !valid_labels {
+        return Err(invalid_endpoint(original, "некорректное DNS-имя хоста"));
+    }
+    Ok(())
+}
+
+fn validate_port(original: &str, port: &str) -> Result<(), RouteError> {
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_endpoint(
+            original,
+            "некорректный порт (ожидается 1..=65535)",
+        ));
+    }
+    match port.parse::<u16>() {
+        Ok(1..=65535) => Ok(()),
+        _ => Err(invalid_endpoint(
+            original,
+            "некорректный порт (ожидается 1..=65535)",
+        )),
+    }
 }
 
 /// Одна реплика ClickHouse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaConfig {
     /// HTTP-адрес узла ClickHouse или Rouse Edge.
+    ///
+    /// Допускается короткая запись без схемы `http://`: голый IPv4 или DNS-имя без порта
+    /// (`"127.0.0.1"`, `"ch-01.internal"`) дополняются портом `8123`
+    /// (`"http://127.0.0.1:8123"`). Явные порт и путь сохраняются
+    /// (`"ch-01.internal:9000"`, `"127.0.0.1:8123/"`), а IPv6 записывается как `"::1"`,
+    /// `"[::1]"` или `"[::1]:9000"`. Явные схемы `http://` и `https://` используются без изменений.
     pub endpoint: String,
     /// Априорная ёмкость (ненулевой вес).
     pub weight: u32,
@@ -689,6 +884,131 @@ mod tests {
             snap.validate(),
             Err(RouteError::ZeroMaxInFlight { .. })
         ));
+    }
+
+    #[test]
+    fn normalizes_short_and_explicit_endpoints() {
+        let cases = [
+            ("127.0.0.1", "http://127.0.0.1:8123"),
+            ("ch-01.internal", "http://ch-01.internal:8123"),
+            ("localhost:8123", "http://localhost:8123"),
+            ("ch-01.internal:9000", "http://ch-01.internal:9000"),
+            ("127.0.0.1:8123/ ", "http://127.0.0.1:8123/"),
+            ("ch-01.internal/edge", "http://ch-01.internal:8123/edge"),
+            ("::1", "http://[::1]:8123"),
+            ("::1:9000", "http://[::1:9000]:8123"),
+            ("[::1]", "http://[::1]:8123"),
+            ("[::1]:9000", "http://[::1]:9000"),
+            ("[2001:db8::1]/edge", "http://[2001:db8::1]:8123/edge"),
+            ("ch?x=1", "http://ch:8123?x=1"),
+            ("ch:9000#fragment", "http://ch:9000#fragment"),
+            ("[::1]?x=1", "http://[::1]:8123?x=1"),
+            (
+                "user:pass@ch:9000/path?q=1#frag",
+                "http://user:pass@ch:9000/path?q=1#frag",
+            ),
+            (
+                "http://user:pass@ch:9000/path?q=1#frag",
+                "http://user:pass@ch:9000/path?q=1#frag",
+            ),
+            ("http://127.0.0.1", "http://127.0.0.1"),
+            ("http://127.0.0.1:8123/ ", "http://127.0.0.1:8123/"),
+            ("http://ch:80/path", "http://ch:80/path"),
+            ("https://ch:8443/", "https://ch:8443/"),
+            ("https://ch:443", "https://ch:443"),
+            ("https://[::1]:8443/path", "https://[::1]:8443/path"),
+            ("HTTP://ch:8123", "HTTP://ch:8123"),
+            ("HTTPS://CH", "HTTPS://CH"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_endpoint(input).unwrap(),
+                expected,
+                "неверная нормализация для {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_endpoints() {
+        let invalid = [
+            "",
+            "   ",
+            "http://",
+            "https://",
+            "ch host",
+            "ch\t01",
+            "ch\n01",
+            ":8123",
+            "ch:",
+            "ch:abc",
+            "ch:0",
+            "ch:70000",
+            "[::1",
+            "[not-ipv6]",
+            "[::1]extra",
+            "::gg",
+            "999.999.1.1",
+            "ftp://ch:21",
+            "ch@@bad",
+            "http://::1",
+            "http://::1:8123",
+        ];
+        for input in invalid {
+            assert!(
+                matches!(
+                    normalize_endpoint(input),
+                    Err(RouteError::InvalidEndpoint { .. })
+                ),
+                "ожидалась ошибка валидации для {input:?}"
+            );
+        }
+
+        let mut snap = sample_route();
+        snap.streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas[0]
+            .endpoint = "ch:99999".to_owned();
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::InvalidEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn deduplicates_endpoints_by_canonical_form() {
+        let mut snap = sample_route();
+        let replicas = &mut snap
+            .streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas;
+        replicas[0].endpoint = "ch".to_owned();
+        replicas.push(ReplicaConfig {
+            endpoint: "HTTP://CH:8123/".to_owned(),
+            weight: 1,
+        });
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::DuplicateEndpoint { .. })
+        ));
+
+        snap.streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas[1]
+            .endpoint = "http://ch:8124".to_owned();
+        snap.validate().unwrap();
     }
 
     #[test]

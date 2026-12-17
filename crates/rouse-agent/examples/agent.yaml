@@ -35,7 +35,9 @@ routes:
         compression: !Zstd { level: 3 }
         max_in_flight: 8
         replicas:
-          - endpoint: "http://127.0.0.1:8123"
+          # Короткая запись без схемы и порта: по умолчанию подставляются http:// и порт 8123
+          # (эквивалентно "http://127.0.0.1:8123").
+          - endpoint: "127.0.0.1"
             weight: 100
       shard0:
         compression: !Zstd { level: 3 }

@@ -566,17 +566,23 @@ impl Router {
             }
             let mut nodes = Vec::with_capacity(config.replicas.len());
             for replica in &config.replicas {
-                if let Some(existing) = reused.get(&replica.endpoint)
+                let endpoint = rouse_core::normalize_endpoint(&replica.endpoint)
+                    .map_err(|err| RouterError::Client(err.to_string()))?;
+                if let Some(existing) = reused.get(&endpoint)
                     && existing.static_weight == replica.weight
                     && existing.max_in_flight == config.max_in_flight
                 {
                     nodes.push(Arc::clone(existing));
                     continue;
                 }
-                let egress = (self.client_factory)(replica, config.max_in_flight)
-                    .map_err(|err| RouterError::Client(format!("{}: {err}", replica.endpoint)))?;
+                let normalized_replica = ReplicaConfig {
+                    endpoint: endpoint.clone(),
+                    weight: replica.weight,
+                };
+                let egress = (self.client_factory)(&normalized_replica, config.max_in_flight)
+                    .map_err(|err| RouterError::Client(format!("{endpoint}: {err}")))?;
                 nodes.push(Arc::new(NodeRuntime::new(
-                    replica.endpoint.clone(),
+                    endpoint,
                     replica.weight,
                     config.max_in_flight,
                     self.config.max_queued_per_node,
@@ -805,6 +811,31 @@ mod tests {
             max_outbox_bytes: None,
             max_pending_batches: None,
         }
+    }
+
+    #[test]
+    fn pool_construction_normalizes_endpoint_for_http_egress() {
+        let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
+            "db.t",
+            stream_route("pa", &[], &[("pa", "127.0.0.1")]),
+        )])));
+        let seen_urls = Arc::new(Mutex::new(Vec::new()));
+        let factory_urls = Arc::clone(&seen_urls);
+        let factory: Arc<ReplicaClientFactory> = Arc::new(move |replica, _| {
+            let egress: Arc<dyn DynEgress> = Arc::new(crate::ch_http::ClickHouseHttpEgress::new(
+                crate::ch_http::ClickHouseHttpConfig::new(&replica.endpoint, "default", ""),
+            )?);
+            factory_urls.lock().unwrap().push(replica.endpoint.clone());
+            Ok(egress)
+        });
+        let router = Router::with_client_factory(store, RouterConfig::default(), factory);
+        router
+            .resolve("db.t", RouteTarget::DefaultPool, None)
+            .expect("короткий endpoint должен нормализоваться в рабочий URL");
+        assert_eq!(
+            seen_urls.lock().unwrap().as_slice(),
+            ["http://127.0.0.1:8123"]
+        );
     }
 
     #[tokio::test]

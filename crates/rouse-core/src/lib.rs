@@ -38,7 +38,7 @@ pub use id::{BatchId, BundleHash, Generation, SchemaId};
 pub use route::{
     MissingHashKeyPolicy, PinnedRoute, PoolConfig, ReplicaConfig, ResolvedRoute, RouteSnapshot,
     ShardKeyValue, ShardPolicy, StreamRoute, TimeUnit, bucket_for_values, encode_shard_key,
-    shard_key_bucket,
+    normalize_endpoint, shard_key_bucket,
 };
 pub use schema::{ColumnMapping, SchemaDefinition, SchemaFormat, SchemaSnapshot};
 pub use snapshot::{MAX_CANONICAL_BUNDLE_BYTES, RuntimeSnapshot, SnapshotStore, TransformSpec};

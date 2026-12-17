@@ -1305,8 +1305,15 @@ fn default_max_outbox_bytes() -> u64 {
 
 impl AgentConfig {
     /// Компилирует локальный конфиг в неизменяемый [`RuntimeSnapshot`] с BLAKE3-хешем.
-    pub fn compile(self, created_at_unix_ms: u64) -> Result<RuntimeSnapshot, ConfigError> {
+    pub fn compile(mut self, created_at_unix_ms: u64) -> Result<RuntimeSnapshot, ConfigError> {
         let generation = Generation(self.generation);
+        for route in self.routes.values_mut() {
+            for pool in route.pools.values_mut() {
+                for replica in &mut pool.replicas {
+                    replica.endpoint = rouse_core::normalize_endpoint(&replica.endpoint)?;
+                }
+            }
+        }
         let mut snapshot = RuntimeSnapshot {
             generation,
             bundle_hash: BundleHash::ZERO,
@@ -1370,6 +1377,7 @@ impl LocalConfigSource {
         if let Some(startup) = self.startup.lock().ok().and_then(|guard| guard.clone()) {
             startup.check_unchanged(&StartupConfig::from(&parsed))?;
         }
+        parsed.ingress.validate(parsed.listen_http)?;
         Ok(parsed)
     }
 
@@ -1667,6 +1675,23 @@ weight = 10
         assert!(src.apply_text(&zero_weight, ConfigFormat::Toml).is_err());
         assert_eq!(store.load().generation, good.generation);
         assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn compile_normalizes_short_replica_endpoint_and_rejects_invalid() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let short = valid_toml(1).replace("http://127.0.0.1:8123", "ch-01.internal");
+        let snap = src.apply_text(&short, ConfigFormat::Toml).unwrap();
+        let replicas = &snap.routes.streams["db.events"].pools["default"].replicas;
+        assert_eq!(replicas[0].endpoint, "http://ch-01.internal:8123");
+
+        let bad = valid_toml(2).replace("http://127.0.0.1:8123", "ch-01:99999");
+        assert!(matches!(
+            src.apply_text(&bad, ConfigFormat::Toml),
+            Err(ConfigError::Route(RouteError::InvalidEndpoint { .. }))
+        ));
+        assert_eq!(store.load().generation, Generation(1));
     }
 
     #[test]

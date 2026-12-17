@@ -92,6 +92,14 @@ pub enum RouteError {
         /// Адрес реплики.
         endpoint: String,
     },
+    /// Некорректный адрес реплики ClickHouse.
+    #[error("некорректный адрес реплики {endpoint:?}: {reason}")]
+    InvalidEndpoint {
+        /// Исходный адрес реплики.
+        endpoint: String,
+        /// Причина ошибки валидации.
+        reason: &'static str,
+    },
     /// Переполнение суммы весов пула (`u32`).
     #[error("переполнение суммы весов пула {0:?}")]
     WeightOverflow(String),
