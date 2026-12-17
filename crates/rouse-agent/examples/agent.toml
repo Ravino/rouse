@@ -1,0 +1,124 @@
+generation = 1
+listen_http = "127.0.0.1:13380"
+outbox_dir = "/var/lib/rouse/outbox"
+max_outbox_bytes = 8589934592
+
+[ingress]
+listen_grpc = "127.0.0.1:13381"
+max_ingress_bytes = 16777216
+max_in_flight_requests = 256
+max_in_flight_body_bytes = 268435456
+durability = "GroupSync"
+retry_after_secs = 1
+# UDP — опционально, по умолчанию best-effort без ACK:
+# [ingress.udp]
+# listen = "127.0.0.1:13382"
+# max_datagram_bytes = 1400
+# default_stream = "db.events"
+# udp_ack = false
+
+[routes."db.events"]
+default_pool = "default"
+policy = { type = "explicit" }
+
+[routes."db.events".shards]
+0 = "shard0"
+
+[routes."db.events".pools.default]
+compression = { Zstd = { level = 3 } }
+max_in_flight = 8
+
+[[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 100
+
+[routes."db.events".pools.shard0]
+compression = { Zstd = { level = 3 } }
+max_in_flight = 8
+
+[[routes."db.events".pools.shard0.replicas]]
+endpoint = "http://127.0.0.1:8124"
+weight = 100
+
+# Remote Control plane: HTTP требует фичу `control-http`, NATS (`url = "nats://..."`) — `control-nats`.
+# Начальный локальный снапшот выше используется как known-good, если durable-состояние ещё пусто.
+# [control]
+# url = "https://127.0.0.1:13390" # или "nats://127.0.0.1:4222"
+# agent_id = "agent-1"
+# cohort = "canary"
+# state_dir = "/var/lib/rouse/control"
+# max_bundle_bytes = 67108864
+# fetch_timeout_ms = 15000
+# poll_interval_ms = 1000
+# token = "change-me"
+# kv_bucket = "rouse-control"     # только для nats://
+# object_bucket = "rouse-bundles" # только для nats://
+
+# Опциональный P2P offload бандлов (фича `p2p`, startup-only).
+# Доверенный manifest по-прежнему приходит через [control]; P2P-пиры поставляют
+# только проверяемые BLAKE3-чанки, при любой ошибке выполняется fallback на Control.
+# [p2p]
+# listen = "127.0.0.1:13391"
+# bootstrap_peers = ["/ip4/127.0.0.1/tcp/13392/p2p/<peer_id>"]
+# distribution_group = "fleet"
+# region = "eu-1"
+# chunk_bytes = 262144
+# max_inflight_chunks = 8
+# max_inflight_per_peer = 2
+# fetch_timeout_ms = 3000
+# request_timeout_ms = 1500
+# max_staging_bytes = 67108864
+# peer_failure_threshold = 3
+# peer_cooldown_ms = 30000
+# identity_seed_hex = "" # 64 hex-символа ненулевого Ed25519 seed (опционально)
+
+# Kafka pull-источники (startup-only, требуют фичи `kafka`, `arrow` и `schemas`).
+# Параметры разделены на потребитель (`bootstrap_servers`, `security`, `lag_limits`, `batch_limits`)
+# и запись в WAL (`durability`, `retry_backoff_ms`). Без фичи `kafka` секция даёт ошибку старта.
+# [[kafka_pull]]
+# stream = "db.events"
+# schema_id = 1
+# bootstrap_servers = "kafka-1:9093,kafka-2:9093"
+# group_id = "rouse-events-cg"
+# topics = ["events"]
+# auto_offset_reset = "Earliest"
+# durability = "GroupSync"
+# retry_backoff_ms = 200
+# session_timeout_ms = 30000
+# max_poll_interval_ms = 300000
+# revocation_timeout_ms = 10000
+# commit_timeout_ms = 15000
+#
+# [kafka_pull.lag_limits]
+# max_in_flight_records = 10000
+# max_in_flight_bytes = 134217728
+# high_watermark_pct = 80
+# low_watermark_pct = 50
+# channel_capacity = 128
+#
+# [kafka_pull.batch_limits]
+# max_records = 512
+# max_bytes = 4194304
+# max_wait_ms = 20
+#
+# [kafka_pull.security.SaslSsl]
+# mechanism = "ScramSha256"
+# username = "rouse-agent"
+# password = "change-me"
+# # ca_pem = """-----BEGIN CERTIFICATE-----
+# # ...
+# # -----END CERTIFICATE-----"""
+
+# OpenTelemetry-трассировка (startup-only, требует сборки с фичей `otel`).
+# Экспорт идёт по OTLP/gRPC; при переполнении очереди spans отбрасываются без влияния на доставку.
+# [otel]
+# enabled = true
+# endpoint = "http://127.0.0.1:4317"
+# protocol = "grpc"
+# service_name = "rouse-agent"
+# sample_ratio = 1.0
+# max_queue_size = 2048
+# max_export_batch_size = 512
+# scheduled_delay_ms = 1000
+# export_timeout_ms = 2000
+# shutdown_timeout_ms = 2000
