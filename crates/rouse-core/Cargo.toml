@@ -1,0 +1,24 @@
+[package]
+name = "rouse-core"
+description = "Нейтральные доменные типы Rouse 2.0: BatchId, snapshots, NodeFeedback и ошибки"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+tokio = { workspace = true }
+
+[[bench]]
+name = "core_baseline"
+harness = false
