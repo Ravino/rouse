@@ -1910,13 +1910,7 @@ otel:
     #[test]
     fn example_configs_parse_with_commented_and_active_otel_section() {
         for format in [ConfigFormat::Toml, ConfigFormat::Yaml] {
-            // В YAML-примере Compression задан mapping-формой, которую serde_yaml не разбирает
-            // (существующее ограничение примера); заменяем её на None для проверки секции otel.
-            let example = format.default_example().replace(
-                "compression:\n          Zstd:\n            level: 3",
-                "compression: None",
-            );
-            let example = example.as_str();
+            let example = format.default_example();
             let cfg: AgentConfig = match format {
                 ConfigFormat::Toml => toml::from_str(example).unwrap(),
                 ConfigFormat::Yaml => serde_yaml::from_str(example).unwrap(),
