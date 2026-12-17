@@ -10,7 +10,7 @@ Rouse — самостоятельный open-source прокси/батчер �
 - долговечность и дедупликация: write-ahead log `RWL1` с групповой синхронизацией (`GroupSync`),
   непрерывный чекпоинт, дедупликация `RDD1` и `insert_deduplication_token` в ClickHouse,
   durable DLQ для повреждённых и неразбираемых записей;
-- строгая валидация входных данных и конфигурации (TOML/YAML, проверка `--lint` / `--check_config`).
+- строгая валидация входных данных и конфигурации (TOML/YAML, проверка `--lint` / `--check-config`).
 
 ## Возможности
 
@@ -76,10 +76,10 @@ cargo run -p rouse-agent --all-features -- \
   -c crates/rouse-agent/examples/agent.toml --lint
 
 # Edge
-cargo run -p rouse-edge -- -c crates/rouse-edge/examples/edge.toml --check_config
+cargo run -p rouse-edge -- -c crates/rouse-edge/examples/edge.toml --check-config
 
 # Control plane
-cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --check_config
+cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --check-config
 ```
 
 Печать примера конфигурации по умолчанию:
@@ -87,8 +87,8 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 - `rouse-edge --print-default-config`;
 - `rouse-control --print-default-config`.
 
-При успешной проверке `rouse-agent --lint`, `rouse-edge --check_config` и
-`rouse-control --check_config` выводят `IS OK!` и завершаются с кодом `0`; при ошибке
+При успешной проверке `rouse-agent --lint`, `rouse-edge --check-config` и
+`rouse-control --check-config` выводят `IS OK!` и завершаются с кодом `0`; при ошибке
 сообщение пишется в `stderr`, код возврата — `1`. Обратите внимание: `rouse-agent --lint`
 также открывает `outbox_dir` (или `control.state_dir`), поэтому при запуске от непривилегированного
 пользователя задайте доступный для записи каталог вместо `/var/lib/rouse/outbox` из примера.
@@ -120,7 +120,7 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
   и remote Control plane (HTTPS/NATS);
 - `crates/rouse-edge` (бинарь `rouse-edge`) — reverse-proxy перед ClickHouse, семантический
   `EdgeStream` поверх gRPC и `tcp-meow`, отмена запросов через `KILL QUERY ... ASYNC`, TLS/mTLS,
-  CLI (`--check_config`, `--print-default-config`);
+  CLI (`--check-config`, `--print-default-config`);
 - `crates/rouse-control` (бинарь `rouse-control`) — Control plane: манифесты бандлов с монотонным
   generation, волновой/canary-rollout с fail-closed PromQL-гейтами и ожиданием `Activated` ACK,
   HTTP API (`/v1/reports`, `/v1/reports/batch`) и опциональный NATS KV/JetStream;
@@ -465,15 +465,14 @@ kafka_pull:
       max_records: 512
       max_bytes: 4194304
       max_wait_ms: 20
-    security:
-      SaslSsl:
-        mechanism: ScramSha256
-        username: "rouse-agent"
-        password: "<подставить-из-защищенного-хранилища>"
-        # ca_pem: |
-        #   -----BEGIN CERTIFICATE-----
-        #   ...
-        #   -----END CERTIFICATE-----
+    security: !SaslSsl
+      mechanism: ScramSha256
+      username: "rouse-agent"
+      password: "<подставить-из-защищенного-хранилища>"
+      # ca_pem: |
+      #   -----BEGIN CERTIFICATE-----
+      #   ...
+      #   -----END CERTIFICATE-----
     schema_registry:
       url: "http://127.0.0.1:8081"
       wire_format: auto             # auto | required | off
