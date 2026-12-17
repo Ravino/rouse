@@ -1,0 +1,1952 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+use rouse_core::{
+    BundleHash, Generation, ManifestError, RouteError, RuntimeSnapshot, SchemaDefinition, SchemaId,
+    SchemaSnapshot, SnapshotError, SnapshotStore, StreamRoute, TransformSpec,
+};
+use rouse_store::Durability;
+
+/// Ошибки источника конфигурации.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Ошибка чтения файла.
+    #[error("ошибка чтения конфига {path}: {source}")]
+    Io {
+        /// Путь к файлу.
+        path: PathBuf,
+        /// Исходная ошибка.
+        source: std::io::Error,
+    },
+    /// Ошибка синтаксиса TOML/YAML.
+    #[error("ошибка разбора конфига: {0}")]
+    Parse(String),
+    /// Некорректный граф маршрутов.
+    #[error(transparent)]
+    Route(#[from] RouteError),
+    /// Ошибка валидации или fencing снапшота.
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
+    /// Ошибка валидации манифеста или команды Control plane.
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    /// Неизвестный формат конфигурации.
+    #[error("неподдерживаемый формат конфига {0}")]
+    UnsupportedFormat(String),
+    /// Хеш скачанного бандла не совпал с доверенным.
+    #[error("хеш бандла не совпал: ожидался {expected}, получен {actual}")]
+    HashMismatch {
+        /// Доверенный хеш.
+        expected: BundleHash,
+        /// Вычисленный хеш.
+        actual: BundleHash,
+    },
+    /// Бандл превысил максимальный размер.
+    #[error("размер бандла {actual} превысил лимит {limit}")]
+    BundleTooLarge {
+        /// Фактический размер.
+        actual: usize,
+        /// Лимит.
+        limit: u64,
+    },
+    /// Источник конфигурации остановлен.
+    #[error("источник конфигурации остановлен")]
+    Stopped,
+    /// Изменено поле, требующее перезапуска процесса (startup-only).
+    #[error("поле {field:?} доступно только при старте; для его изменения перезапустите процесс")]
+    StartupOnlyChanged {
+        /// Имя startup-only поля.
+        field: &'static str,
+    },
+    /// В конфиге задана секция `[control]` с HTTP URL, но бинарь собран без фичи `control-http`.
+    #[error("секция [control] задана в конфиге, но rouse-agent собран без фичи control-http")]
+    ControlFeatureDisabled,
+    /// В `[control].url` задан `nats://`, но бинарь собран без фичи `control-nats`.
+    #[error("в [control].url задан nats://, но rouse-agent собран без фичи control-nats")]
+    ControlNatsFeatureDisabled,
+    /// В конфиге задана секция `kafka_pull`, но бинарь собран без фичи `kafka`.
+    #[error("секция kafka_pull задана в конфиге, но rouse-agent собран без фичи kafka")]
+    KafkaFeatureDisabled,
+    /// В конфиге задана секция `[p2p]`, но бинарь собран без фичи `p2p`.
+    #[error("секция [p2p] задана в конфиге, но rouse-agent собран без фичи p2p")]
+    P2pFeatureDisabled,
+    /// Ошибка валидации или инициализации секции `[otel]`.
+    #[error(transparent)]
+    Otel(#[from] rouse_telemetry::OtelConfigError),
+    /// Ошибка компиляции схем или VRL-трансформаций при подготовке снапшота.
+    #[error("ошибка подготовки конфигурации: {0}")]
+    Prepare(String),
+    /// Ошибка локального дискового кэша бандлов или `state.json`.
+    #[error("ошибка кэша бандлов: {0}")]
+    Cache(String),
+    /// Ошибка транспорта Control plane (HTTP/NATS).
+    #[error("ошибка транспорта Control plane: {0}")]
+    ControlTransport(String),
+    /// Не удалось восстановить активный и known-good снапшот при старте.
+    #[error("ошибка восстановления конфигурации при старте: {0}")]
+    Recovery(String),
+}
+
+/// Поток обновлений конфигурации от `ConfigSource`.
+pub type ConfigWatch = Pin<Box<dyn Stream<Item = Result<RuntimeSnapshot, ConfigError>> + Send>>;
+
+/// Источник конфигурации (локальный файл по умолчанию или опциональный remote Control).
+pub trait ConfigSource: Send + Sync {
+    /// Загружает и компилирует текущий снапшот.
+    fn load(&self) -> impl Future<Output = Result<RuntimeSnapshot, ConfigError>> + Send;
+
+    /// Возвращает поток валидных новых снапшотов при изменении источника.
+    fn watch(
+        &self,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<ConfigWatch, ConfigError>> + Send;
+}
+
+/// Опциональный fetcher content-addressed бандлов по доверенному BLAKE3-хешу.
+///
+/// P2P-пиры могут поставлять только байты; истиной является `expected_hash`, полученный
+/// по доверенному каналу (HTTPS/NATS).
+pub trait BundleFetcher: Send + Sync {
+    /// Скачивает байты бандла с проверкой размера и BLAKE3-хеша.
+    fn fetch(
+        &self,
+        expected_hash: BundleHash,
+        max_bytes: u64,
+    ) -> impl Future<Output = Result<Bytes, ConfigError>> + Send;
+}
+
+impl<T: BundleFetcher + ?Sized> BundleFetcher for Arc<T> {
+    async fn fetch(&self, expected_hash: BundleHash, max_bytes: u64) -> Result<Bytes, ConfigError> {
+        (**self).fetch(expected_hash, max_bytes).await
+    }
+}
+
+/// Проверяет целостность скачанных байтов бандла до записи в кэш.
+pub fn verify_bundle_bytes(
+    bytes: &[u8],
+    expected_hash: BundleHash,
+    max_bytes: u64,
+) -> Result<(), ConfigError> {
+    if bytes.len() as u64 > max_bytes {
+        return Err(ConfigError::BundleTooLarge {
+            actual: bytes.len(),
+            limit: max_bytes,
+        });
+    }
+    let actual = BundleHash::compute(bytes);
+    if actual != expected_hash {
+        return Err(ConfigError::HashMismatch {
+            expected: expected_hash,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Формат локального файла конфигурации.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    /// TOML (по умолчанию).
+    Toml,
+    /// YAML.
+    Yaml,
+}
+
+impl ConfigFormat {
+    fn from_path(path: &Path) -> Result<Self, ConfigError> {
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("toml")
+        {
+            "toml" => Ok(Self::Toml),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            other => Err(ConfigError::UnsupportedFormat(other.to_owned())),
+        }
+    }
+
+    /// Возвращает текстовый пример конфигурации по умолчанию.
+    pub fn default_example(self) -> &'static str {
+        match self {
+            Self::Toml => include_str!("../examples/agent.toml"),
+            Self::Yaml => include_str!("../examples/agent.yaml"),
+        }
+    }
+}
+
+/// Локальная схема файла конфигурации Rouse Agent (TOML/YAML).
+///
+/// Поля `listen_http`, `outbox_dir` и `max_outbox_bytes` — **startup-only**: сетевой
+/// слушатель и дескриптор Outbox открываются при старте процесса, поэтому их изменение
+/// при горячем reload отклоняется до перезапуска.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    /// Монотонное поколение конфигурации.
+    pub generation: u64,
+    /// Адрес HTTP/gRPC ingest (по умолчанию `127.0.0.1:13380`, **startup-only**).
+    #[serde(default = "default_listen_http")]
+    pub listen_http: SocketAddr,
+    /// Каталог локального Outbox/WAL (**startup-only**).
+    #[serde(default = "default_outbox_dir")]
+    pub outbox_dir: PathBuf,
+    /// Максимальный объём незавершённых данных в Outbox (**startup-only**).
+    #[serde(default = "default_max_outbox_bytes")]
+    pub max_outbox_bytes: u64,
+    /// Параметры reliable push ingress (HTTP/gRPC/UDP, **startup-only**).
+    #[serde(default)]
+    pub ingress: IngressConfig,
+    /// Маршруты потоков (`db.table` -> default pool + explicit `@N`).
+    pub routes: BTreeMap<String, StreamRoute>,
+    /// Схемы по ID.
+    #[serde(default)]
+    pub schemas: BTreeMap<SchemaId, SchemaDefinition>,
+    /// Трансформации.
+    #[serde(default)]
+    pub transforms: Vec<TransformSpec>,
+    /// Опциональное подключение к Rouse Control (startup-only; требует фичу `control-http`).
+    #[serde(default)]
+    pub control: Option<ControlConfig>,
+    /// Опциональные Kafka pull-источники (**startup-only**, требует фичу `kafka`).
+    ///
+    /// В TOML задаётся массивом таблиц `[[kafka_pull]]` (или алиасом `[[kafka]]`).
+    #[serde(default, alias = "kafka")]
+    pub kafka_pull: Vec<KafkaPullEntryConfig>,
+    /// Опциональный P2P offload бандлов (**startup-only**, требует фичу `p2p`).
+    #[serde(default)]
+    pub p2p: Option<P2pSectionConfig>,
+    /// Опциональная OpenTelemetry-трассировка (**startup-only**, требует фичу `otel`).
+    ///
+    /// Отсутствие секции или `enabled = false` выключает трассировку. При сборке
+    /// без фичи `otel` секция валидируется, но `enabled = true` отклоняется ошибкой
+    /// [`rouse_telemetry::OtelConfigError::FeatureDisabled`].
+    #[serde(default)]
+    pub otel: Option<rouse_telemetry::OtelConfig>,
+}
+
+/// Секция `[p2p]` локального конфига агента.
+///
+/// Задаётся только на старте процесса. Доверенный manifest по-прежнему поступает
+/// через `[control]` (HTTPS/NATS); P2P-пиры поставляют лишь проверяемые BLAKE3-чанки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pSectionConfig {
+    /// Адрес P2P TCP/TLS-слушателя.
+    #[serde(default = "default_p2p_listen")]
+    pub listen: SocketAddr,
+    /// Начальные bootstrap-пиры в формате multiaddr с `/p2p/<peer_id>`.
+    #[serde(default)]
+    pub bootstrap_peers: Vec<String>,
+    /// Группа распространения (часть приватного gossipsub-топика).
+    #[serde(default = "default_p2p_group")]
+    pub distribution_group: String,
+    /// Регион развёртывания (часть приватного gossipsub-топика).
+    #[serde(default = "default_p2p_group")]
+    pub region: String,
+    /// Размер запрашиваемого чанка в байтах (4 KiB..=4 MiB).
+    #[serde(default = "default_p2p_chunk_bytes")]
+    pub chunk_bytes: u32,
+    /// Максимум одновременных chunk-запросов на один fetch.
+    #[serde(default = "default_p2p_max_inflight")]
+    pub max_inflight_chunks: usize,
+    /// Максимум одновременных chunk-запросов к одному пиру.
+    #[serde(default = "default_p2p_max_per_peer")]
+    pub max_inflight_per_peer: usize,
+    /// Общий таймаут P2P fetch перед обязательным HTTPS fallback (мс).
+    #[serde(default = "default_p2p_fetch_timeout_ms")]
+    pub fetch_timeout_ms: u64,
+    /// Таймаут одного chunk-запроса (мс).
+    #[serde(default = "default_p2p_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    /// Максимальный размер staging-буфера сборки бандла в памяти (байт).
+    #[serde(default = "default_p2p_max_staging_bytes")]
+    pub max_staging_bytes: usize,
+    /// Порог ошибок пира до временной блокировки.
+    #[serde(default = "default_p2p_failure_threshold")]
+    pub peer_failure_threshold: u32,
+    /// Длительность временной блокировки пира после превышения порога ошибок (мс).
+    #[serde(default = "default_p2p_cooldown_ms")]
+    pub peer_cooldown_ms: u64,
+    /// Опциональный 32-байтный hex seed Ed25519 для стабильного PeerId.
+    #[serde(default)]
+    pub identity_seed_hex: Option<String>,
+}
+
+fn default_p2p_listen() -> SocketAddr {
+    "127.0.0.1:13390".parse().expect("валидный SocketAddr")
+}
+
+fn default_p2p_group() -> String {
+    "default".to_owned()
+}
+
+const fn default_p2p_chunk_bytes() -> u32 {
+    256 << 10
+}
+
+const fn default_p2p_max_inflight() -> usize {
+    8
+}
+
+const fn default_p2p_max_per_peer() -> usize {
+    2
+}
+
+const fn default_p2p_fetch_timeout_ms() -> u64 {
+    3_000
+}
+
+const fn default_p2p_request_timeout_ms() -> u64 {
+    1_500
+}
+
+const fn default_p2p_max_staging_bytes() -> usize {
+    64 << 20
+}
+
+const fn default_p2p_failure_threshold() -> u32 {
+    3
+}
+
+const fn default_p2p_cooldown_ms() -> u64 {
+    30_000
+}
+
+impl P2pSectionConfig {
+    /// Проверяет диапазоны параметров P2P без открытия сокетов.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.distribution_group.trim().is_empty() || self.region.trim().is_empty() {
+            return Err(ConfigError::Parse(
+                "p2p.distribution_group и p2p.region не должны быть пустыми".to_owned(),
+            ));
+        }
+        if !(4096..=4 << 20).contains(&self.chunk_bytes) {
+            return Err(ConfigError::Parse(format!(
+                "p2p.chunk_bytes ({}) должен быть в диапазоне 4096..=4194304",
+                self.chunk_bytes
+            )));
+        }
+        if self.max_inflight_chunks == 0
+            || self.max_inflight_per_peer == 0
+            || self.fetch_timeout_ms == 0
+            || self.request_timeout_ms == 0
+            || self.max_staging_bytes == 0
+            || self.max_staging_bytes > 64 << 20
+            || self.peer_failure_threshold == 0
+        {
+            return Err(ConfigError::Parse(
+                "лимиты p2p.* должны быть > 0, max_staging_bytes <= 67108864".to_owned(),
+            ));
+        }
+        if let Some(seed) = &self.identity_seed_hex {
+            let bytes = hex_to_32(seed).ok_or_else(|| {
+                ConfigError::Parse(
+                    "p2p.identity_seed_hex должен содержать 64 hex-символа ненулевого seed"
+                        .to_owned(),
+                )
+            })?;
+            if bytes == [0u8; 32] {
+                return Err(ConfigError::Parse(
+                    "p2p.identity_seed_hex не должен быть нулевым".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Преобразует секцию в транспортную конфигурацию `rouse-p2p`.
+    #[cfg(feature = "p2p")]
+    pub fn to_p2p_config(&self) -> Result<rouse_p2p::P2pConfig, ConfigError> {
+        self.validate()?;
+        let identity_seed = self
+            .identity_seed_hex
+            .as_deref()
+            .map(|seed| hex_to_32(seed).expect("seed проверен в validate"));
+        let cfg = rouse_p2p::P2pConfig {
+            listen: self.listen,
+            bootstrap_peers: self.bootstrap_peers.clone(),
+            distribution_group: self.distribution_group.clone(),
+            region: self.region.clone(),
+            chunk_bytes: self.chunk_bytes,
+            max_inflight_chunks: self.max_inflight_chunks,
+            max_inflight_per_peer: self.max_inflight_per_peer,
+            max_inbound_concurrent: 32,
+            fetch_timeout: Duration::from_millis(self.fetch_timeout_ms),
+            request_timeout: Duration::from_millis(self.request_timeout_ms),
+            max_staging_bytes: self.max_staging_bytes,
+            peer_failure_threshold: self.peer_failure_threshold,
+            peer_cooldown: Duration::from_millis(self.peer_cooldown_ms),
+            identity_seed,
+        };
+        cfg.validate()
+            .map_err(|err| ConfigError::Parse(err.to_string()))?;
+        Ok(cfg)
+    }
+}
+
+fn hex_to_32(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    for (idx, chunk) in pairs.iter().enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out[idx] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+/// Параметры Control plane, фиксируемые при старте процесса.
+///
+/// Секция `[control]` не входит в canonical snapshot бандла: она описывает bootstrap
+/// самого агента (`url`, идентификация, каталог состояния, лимиты и таймауты).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConfig {
+    /// Базовый URL Control HTTP API (`https://rouse-control:13382`) или NATS (`nats://127.0.0.1:4222`).
+    pub url: String,
+    /// Уникальный идентификатор агента для отчётов `ApplyReport`.
+    pub agent_id: String,
+    /// Имя cohort, в котором участвует агент.
+    pub cohort: String,
+    /// Каталог durable-состояния и immutable-кэша бандлов.
+    #[serde(default = "default_control_state_dir")]
+    pub state_dir: PathBuf,
+    /// Максимальный размер скачиваемого бандла (не более 64 MiB).
+    #[serde(default = "default_control_max_bundle_bytes")]
+    pub max_bundle_bytes: u64,
+    /// Таймаут одного HTTP-запроса (мс).
+    #[serde(default = "default_control_fetch_timeout_ms")]
+    pub fetch_timeout_ms: u64,
+    /// Интервал опроса при ответах `304 Not Modified` / `204 No Content` (мс).
+    #[serde(default = "default_control_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Необязательный bearer-токен для Control API (или NATS auth token).
+    #[serde(default)]
+    pub token: Option<String>,
+    /// KV-бакет NATS JetStream при использовании `nats://` URL.
+    #[serde(default = "default_control_kv_bucket")]
+    pub kv_bucket: String,
+    /// Object Store бакет NATS JetStream при использовании `nats://` URL.
+    #[serde(default = "default_control_object_bucket")]
+    pub object_bucket: String,
+}
+
+fn default_control_kv_bucket() -> String {
+    "rouse-control".to_owned()
+}
+
+fn default_control_object_bucket() -> String {
+    "rouse-bundles".to_owned()
+}
+
+fn default_control_state_dir() -> PathBuf {
+    PathBuf::from("/var/lib/rouse/control")
+}
+
+fn default_control_max_bundle_bytes() -> u64 {
+    64 << 20
+}
+
+const fn default_control_fetch_timeout_ms() -> u64 {
+    15_000
+}
+
+const fn default_control_poll_interval_ms() -> u64 {
+    1_000
+}
+
+impl ControlConfig {
+    /// Возвращает `true`, если в `control.url` задана схема NATS (`nats://`).
+    pub fn is_nats(&self) -> bool {
+        self.url.trim_start().starts_with("nats://")
+    }
+
+    /// Проверяет обязательные поля bootstrap-конфигурации Control plane.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.url.trim().is_empty() {
+            return Err(ConfigError::Parse(
+                "control.url не должен быть пустым".to_owned(),
+            ));
+        }
+        if self.agent_id.trim().is_empty() {
+            return Err(ConfigError::Parse(
+                "control.agent_id не должен быть пустым".to_owned(),
+            ));
+        }
+        if self.cohort.trim().is_empty() {
+            return Err(ConfigError::Parse(
+                "control.cohort не должен быть пустым".to_owned(),
+            ));
+        }
+        if self.max_bundle_bytes == 0 || self.max_bundle_bytes > 64 << 20 {
+            return Err(ConfigError::Parse(format!(
+                "control.max_bundle_bytes ({}) должен быть в диапазоне 1..=67108864",
+                self.max_bundle_bytes
+            )));
+        }
+        if self.fetch_timeout_ms == 0 || self.poll_interval_ms == 0 {
+            return Err(ConfigError::Parse(
+                "control.fetch_timeout_ms и control.poll_interval_ms должны быть > 0".to_owned(),
+            ));
+        }
+        if self.is_nats()
+            && (self.kv_bucket.trim().is_empty() || self.object_bucket.trim().is_empty())
+        {
+            return Err(ConfigError::Parse(
+                "control.kv_bucket и control.object_bucket не должны быть пустыми для nats://"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Настройки UDP ingest. По умолчанию UDP — documented best-effort без ACK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpIngressConfig {
+    /// Адрес UDP-слушателя.
+    pub listen: SocketAddr,
+    /// Максимально допустимый размер датаграммы (с учётом path MTU); превышение отбрасывается.
+    #[serde(default = "default_udp_max_datagram_bytes")]
+    pub max_datagram_bytes: usize,
+    /// Поток по умолчанию для «сырых» датаграмм без бинарного конверта `RU1`.
+    #[serde(default = "default_udp_stream")]
+    pub default_stream: String,
+    /// Отправлять ACK (BatchId + статус) строго после durable ACK из WAL.
+    #[serde(default)]
+    pub udp_ack: bool,
+}
+
+fn default_udp_max_datagram_bytes() -> usize {
+    // Консервативный лимит под типичный path MTU 1500 (без учёта IP/UDP-заголовков).
+    1400
+}
+
+fn default_udp_stream() -> String {
+    "db.events".to_owned()
+}
+
+/// Настройки push ingress, фиксируемые при старте процесса.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressConfig {
+    /// Адрес gRPC ingest (`Ingest/PushBatch`). Если не задан — gRPC-сервер не поднимается.
+    #[serde(default)]
+    pub listen_grpc: Option<SocketAddr>,
+    /// Максимальный размер одного входящего батча в байтах.
+    #[serde(default = "default_max_ingress_bytes")]
+    pub max_ingress_bytes: u64,
+    /// Максимальное число одновременно обрабатываемых запросов (HTTP/gRPC/UDP).
+    #[serde(default = "default_max_in_flight_requests")]
+    pub max_in_flight_requests: usize,
+    /// Общий бюджет памяти на буферы тел входящих HTTP-запросов в байтах.
+    #[serde(default = "default_max_in_flight_body_bytes")]
+    pub max_in_flight_body_bytes: u64,
+    /// Режим долговечности при записи в WAL.
+    #[serde(default = "default_durability")]
+    pub durability: Durability,
+    /// Рекомендуемое значение заголовка `Retry-After` (секунды) при переполнении WAL.
+    #[serde(default = "default_retry_after_secs")]
+    pub retry_after_secs: u64,
+    /// Настройки UDP ingest.
+    #[serde(default)]
+    pub udp: Option<UdpIngressConfig>,
+}
+
+impl Default for IngressConfig {
+    fn default() -> Self {
+        Self {
+            listen_grpc: None,
+            max_ingress_bytes: default_max_ingress_bytes(),
+            max_in_flight_requests: default_max_in_flight_requests(),
+            max_in_flight_body_bytes: default_max_in_flight_body_bytes(),
+            durability: Durability::GroupSync,
+            retry_after_secs: default_retry_after_secs(),
+            udp: None,
+        }
+    }
+}
+
+const fn default_max_in_flight_requests() -> usize {
+    256
+}
+
+const fn default_max_in_flight_body_bytes() -> u64 {
+    256 << 20
+}
+
+fn default_max_ingress_bytes() -> u64 {
+    16 << 20
+}
+
+fn default_retry_after_secs() -> u64 {
+    1
+}
+
+const fn default_durability() -> Durability {
+    Durability::GroupSync
+}
+
+/// Политика начального смещения при отсутствии committed offset в consumer group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KafkaAutoOffsetResetConfig {
+    /// Читать с начала топика (`earliest`).
+    #[default]
+    Earliest,
+    /// Читать только новые записи (`latest`).
+    Latest,
+    /// Не перемещать позицию автоматически (`none`).
+    None,
+}
+
+/// Механизм SASL-аутентификации Kafka.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KafkaSaslMechanismConfig {
+    /// SASL/PLAIN (рекомендуется только поверх TLS).
+    Plain,
+    /// SASL/SCRAM-SHA-256.
+    ScramSha256,
+    /// SASL/SCRAM-SHA-512.
+    ScramSha512,
+}
+
+/// Настройки защищённого подключения к брокерам Kafka в файле конфигурации.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KafkaSecurityConfigDto {
+    /// Открытое соединение без TLS и SASL.
+    #[default]
+    Plaintext,
+    /// SASL поверх открытого TCP (`SASL_PLAINTEXT`).
+    SaslPlaintext {
+        /// Механизм аутентификации.
+        mechanism: KafkaSaslMechanismConfig,
+        /// Имя пользователя.
+        username: String,
+        /// Пароль.
+        password: String,
+    },
+    /// SASL поверх TLS (`SASL_SSL`).
+    SaslSsl {
+        /// Механизм аутентификации.
+        mechanism: KafkaSaslMechanismConfig,
+        /// Имя пользователя.
+        username: String,
+        /// Пароль.
+        password: String,
+        /// Дополнительный корневой CA в PEM (если не задан — системное хранилище CA).
+        #[serde(default)]
+        ca_pem: Option<String>,
+    },
+    /// Только TLS (`SSL`).
+    Ssl {
+        /// Дополнительный корневой CA в PEM.
+        #[serde(default)]
+        ca_pem: Option<String>,
+    },
+}
+
+/// Лимиты неподтверждённых (in-flight) записей и байт для lag backpressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KafkaLagLimitsConfig {
+    /// Максимум записей, ожидающих commit offset.
+    #[serde(default = "default_kafka_max_in_flight_records")]
+    pub max_in_flight_records: usize,
+    /// Максимум суммарного размера payload in-flight записей в байтах.
+    #[serde(default = "default_kafka_max_in_flight_bytes")]
+    pub max_in_flight_bytes: u64,
+    /// Порог входа в backpressure в процентах от лимитов.
+    #[serde(default = "default_kafka_high_watermark_pct")]
+    pub high_watermark_pct: u8,
+    /// Порог выхода из backpressure в процентах от лимитов.
+    #[serde(default = "default_kafka_low_watermark_pct")]
+    pub low_watermark_pct: u8,
+    /// Ёмкость bounded-канала событий между consumer actor и движком.
+    #[serde(default = "default_kafka_channel_capacity")]
+    pub channel_capacity: usize,
+}
+
+impl Default for KafkaLagLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight_records: default_kafka_max_in_flight_records(),
+            max_in_flight_bytes: default_kafka_max_in_flight_bytes(),
+            high_watermark_pct: default_kafka_high_watermark_pct(),
+            low_watermark_pct: default_kafka_low_watermark_pct(),
+            channel_capacity: default_kafka_channel_capacity(),
+        }
+    }
+}
+
+const fn default_kafka_max_in_flight_records() -> usize {
+    10_000
+}
+
+const fn default_kafka_max_in_flight_bytes() -> u64 {
+    128 << 20
+}
+
+const fn default_kafka_high_watermark_pct() -> u8 {
+    80
+}
+
+const fn default_kafka_low_watermark_pct() -> u8 {
+    50
+}
+
+const fn default_kafka_channel_capacity() -> usize {
+    128
+}
+
+/// Параметры формирования одной порции записей из Kafka.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KafkaBatchLimitsConfig {
+    /// Максимум записей в одном событии.
+    #[serde(default = "default_kafka_batch_max_records")]
+    pub max_records: usize,
+    /// Максимум суммарного размера payload в одной порции (байт).
+    #[serde(default = "default_kafka_batch_max_bytes")]
+    pub max_bytes: usize,
+    /// Максимальное время ожидания наполнения порции перед отправкой неполной (мс).
+    #[serde(default = "default_kafka_batch_max_wait_ms")]
+    pub max_wait_ms: u64,
+}
+
+impl Default for KafkaBatchLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_records: default_kafka_batch_max_records(),
+            max_bytes: default_kafka_batch_max_bytes(),
+            max_wait_ms: default_kafka_batch_max_wait_ms(),
+        }
+    }
+}
+
+const fn default_kafka_batch_max_records() -> usize {
+    512
+}
+
+const fn default_kafka_batch_max_bytes() -> usize {
+    4 << 20
+}
+
+const fn default_kafka_batch_max_wait_ms() -> u64 {
+    20
+}
+
+/// Описание одного Kafka pull-источника в файле конфигурации агента.
+///
+/// Объединяет поля `KafkaPullConfig` (запись микробатчей в WAL) и `KafkaRdkafkaConfig`
+/// (подключение к брокерам и лимиты consumer group). Все поля — **startup-only**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KafkaPullEntryConfig {
+    /// Целевой логический поток (`db.table` или `db.table@N`).
+    pub stream: String,
+    /// Явный номер шарда при маршрутизации.
+    #[serde(default)]
+    pub explicit_shard: Option<u32>,
+    /// Схема по умолчанию для записей без заголовка `x-rouse-schema-id`.
+    pub schema_id: u64,
+    /// Адреса брокеров через запятую (`host1:9092,host2:9092`).
+    pub bootstrap_servers: String,
+    /// Идентификатор consumer group (участвует в `BatchId` и `kafka_dedup.log`).
+    pub group_id: String,
+    /// Подписка на топики.
+    pub topics: Vec<String>,
+    /// Клиентский идентификатор для диагностики на брокере.
+    #[serde(default = "default_kafka_client_id")]
+    pub client_id: String,
+    /// Политика начального смещения при отсутствии committed offset.
+    #[serde(default)]
+    pub auto_offset_reset: KafkaAutoOffsetResetConfig,
+    /// Режим долговечности записи в WAL.
+    #[serde(default = "default_durability")]
+    pub durability: Durability,
+    /// Пауза перед повтором при переполнении WAL или временной ошибке коммита (мс).
+    #[serde(default = "default_kafka_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    /// Таймаут сессии consumer group (`session.timeout.ms`).
+    #[serde(default = "default_kafka_session_timeout_ms")]
+    pub session_timeout_ms: u64,
+    /// Максимальный интервал между опросами (`max.poll.interval.ms`).
+    #[serde(default = "default_kafka_max_poll_interval_ms")]
+    pub max_poll_interval_ms: u64,
+    /// Таймаут ожидания решения по отозванным партициям (мс).
+    #[serde(default = "default_kafka_revocation_timeout_ms")]
+    pub revocation_timeout_ms: u64,
+    /// Таймаут синхронного ручного commit offset (мс).
+    #[serde(default = "default_kafka_commit_timeout_ms")]
+    pub commit_timeout_ms: u64,
+    /// Настройки TLS/SASL.
+    #[serde(default)]
+    pub security: KafkaSecurityConfigDto,
+    /// Лимиты in-flight данных и гистерезис backpressure.
+    #[serde(default)]
+    pub lag_limits: KafkaLagLimitsConfig,
+    /// Параметры формирования порций записей.
+    #[serde(default)]
+    pub batch_limits: KafkaBatchLimitsConfig,
+    /// Подключение к Schema Registry (startup-only; при отсутствии поведение не меняется).
+    #[serde(default)]
+    pub schema_registry: Option<KafkaSchemaRegistryConfigDto>,
+}
+
+/// Режим разбора Confluent wire framing в конфигурации агента.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KafkaSchemaWireFormatConfig {
+    /// Только текстовый заголовок и схема по умолчанию.
+    Off,
+    /// Разбирать `0x00 + u32 BE`, при ненулевом первом байте — fallback.
+    #[default]
+    Auto,
+    /// Обязательный Confluent-заголовок в каждой записи.
+    Required,
+}
+
+/// Стратегия именования subject Schema Registry в конфигурации агента.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KafkaSubjectNameStrategyConfig {
+    /// `<topic>-value`.
+    #[default]
+    TopicName,
+    /// Полное имя записи Avro/Protobuf или `title` JSON Schema.
+    RecordName,
+    /// `<topic>-<record-name>`.
+    TopicRecordName,
+}
+
+/// Basic-аутентификация Schema Registry в файле конфигурации.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KafkaSchemaRegistryBasicAuthDto {
+    /// Имя пользователя.
+    pub username: String,
+    /// Пароль (не выводится в `Debug`).
+    pub password: String,
+}
+
+impl std::fmt::Debug for KafkaSchemaRegistryBasicAuthDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaSchemaRegistryBasicAuthDto")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Настройки Schema Registry в секции `kafka_pull` файла конфигурации агента.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KafkaSchemaRegistryConfigDto {
+    /// Базовый URL реестра (`http://` или `https://`, без query/fragment).
+    pub url: String,
+    /// Опциональная Basic-аутентификация.
+    #[serde(default)]
+    pub basic_auth: Option<KafkaSchemaRegistryBasicAuthDto>,
+    /// Дополнительный корневой CA в PEM.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    /// Таймаут соединения (мс).
+    #[serde(default = "default_sr_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Таймаут HTTP-запроса (мс).
+    #[serde(default = "default_sr_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    /// Максимум попыток для временных ошибок (`1..=10`).
+    #[serde(default = "default_sr_max_attempts")]
+    pub max_attempts: u32,
+    /// Начальный backoff ретраев (мс).
+    #[serde(default = "default_sr_retry_initial_ms")]
+    pub retry_initial_backoff_ms: u64,
+    /// Максимальный backoff и предел `Retry-After` (мс).
+    #[serde(default = "default_sr_retry_max_ms")]
+    pub retry_max_backoff_ms: u64,
+    /// Лимит параллельных HTTP-запросов.
+    #[serde(default = "default_sr_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    /// Стратегия именования subject.
+    #[serde(default)]
+    pub subject_name_strategy: KafkaSubjectNameStrategyConfig,
+    /// Режим Confluent wire framing.
+    #[serde(default)]
+    pub wire_format: KafkaSchemaWireFormatConfig,
+    /// Имя Kafka-заголовка с ID схемы.
+    #[serde(default = "default_sr_schema_id_header")]
+    pub schema_id_header: String,
+    /// Максимум записей в raw LRU.
+    #[serde(default = "default_sr_cache_max_entries")]
+    pub cache_max_entries: usize,
+    /// Лимит приблизительного размера raw LRU (байт).
+    #[serde(default = "default_sr_cache_max_bytes")]
+    pub cache_max_bytes: usize,
+    /// Максимум скомпилированных remote-декодеров на движок.
+    #[serde(default = "default_sr_decoder_cache_max_entries")]
+    pub decoder_cache_max_entries: usize,
+    /// TTL negative-кэша 404 (мс; 0 отключает).
+    #[serde(default = "default_sr_negative_cache_ttl_ms")]
+    pub negative_cache_ttl_ms: u64,
+    /// Максимум тела HTTP-ответа (байт).
+    #[serde(default = "default_sr_max_response_bytes")]
+    pub max_response_bytes: usize,
+    /// Максимум текста одной схемы (байт).
+    #[serde(default = "default_sr_max_schema_bytes")]
+    pub max_schema_bytes: usize,
+    /// Максимальная глубина references.
+    #[serde(default = "default_sr_max_reference_depth")]
+    pub max_reference_depth: usize,
+    /// Максимум числа references на resolution.
+    #[serde(default = "default_sr_max_references")]
+    pub max_references: usize,
+    /// Максимум суммарного размера схемы и references (байт).
+    #[serde(default = "default_sr_max_total_schema_bytes")]
+    pub max_total_schema_bytes: usize,
+}
+
+impl std::fmt::Debug for KafkaSchemaRegistryConfigDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KafkaSchemaRegistryConfigDto")
+            .field("url", &self.url)
+            .field("basic_auth", &self.basic_auth)
+            .field("has_custom_ca", &self.ca_pem.is_some())
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("request_timeout_ms", &self.request_timeout_ms)
+            .field("max_attempts", &self.max_attempts)
+            .field("retry_initial_backoff_ms", &self.retry_initial_backoff_ms)
+            .field("retry_max_backoff_ms", &self.retry_max_backoff_ms)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("subject_name_strategy", &self.subject_name_strategy)
+            .field("wire_format", &self.wire_format)
+            .field("schema_id_header", &self.schema_id_header)
+            .field("cache_max_entries", &self.cache_max_entries)
+            .field("cache_max_bytes", &self.cache_max_bytes)
+            .field("decoder_cache_max_entries", &self.decoder_cache_max_entries)
+            .field("negative_cache_ttl_ms", &self.negative_cache_ttl_ms)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_schema_bytes", &self.max_schema_bytes)
+            .field("max_reference_depth", &self.max_reference_depth)
+            .field("max_references", &self.max_references)
+            .field("max_total_schema_bytes", &self.max_total_schema_bytes)
+            .finish()
+    }
+}
+
+#[cfg(feature = "kafka")]
+impl KafkaSchemaRegistryConfigDto {
+    /// Преобразует DTO в runtime-конфигурацию, проверив лимиты и безопасность URL.
+    pub fn to_runtime(&self) -> Result<crate::KafkaSchemaRegistryConfig, ConfigError> {
+        let runtime = crate::KafkaSchemaRegistryConfig {
+            url: self.url.clone(),
+            basic_auth: self
+                .basic_auth
+                .as_ref()
+                .map(|auth| crate::KafkaSchemaRegistryBasicAuth {
+                    username: auth.username.clone(),
+                    password: auth.password.clone(),
+                }),
+            ca_pem: self.ca_pem.clone(),
+            connect_timeout: Duration::from_millis(self.connect_timeout_ms),
+            request_timeout: Duration::from_millis(self.request_timeout_ms),
+            max_attempts: self.max_attempts,
+            retry_initial_backoff: Duration::from_millis(self.retry_initial_backoff_ms),
+            retry_max_backoff: Duration::from_millis(self.retry_max_backoff_ms),
+            max_concurrent_requests: self.max_concurrent_requests,
+            subject_name_strategy: match self.subject_name_strategy {
+                KafkaSubjectNameStrategyConfig::TopicName => {
+                    crate::KafkaSubjectNameStrategy::TopicName
+                }
+                KafkaSubjectNameStrategyConfig::RecordName => {
+                    crate::KafkaSubjectNameStrategy::RecordName
+                }
+                KafkaSubjectNameStrategyConfig::TopicRecordName => {
+                    crate::KafkaSubjectNameStrategy::TopicRecordName
+                }
+            },
+            wire_format: match self.wire_format {
+                KafkaSchemaWireFormatConfig::Off => crate::KafkaSchemaWireFormat::Off,
+                KafkaSchemaWireFormatConfig::Auto => crate::KafkaSchemaWireFormat::Auto,
+                KafkaSchemaWireFormatConfig::Required => crate::KafkaSchemaWireFormat::Required,
+            },
+            schema_id_header: self.schema_id_header.clone(),
+            cache_max_entries: self.cache_max_entries,
+            cache_max_bytes: self.cache_max_bytes,
+            decoder_cache_max_entries: self.decoder_cache_max_entries,
+            negative_cache_ttl: Duration::from_millis(self.negative_cache_ttl_ms),
+            max_response_bytes: self.max_response_bytes,
+            max_schema_bytes: self.max_schema_bytes,
+            max_reference_depth: self.max_reference_depth,
+            max_references: self.max_references,
+            max_total_schema_bytes: self.max_total_schema_bytes,
+        };
+        runtime.validate().map_err(ConfigError::Parse)?;
+        Ok(runtime)
+    }
+}
+
+const fn default_sr_connect_timeout_ms() -> u64 {
+    3_000
+}
+
+const fn default_sr_request_timeout_ms() -> u64 {
+    10_000
+}
+
+const fn default_sr_max_attempts() -> u32 {
+    3
+}
+
+const fn default_sr_retry_initial_ms() -> u64 {
+    100
+}
+
+const fn default_sr_retry_max_ms() -> u64 {
+    2_000
+}
+
+const fn default_sr_max_concurrent_requests() -> usize {
+    4
+}
+
+fn default_sr_schema_id_header() -> String {
+    "x-rouse-schema-id".to_owned()
+}
+
+const fn default_sr_cache_max_entries() -> usize {
+    1_024
+}
+
+const fn default_sr_cache_max_bytes() -> usize {
+    64 << 20
+}
+
+const fn default_sr_decoder_cache_max_entries() -> usize {
+    1_024
+}
+
+const fn default_sr_negative_cache_ttl_ms() -> u64 {
+    5_000
+}
+
+const fn default_sr_max_response_bytes() -> usize {
+    4 << 20
+}
+
+const fn default_sr_max_schema_bytes() -> usize {
+    1 << 20
+}
+
+const fn default_sr_max_reference_depth() -> usize {
+    8
+}
+
+const fn default_sr_max_references() -> usize {
+    64
+}
+
+const fn default_sr_max_total_schema_bytes() -> usize {
+    8 << 20
+}
+
+fn default_kafka_client_id() -> String {
+    "rouse-agent".to_owned()
+}
+
+const fn default_kafka_retry_backoff_ms() -> u64 {
+    200
+}
+
+const fn default_kafka_session_timeout_ms() -> u64 {
+    30_000
+}
+
+const fn default_kafka_max_poll_interval_ms() -> u64 {
+    300_000
+}
+
+const fn default_kafka_revocation_timeout_ms() -> u64 {
+    10_000
+}
+
+const fn default_kafka_commit_timeout_ms() -> u64 {
+    15_000
+}
+
+impl KafkaPullEntryConfig {
+    /// Проверяет обязательные поля и согласованность лимитов до подключения к брокеру.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.stream.trim().is_empty() {
+            return Err(ConfigError::Parse(
+                "kafka_pull.stream не должен быть пустым".to_owned(),
+            ));
+        }
+        if self.bootstrap_servers.trim().is_empty() {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}].bootstrap_servers не должен быть пустым",
+                stream = self.stream
+            )));
+        }
+        if self.group_id.trim().is_empty()
+            || self.topics.is_empty()
+            || self.topics.iter().any(|t| t.trim().is_empty())
+        {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}]: group_id и непустой список topics обязательны",
+                stream = self.stream
+            )));
+        }
+        if self.retry_backoff_ms == 0 {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}].retry_backoff_ms должен быть > 0",
+                stream = self.stream
+            )));
+        }
+        let lag = &self.lag_limits;
+        if lag.max_in_flight_records == 0
+            || lag.max_in_flight_bytes == 0
+            || lag.channel_capacity == 0
+        {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}]: лимиты lag backpressure и channel_capacity должны быть > 0",
+                stream = self.stream
+            )));
+        }
+        if lag.high_watermark_pct == 0
+            || lag.high_watermark_pct > 100
+            || lag.low_watermark_pct >= lag.high_watermark_pct
+        {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}]: требуется 0 < low_watermark_pct < high_watermark_pct <= 100",
+                stream = self.stream
+            )));
+        }
+        let batch = &self.batch_limits;
+        if batch.max_records == 0 || batch.max_bytes == 0 || batch.max_wait_ms == 0 {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}]: параметры batch_limits должны быть > 0",
+                stream = self.stream
+            )));
+        }
+        if self.session_timeout_ms == 0
+            || self.max_poll_interval_ms == 0
+            || self.revocation_timeout_ms == 0
+            || self.commit_timeout_ms == 0
+            || self.revocation_timeout_ms >= self.max_poll_interval_ms
+        {
+            return Err(ConfigError::Parse(format!(
+                "kafka_pull[{stream}]: таймауты должны быть > 0, а revocation_timeout_ms < max_poll_interval_ms",
+                stream = self.stream
+            )));
+        }
+        #[cfg(feature = "kafka")]
+        if let Some(registry) = &self.schema_registry {
+            registry.to_runtime().map_err(|err| {
+                ConfigError::Parse(format!(
+                    "kafka_pull[{stream}].schema_registry: {err}",
+                    stream = self.stream
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Параметры процесса, фиксируемые при старте и неизменяемые при hot reload.
+///
+/// `Eq` не выводится из-за `f64` (`sample_ratio`) в секции `[otel]`.
+#[derive(Debug, Clone, PartialEq)]
+struct StartupConfig {
+    listen_http: SocketAddr,
+    outbox_dir: PathBuf,
+    max_outbox_bytes: u64,
+    ingress: IngressConfig,
+    control: Option<ControlConfig>,
+    kafka_pull: Vec<KafkaPullEntryConfig>,
+    p2p: Option<P2pSectionConfig>,
+    otel: Option<rouse_telemetry::OtelConfig>,
+}
+
+impl From<&AgentConfig> for StartupConfig {
+    fn from(config: &AgentConfig) -> Self {
+        Self {
+            listen_http: config.listen_http,
+            outbox_dir: config.outbox_dir.clone(),
+            max_outbox_bytes: config.max_outbox_bytes,
+            ingress: config.ingress.clone(),
+            control: config.control.clone(),
+            kafka_pull: config.kafka_pull.clone(),
+            p2p: config.p2p.clone(),
+            otel: config.otel.clone(),
+        }
+    }
+}
+
+impl StartupConfig {
+    fn check_unchanged(&self, next: &Self) -> Result<(), ConfigError> {
+        if self.listen_http != next.listen_http {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "listen_http",
+            });
+        }
+        if self.outbox_dir != next.outbox_dir {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "outbox_dir",
+            });
+        }
+        if self.max_outbox_bytes != next.max_outbox_bytes {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "max_outbox_bytes",
+            });
+        }
+        if self.ingress.listen_grpc != next.ingress.listen_grpc {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.listen_grpc",
+            });
+        }
+        if self.ingress.udp != next.ingress.udp {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.udp",
+            });
+        }
+        if self.ingress.max_ingress_bytes != next.ingress.max_ingress_bytes {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.max_ingress_bytes",
+            });
+        }
+        if self.control != next.control {
+            return Err(ConfigError::StartupOnlyChanged { field: "control" });
+        }
+        if self.kafka_pull != next.kafka_pull {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "kafka_pull",
+            });
+        }
+        if self.p2p != next.p2p {
+            return Err(ConfigError::StartupOnlyChanged { field: "p2p" });
+        }
+        if self.otel != next.otel {
+            return Err(ConfigError::StartupOnlyChanged { field: "otel" });
+        }
+        Ok(())
+    }
+}
+
+fn default_listen_http() -> SocketAddr {
+    "127.0.0.1:13380"
+        .parse()
+        .expect("валидный SocketAddr по умолчанию")
+}
+
+fn default_outbox_dir() -> PathBuf {
+    PathBuf::from("/var/lib/rouse/outbox")
+}
+
+fn default_max_outbox_bytes() -> u64 {
+    8 << 30
+}
+
+impl AgentConfig {
+    /// Компилирует локальный конфиг в неизменяемый [`RuntimeSnapshot`] с BLAKE3-хешем.
+    pub fn compile(self, created_at_unix_ms: u64) -> Result<RuntimeSnapshot, ConfigError> {
+        let generation = Generation(self.generation);
+        let mut snapshot = RuntimeSnapshot {
+            generation,
+            bundle_hash: BundleHash::ZERO,
+            routes: rouse_core::RouteSnapshot {
+                generation,
+                streams: self.routes,
+            },
+            schemas: SchemaSnapshot {
+                generation,
+                schemas: self.schemas,
+            },
+            transforms: self.transforms,
+            created_at_unix_ms,
+        };
+        snapshot.bundle_hash = snapshot.compute_bundle_hash()?;
+        snapshot.verify_integrity()?;
+        Ok(snapshot)
+    }
+}
+
+/// Локальный TOML/YAML-источник конфигурации.
+///
+/// При ошибочном reload активный снапшот в [`SnapshotStore`] не изменяется.
+pub struct LocalConfigSource {
+    path: PathBuf,
+    store: Arc<SnapshotStore>,
+    poll_interval: Duration,
+    startup: Arc<Mutex<Option<StartupConfig>>>,
+}
+
+impl LocalConfigSource {
+    /// Создаёт источник для файла `path` и атомарного хранилища `store`.
+    pub fn new(path: impl Into<PathBuf>, store: Arc<SnapshotStore>) -> Self {
+        Self {
+            path: path.into(),
+            store,
+            poll_interval: Duration::from_millis(500),
+            startup: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Задаёт интервал опроса изменений файла.
+    pub fn with_poll_interval(mut self, interval: Duration) -> Self {
+        self.poll_interval = interval;
+        self
+    }
+
+    fn parse_config(
+        &self,
+        content: &str,
+        format: ConfigFormat,
+    ) -> Result<AgentConfig, ConfigError> {
+        let parsed: AgentConfig = match format {
+            ConfigFormat::Toml => {
+                toml::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?
+            }
+            ConfigFormat::Yaml => {
+                serde_yaml::from_str(content).map_err(|e| ConfigError::Parse(e.to_string()))?
+            }
+        };
+        if let Some(startup) = self.startup.lock().ok().and_then(|guard| guard.clone()) {
+            startup.check_unchanged(&StartupConfig::from(&parsed))?;
+        }
+        Ok(parsed)
+    }
+
+    fn remember_startup(&self, startup: &StartupConfig) {
+        if let Ok(mut guard) = self.startup.lock() {
+            let _ = guard.get_or_insert_with(|| startup.clone());
+        }
+    }
+
+    /// Разбирает текст конфигурации в указанном формате и компилирует его.
+    pub fn parse_and_compile(
+        &self,
+        content: &str,
+        format: ConfigFormat,
+    ) -> Result<RuntimeSnapshot, ConfigError> {
+        let parsed = self.parse_config(content, format)?;
+        parsed.compile(now_unix_ms())
+    }
+
+    /// Проверяет и атомарно активирует текстовый конфиг; при ошибке возвращает прежний `Arc`.
+    pub fn apply_text(
+        &self,
+        content: &str,
+        format: ConfigFormat,
+    ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
+        let parsed = self.parse_config(content, format)?;
+        let startup = StartupConfig::from(&parsed);
+        let next = parsed.compile(now_unix_ms())?;
+        let active = self.store.activate(None, next)?;
+        self.remember_startup(&startup);
+        Ok(active)
+    }
+
+    fn read_file(&self) -> Result<(RuntimeSnapshot, StartupConfig), ConfigError> {
+        let parsed = self.load_agent_config()?;
+        let startup = StartupConfig::from(&parsed);
+        let snapshot = parsed.compile(now_unix_ms())?;
+        Ok((snapshot, startup))
+    }
+
+    /// Читает и разбирает исходный [`AgentConfig`] без компиляции снапшота.
+    ///
+    /// Нужен composition root при старте для startup-only параметров (`listen_http`,
+    /// `outbox_dir`, `ingress`).
+    pub fn load_agent_config(&self) -> Result<AgentConfig, ConfigError> {
+        let content = std::fs::read_to_string(&self.path).map_err(|source| ConfigError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        let format = ConfigFormat::from_path(&self.path)?;
+        self.parse_config(&content, format)
+    }
+}
+
+impl ConfigSource for LocalConfigSource {
+    async fn load(&self) -> Result<RuntimeSnapshot, ConfigError> {
+        self.read_file().map(|(snapshot, _)| snapshot)
+    }
+
+    async fn watch(&self, cancel: CancellationToken) -> Result<ConfigWatch, ConfigError> {
+        let (initial, startup) = self.read_file()?;
+        self.remember_startup(&startup);
+        let (tx, rx) = mpsc::channel(4);
+        let path = self.path.clone();
+        let interval = self.poll_interval;
+        let source = self.clone_handle();
+        let active_store = Arc::clone(&self.store);
+
+        tokio::spawn(async move {
+            let mut current = initial;
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match source.read_file() {
+                            // Сравниваем (generation, bundle_hash): `created_at_unix_ms` обновляется
+                            // при каждом чтении файла и не должен вызывать холостой reload.
+                            Ok((next, next_startup))
+                                if (next.generation, next.bundle_hash)
+                                    != (current.generation, current.bundle_hash) =>
+                            {
+                                if startup.check_unchanged(&next_startup).is_err() {
+                                    tracing::warn!(path = %path.display(), "изменение startup-only полей отклонено до перезапуска");
+                                    continue;
+                                }
+                                if active_store.activate(None, next.clone()).is_ok() {
+                                    current = next.clone();
+                                    if tx.send(Ok(next)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(path = %path.display(), error = %err, "reload конфига отклонён, сохранён прежний снапшот");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+}
+
+impl LocalConfigSource {
+    /// Запускает опрос файла без прямой активации в [`SnapshotStore`].
+    ///
+    /// Все валидные новые снапшоты (прошедшие проверку startup-only полей) передаются в поток,
+    /// а единственным writer, выполняющим prepare и CAS в `SnapshotStore`, является
+    /// `ConfigManager` (`main.rs` направляет этот поток в `ConfigManagerHandle::apply_local`).
+    pub async fn watch_snapshots(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ConfigWatch, ConfigError> {
+        let (initial, startup) = self.read_file()?;
+        self.remember_startup(&startup);
+        let (tx, rx) = mpsc::channel(4);
+        let path = self.path.clone();
+        let interval = self.poll_interval;
+        let source = self.clone_handle();
+
+        tokio::spawn(async move {
+            let mut current = initial;
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match source.read_file() {
+                            // Сравниваем (generation, bundle_hash): `created_at_unix_ms` обновляется
+                            // при каждом чтении файла и не должен вызывать холостой reload.
+                            Ok((next, next_startup))
+                                if (next.generation, next.bundle_hash)
+                                    != (current.generation, current.bundle_hash) =>
+                            {
+                                if startup.check_unchanged(&next_startup).is_err() {
+                                    tracing::warn!(path = %path.display(), "изменение startup-only полей отклонено до перезапуска");
+                                    continue;
+                                }
+                                if tx.send(Ok(next.clone())).await.is_err() {
+                                    break;
+                                }
+                                current = next;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(path = %path.display(), error = %err, "reload конфига отклонён, сохранён прежний снапшот");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            store: Arc::clone(&self.store),
+            poll_interval: self.poll_interval,
+            startup: Arc::clone(&self.startup),
+        }
+    }
+}
+
+/// Статический источник конфигурации для тестов и embedded-режима.
+#[derive(Debug, Clone)]
+pub struct StaticConfigSource {
+    snapshot: RuntimeSnapshot,
+}
+
+impl StaticConfigSource {
+    /// Создаёт источник с фиксированным снапшотом.
+    pub const fn new(snapshot: RuntimeSnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+impl ConfigSource for StaticConfigSource {
+    async fn load(&self) -> Result<RuntimeSnapshot, ConfigError> {
+        Ok(self.snapshot.clone())
+    }
+
+    async fn watch(&self, _cancel: CancellationToken) -> Result<ConfigWatch, ConfigError> {
+        Ok(Box::pin(tokio_stream::empty()))
+    }
+}
+
+/// Проверяет секцию `[otel]` и доступность Cargo-фичи `otel` при включённой трассировке.
+///
+/// Валидация выполняется без запуска OTLP SDK (в том числе для `--lint`/`--check_config`).
+/// При сборке без фичи `otel` включённая секция возвращает
+/// [`rouse_telemetry::OtelConfigError::FeatureDisabled`].
+pub fn validate_otel_config(otel: Option<&rouse_telemetry::OtelConfig>) -> Result<(), ConfigError> {
+    let Some(cfg) = otel else {
+        return Ok(());
+    };
+    cfg.validate()?;
+    if cfg.enabled {
+        #[cfg(not(feature = "otel"))]
+        return Err(rouse_telemetry::OtelConfigError::FeatureDisabled.into());
+    }
+    Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rouse_core::{Compression, PoolConfig, ReplicaConfig, ShardPolicy};
+
+    use super::*;
+
+    fn valid_toml(generation: u64) -> String {
+        format!(
+            r#"
+generation = {generation}
+listen_http = "127.0.0.1:13380"
+
+[routes."db.events"]
+default_pool = "default"
+policy = {{ type = "explicit" }}
+
+[routes."db.events".pools.default]
+compression = {{ Zstd = {{ level = 3 }} }}
+max_in_flight = 8
+
+[[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 10
+"#
+        )
+    }
+
+    #[test]
+    fn toml_and_yaml_compile_to_identical_bundle_hash() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let snap = src.apply_text(&valid_toml(1), ConfigFormat::Toml).unwrap();
+        assert_eq!(snap.generation, Generation(1));
+        assert_eq!(store.load().generation, Generation(1));
+
+        let yaml = serde_yaml::to_string(&AgentConfig {
+            generation: 1,
+            listen_http: "127.0.0.1:13380".parse().unwrap(),
+            outbox_dir: PathBuf::from("/var/lib/rouse/outbox"),
+            max_outbox_bytes: 8 << 30,
+            ingress: IngressConfig::default(),
+            routes: snap.routes.streams.clone(),
+            schemas: BTreeMap::new(),
+            transforms: Vec::new(),
+            control: None,
+            kafka_pull: Vec::new(),
+            p2p: None,
+            otel: None,
+        })
+        .unwrap();
+        let parsed_yaml = src.parse_and_compile(&yaml, ConfigFormat::Yaml).unwrap();
+        assert_eq!(parsed_yaml.bundle_hash, snap.bundle_hash);
+        assert_eq!(parsed_yaml.routes, snap.routes);
+
+        let _ = (
+            PoolConfig {
+                replicas: vec![ReplicaConfig {
+                    endpoint: "x".into(),
+                    weight: 1,
+                }],
+                compression: Compression::None,
+                max_in_flight: 1,
+            },
+            ShardPolicy::Explicit,
+        );
+    }
+
+    #[test]
+    fn invalid_reload_keeps_last_known_good_snapshot() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let good = src.apply_text(&valid_toml(1), ConfigFormat::Toml).unwrap();
+
+        assert!(src.apply_text("not = [valid", ConfigFormat::Toml).is_err());
+        // Нулевой вес реплики — семантическая ошибка, снапшот тоже не меняется.
+        let zero_weight = valid_toml(2).replace("weight = 10", "weight = 0");
+        assert!(src.apply_text(&zero_weight, ConfigFormat::Toml).is_err());
+        assert_eq!(store.load().generation, good.generation);
+        assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn reload_rejects_changes_to_startup_only_fields() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let good = src.apply_text(&valid_toml(1), ConfigFormat::Toml).unwrap();
+
+        let changed_port = valid_toml(2).replace("127.0.0.1:13380", "127.0.0.1:13381");
+        assert!(matches!(
+            src.apply_text(&changed_port, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "listen_http"
+            })
+        ));
+        let changed_dir = valid_toml(2).replacen(
+            "generation = 2",
+            "generation = 2\noutbox_dir = \"/tmp/other\"",
+            1,
+        );
+        assert!(matches!(
+            src.apply_text(&changed_dir, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "outbox_dir"
+            })
+        ));
+        let changed_bytes = valid_toml(2).replacen(
+            "generation = 2",
+            "generation = 2\nmax_outbox_bytes = 1024",
+            1,
+        );
+        assert!(matches!(
+            src.apply_text(&changed_bytes, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "max_outbox_bytes"
+            })
+        ));
+        assert_eq!(store.load().generation, good.generation);
+        assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn reload_rejects_changes_to_control_even_with_new_routes() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let control_toml = format!(
+            "{}\n[control]\nurl = \"http://127.0.0.1:13382\"\nagent_id = \"agent-1\"\ncohort = \"canary\"\n",
+            valid_toml(1)
+        );
+        let good = src.apply_text(&control_toml, ConfigFormat::Toml).unwrap();
+
+        let changed = control_toml
+            .replace("generation = 1", "generation = 2")
+            .replace("http://127.0.0.1:13382", "http://127.0.0.1:13399");
+        assert!(matches!(
+            src.apply_text(&changed, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged { field: "control" })
+        ));
+
+        let without_control = valid_toml(2);
+        assert!(matches!(
+            src.apply_text(&without_control, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged { field: "control" })
+        ));
+        assert_eq!(store.load().generation, good.generation);
+        assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn bundle_verification_checks_size_and_blake3() {
+        let payload = b"immutable bundle bytes";
+        let hash = BundleHash::compute(payload);
+        assert!(verify_bundle_bytes(payload, hash, 1024).is_ok());
+        assert!(matches!(
+            verify_bundle_bytes(payload, hash, 4),
+            Err(ConfigError::BundleTooLarge { .. })
+        ));
+        assert!(matches!(
+            verify_bundle_bytes(b"tampered", hash, 1024),
+            Err(ConfigError::HashMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn idle_local_watch_does_not_emit_reload_for_unchanged_toml() {
+        use futures_util::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, valid_toml(1)).unwrap();
+        let src = LocalConfigSource::new(&path, Arc::new(SnapshotStore::default()))
+            .with_poll_interval(Duration::from_millis(10));
+        let cancel = CancellationToken::new();
+        let mut watch = src.watch_snapshots(cancel.clone()).await.unwrap();
+
+        // Неизменный файл не должен порождать повторные события из-за `created_at_unix_ms`.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), watch.next())
+                .await
+                .is_err(),
+            "неизменный TOML не должен вызывать повторный reload"
+        );
+
+        std::fs::write(&path, valid_toml(2)).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .expect("изменение файла должно быть замечено")
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.generation, Generation(2));
+        cancel.cancel();
+    }
+
+    #[test]
+    fn kafka_pull_toml_and_yaml_deserialize_and_validate() {
+        let toml_text = format!(
+            r#"
+{base}
+
+[[kafka_pull]]
+stream = "db.events"
+schema_id = 1
+bootstrap_servers = "127.0.0.1:9092"
+group_id = "rouse-events-cg"
+topics = ["events"]
+
+[kafka_pull.security.SaslSsl]
+mechanism = "ScramSha256"
+username = "agent"
+password = "secret"
+"#,
+            base = valid_toml(1)
+        );
+        let parsed: AgentConfig = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.kafka_pull.len(), 1);
+        assert!(parsed.kafka_pull[0].validate().is_ok());
+        assert_eq!(
+            parsed.kafka_pull[0].security,
+            KafkaSecurityConfigDto::SaslSsl {
+                mechanism: KafkaSaslMechanismConfig::ScramSha256,
+                username: "agent".into(),
+                password: "secret".into(),
+                ca_pem: None,
+            }
+        );
+
+        // Алиас `[[kafka]]` разбирается в то же поле.
+        let alias_toml = toml_text
+            .replace("[[kafka_pull]]", "[[kafka]]")
+            .replace("[kafka_pull.", "[kafka.");
+        let via_alias: AgentConfig = toml::from_str(&alias_toml).unwrap();
+        assert_eq!(via_alias.kafka_pull, parsed.kafka_pull);
+
+        let yaml = serde_yaml::to_string(&parsed).unwrap();
+        let from_yaml: AgentConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(from_yaml.kafka_pull, parsed.kafka_pull);
+
+        // Невалидный watermark отклоняется валидацией.
+        let bad = toml_text.replace("high_watermark_pct = 80", "high_watermark_pct = 40");
+        let mut bad_cfg: AgentConfig = toml::from_str(&bad).unwrap();
+        bad_cfg.kafka_pull[0].lag_limits.high_watermark_pct = 40;
+        assert!(bad_cfg.kafka_pull[0].validate().is_err());
+    }
+
+    #[test]
+    fn kafka_pull_change_is_rejected_on_hot_reload() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let with_kafka = format!(
+            "{}\n[[kafka_pull]]\nstream = \"db.events\"\nschema_id = 1\nbootstrap_servers = \"127.0.0.1:9092\"\ngroup_id = \"g\"\ntopics = [\"events\"]\n",
+            valid_toml(1)
+        );
+        src.apply_text(&with_kafka, ConfigFormat::Toml).unwrap();
+        let changed = with_kafka.replace("topics = [\"events\"]", "topics = [\"other\"]");
+        assert!(matches!(
+            src.apply_text(&changed, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "kafka_pull"
+            })
+        ));
+    }
+
+    #[test]
+    fn otel_section_absent_disabled_enabled_and_startup_only() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+
+        // Секция отсутствует: трассировка выключена.
+        let parsed = src
+            .parse_config(&valid_toml(1), ConfigFormat::Toml)
+            .unwrap();
+        assert!(parsed.otel.is_none());
+        validate_otel_config(parsed.otel.as_ref()).unwrap();
+
+        // Присутствие секции с enabled = false валидно в любой сборке и не запускает SDK.
+        let disabled_toml = format!("{}\n[otel]\nenabled = false\n", valid_toml(1));
+        src.apply_text(&disabled_toml, ConfigFormat::Toml).unwrap();
+        let disabled = src
+            .parse_config(&disabled_toml, ConfigFormat::Toml)
+            .unwrap();
+        let disabled_cfg = disabled.otel.as_ref().unwrap();
+        assert!(!disabled_cfg.enabled);
+        validate_otel_config(Some(disabled_cfg)).unwrap();
+
+        // Присутствие секции без enabled включает трассировку по умолчанию.
+        // Используем отдельный источник: переход disabled -> enabled тоже startup-only.
+        let enabled_src = LocalConfigSource::new("agent.toml", Arc::new(SnapshotStore::default()));
+        let enabled_toml = format!(
+            "{}\n[otel]\nendpoint = \"http://127.0.0.1:4317\"\nsample_ratio = 0.5\n",
+            valid_toml(1)
+        );
+        let enabled = enabled_src
+            .parse_config(&enabled_toml, ConfigFormat::Toml)
+            .unwrap();
+        let enabled_cfg = enabled.otel.as_ref().unwrap();
+        assert!(enabled_cfg.enabled);
+        assert_eq!(enabled_cfg.sample_ratio, 0.5);
+        let validation = validate_otel_config(Some(enabled_cfg));
+        #[cfg(not(feature = "otel"))]
+        assert!(matches!(
+            validation,
+            Err(ConfigError::Otel(
+                rouse_telemetry::OtelConfigError::FeatureDisabled
+            ))
+        ));
+        #[cfg(feature = "otel")]
+        validation.unwrap();
+
+        // Секция startup-only: изменение параметров, добавление и удаление отклоняются при reload.
+        enabled_src
+            .apply_text(&enabled_toml, ConfigFormat::Toml)
+            .unwrap();
+        let changed_ratio = enabled_toml.replace("sample_ratio = 0.5", "sample_ratio = 0.75");
+        assert!(matches!(
+            enabled_src.apply_text(&changed_ratio, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged { field: "otel" })
+        ));
+        assert!(matches!(
+            enabled_src.apply_text(&valid_toml(2), ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged { field: "otel" })
+        ));
+
+        let yaml_text = r#"
+generation: 1
+routes: {}
+otel:
+  enabled: false
+  sample_ratio: 0.25
+"#;
+        let yaml_cfg: AgentConfig = serde_yaml::from_str(yaml_text).unwrap();
+        let yaml_otel = yaml_cfg.otel.unwrap();
+        assert!(!yaml_otel.enabled);
+        assert_eq!(yaml_otel.sample_ratio, 0.25);
+        assert_eq!(yaml_otel.endpoint, "http://127.0.0.1:4317");
+    }
+
+    #[test]
+    fn otel_section_rejects_invalid_ratio_endpoint_and_queue() {
+        for extra in [
+            "sample_ratio = -0.1",
+            "sample_ratio = 1.01",
+            "sample_ratio = nan",
+            "sample_ratio = inf",
+            "endpoint = \"ftp://127.0.0.1:4317\"",
+            "endpoint = \"http://user:pass@127.0.0.1:4317\"",
+            "endpoint = \"http://127.0.0.1:4317?x=1\"",
+            "max_queue_size = 0",
+            "max_queue_size = 10\nmax_export_batch_size = 11",
+            "export_timeout_ms = 60001",
+            "shutdown_timeout_ms = 30001",
+            "protocol = \"http\"",
+        ] {
+            let text = format!("{}\n[otel]\n{extra}\n", valid_toml(1));
+            let parsed = toml::from_str::<AgentConfig>(&text);
+            if let Ok(cfg) = parsed {
+                assert!(
+                    validate_otel_config(cfg.otel.as_ref()).is_err(),
+                    "должно отклоняться: {extra}"
+                );
+            } else {
+                // Неизвестный protocol или nan/inf для f64 отклоняются ещё парсером.
+                assert!(
+                    extra.starts_with("protocol") || extra.contains("nan") || extra.contains("inf")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn example_configs_parse_with_commented_and_active_otel_section() {
+        for format in [ConfigFormat::Toml, ConfigFormat::Yaml] {
+            // В YAML-примере Compression задан mapping-формой, которую serde_yaml не разбирает
+            // (существующее ограничение примера); заменяем её на None для проверки секции otel.
+            let example = format.default_example().replace(
+                "compression:\n          Zstd:\n            level: 3",
+                "compression: None",
+            );
+            let example = example.as_str();
+            let cfg: AgentConfig = match format {
+                ConfigFormat::Toml => toml::from_str(example).unwrap(),
+                ConfigFormat::Yaml => serde_yaml::from_str(example).unwrap(),
+            };
+            assert!(cfg.otel.is_none());
+            assert!(example.contains("[otel]") || example.contains("otel:"));
+
+            let enabled_example = match format {
+                ConfigFormat::Toml => example.replacen("# [otel]", "[otel]", 1).replacen(
+                    "# enabled = true",
+                    "enabled = true",
+                    1,
+                ),
+                ConfigFormat::Yaml => example.replacen("# otel:", "otel:", 1).replacen(
+                    "#   enabled: true",
+                    "  enabled: true",
+                    1,
+                ),
+            };
+            let cfg: AgentConfig = match format {
+                ConfigFormat::Toml => toml::from_str(&enabled_example).unwrap(),
+                ConfigFormat::Yaml => serde_yaml::from_str(&enabled_example).unwrap(),
+            };
+            let otel = cfg
+                .otel
+                .expect("секция [otel] активна после раскомментирования");
+            assert!(otel.enabled);
+            assert_eq!(otel.endpoint, "http://127.0.0.1:4317");
+            assert_eq!(otel.max_queue_size, 2048);
+            assert_eq!(otel.max_export_batch_size, 512);
+        }
+    }
+}
