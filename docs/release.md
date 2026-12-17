@@ -17,7 +17,7 @@ export CARGO_INCREMENTAL=0
 
 | Профиль | Назначение | Команда сборки | Особенности |
 |---|---|---|---|
-| **Agent minimal** | Push-ingress (HTTP/gRPC/UDP) → WAL → ClickHouse HTTP/Edge, локальный TOML/YAML | `cargo build --release -p rouse-agent --no-default-features --features clickhouse` | Без `rdkafka`/OpenSSL, NATS и VRL. Секции `kafka_pull` в конфиге отклоняются с явной ошибкой старта |
+| **Agent minimal** | Push-ingress (HTTP/gRPC/UDP, включая единый порт `listen_unified`) → WAL → ClickHouse HTTP/Edge, локальный TOML/YAML | `cargo build --release -p rouse-agent --no-default-features --features clickhouse` | Без `rdkafka`/OpenSSL, NATS и VRL. Секции `kafka_pull` в конфиге отклоняются с явной ошибкой старта |
 | **Agent full** | Полный агент: push + Kafka pull, VRL-трансформации, HTTP/NATS Control plane | `cargo build --release -p rouse-agent --no-default-features --features clickhouse,kafka,vrl,control-nats` | Тянет native-зависимости `librdkafka` (со статическим `libz`), OpenSSL и `cmake` на этапе сборки |
 | **Edge** | Семантический reverse-proxy перед ClickHouse (`RouseStream` / HTTP) | `cargo build --release -p rouse-edge` | Native-зависимостей нет; использует Hyper/tonic + rustls |
 | **Control minimal** | Control plane по HTTP: публикация бандлов, rollout, отчёты `/v1/reports` и `/v1/reports/batch` | `cargo build --release -p rouse-control` | Только HTTP и локальный bundle store |

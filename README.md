@@ -15,8 +15,9 @@ Rouse — самостоятельный open-source прокси/батчер �
 ## Возможности
 
 - **Приём записей (`rouse-agent`):** HTTP (`POST /v1/batches`, `POST /write`), gRPC
-  (`rouse.v1.Ingest/PushBatch`), UDP с бинарным конвертом `RU1` и опциональным ACK `RUA1`,
-  а также pull-источник Kafka (`rdkafka`) с ручным commit смещений только после записи в WAL.
+  (`rouse.v1.Ingest/PushBatch`), UDP с бинарным конвертом `RU1` и опциональным ACK `RUA1`
+  (раздельные слушатели или единый порт `ingress.listen_unified`), а также pull-источник
+  Kafka (`rdkafka`) с ручным commit смещений только после записи в WAL.
 - **Кодирование и схемы (`rouse-codec`):** декодирование Arrow IPC, JSON, Avro, Protobuf и JSON Schema
   (включая Confluent Schema Registry), VRL-трансформации, кодирование в ClickHouse Native и
   RowBinary (в том числе со сжатием Zstd/LZ4).
@@ -94,7 +95,8 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 пользователя задайте доступный для записи каталог вместо `/var/lib/rouse/outbox` из примера.
 
 > **Важно:** при запуске `rouse-agent` восстанавливает конфигурацию и WAL из `outbox_dir`
-> и только после этого открывает входящие HTTP (`127.0.0.1:13380` по умолчанию), gRPC и UDP-порты.
+> и только после этого открывает входящие HTTP (`127.0.0.1:13380` по умолчанию), gRPC и UDP-порты
+> (раздельные или единый `ingress.listen_unified`).
 > Готовые примеры конфигураций с комментариями лежат в `crates/rouse-agent/examples/`,
 > `crates/rouse-edge/examples/` и `crates/rouse-control/examples/`.
 
@@ -153,6 +155,98 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
   повторяется с full-jitter backoff `Uniform(0, min(5 с, 50 мс * 2^attempt))`. Непрерывные
   промежуточные отчёты объединяются до 32 штук и отправляются через `POST /v1/reports/batch`
   (при ответе `404`/`405` старого Control — автоматический fallback на `POST /v1/reports`).
+
+#### Сетевые слушатели и единый вход `ingress.listen_unified`
+
+По умолчанию агент открывает HTTP-слушатель `listen_http` (корневой ключ, `127.0.0.1:13380`,
+также обслуживает `GET /metrics`). В секции `[ingress]` (TOML) / `ingress` (YAML) можно задать
+раздельные слушатели:
+- `listen_grpc = "127.0.0.1:13381"` — gRPC `rouse.v1.Ingest/PushBatch`;
+- `[ingress.udp]` (`listen`, `max_datagram_bytes = 1400`, `default_stream = "db.events"`,
+  `udp_ack = false`) — UDP-ingress; по умолчанию работает в режиме best-effort без ACK.
+
+Опциональное поле `ingress.listen_unified` (по умолчанию не задано) открывает **один номер порта**
+сразу для TCP и UDP на одном адресе:
+
+- **TCP-диспетчер** распознаёт протокол по первым байтам соединения: только 24-байтный preface
+  HTTP/2 prior knowledge передаётся во вложенный gRPC-сервер, остальные соединения обслуживаются
+  как HTTP/1.1 (`Upgrade: h2c` не согласовывается). Таймаут ожидания первых байт — 10 с; число
+  одновременных TCP-соединений ограничено `max(256, 8 * ingress.max_in_flight_requests)`, соединения
+  сверх лимита немедленно закрываются.
+- **UDP на unified-порту** всегда работает в надёжном режиме (`udp_ack = true`): подтверждение
+  `RUA1` отправляется строго после durable-записи в WAL. Максимальный размер датаграммы фиксирован
+  на уровне `1400` байт, стрим по умолчанию для датаграмм без конверта `RU1` — `db.events`.
+- **Ограничения совместимости:** `listen_unified` нельзя сочетать с `ingress.listen_grpc` и
+  `[ingress.udp]`, а также нельзя использовать тот же порт, что и `listen_http`, при совпадающих IP
+  или wildcard-адресе `0.0.0.0` / `::` у любой из сторон. Нарушение отклоняется при старте и `--lint`.
+- **Hot-reload:** `listen_unified` (как и `listen_grpc`, `[ingress.udp]`) относится к startup-only
+  параметрам — изменение отклоняется до перезапуска процесса. Раздельные `listen_http`,
+  `listen_grpc` и `[ingress.udp]` продолжают работать без изменений.
+
+**TOML (`[ingress]`):**
+
+```toml
+[ingress]
+# Заменяет отдельные listen_grpc и [ingress.udp]; порт не должен совпадать с listen_http.
+listen_unified = "127.0.0.1:13383"
+max_ingress_bytes = 16777216
+max_in_flight_requests = 256
+durability = "GroupSync"
+retry_after_secs = 1
+```
+
+**YAML (`ingress`):**
+
+```yaml
+ingress:
+  listen_unified: "127.0.0.1:13383"
+  max_ingress_bytes: 16777216
+  max_in_flight_requests: 256
+  durability: GroupSync
+  retry_after_secs: 1
+```
+
+#### Нормализация адресов реплик (`ReplicaConfig.endpoint`)
+
+В списке реплик пула (`[[routes."<table>".pools.<pool>.replicas]]` в TOML или
+`routes.<table>.pools.<pool>.replicas` в YAML) поле `endpoint` допускает короткую запись
+без схемы и порта. При компиляции конфигурации в `RuntimeSnapshot` адрес нормализуется:
+
+| Запись в конфиге | Нормализованный URL |
+|---|---|
+| `"127.0.0.1"` / `"ch-01.internal"` | `http://127.0.0.1:8123` / `http://ch-01.internal:8123` |
+| `"ch-01:9000"` | `http://ch-01:9000` |
+| `"ch-01:8123/clickhouse"` / `"ch-01.internal/edge"` | `http://ch-01:8123/clickhouse` / `http://ch-01.internal:8123/edge` |
+| `"::1"` или `"[::1]"` | `http://[::1]:8123` |
+| `"[::1]:9000"` | `http://[::1]:9000` |
+| `"http://ch:80/path"`, `"https://ch:8443/"` | без изменений (включая явные порты 80/443/8443 и пути) |
+
+- Запись без схемы дополняется `http://` и портом `8123`, если порт явно не задан; путь сохраняется.
+  Явные схемы `http://` и `https://` проверяются и используются как есть. Другие схемы (`ftp://` и т. п.),
+  пустые адреса, пробелы внутри хоста, невалидные IP/DNS-имена и порты вне `1..=65535` отклоняются.
+- Нормализованный URL применяется при подключении к ClickHouse/Edge, при вычислении `bundle_hash`
+  (`RuntimeSnapshot::compute_bundle_hash`) и при горячей перезагрузке маршрутов, поэтому короткая
+  и полная формы одного адреса дают одинаковый хеш бандла. В отличие от сетевых слушателей, адреса
+  реплик входят в маршруты и обновляются через hot-reload без рестарта агента.
+- Дубли внутри одного пула отклоняются (`RouteError::DuplicateEndpoint`): сравнение идёт без учёта
+  схемы, хвостовых `/` и регистра хоста, поэтому `"ch"`, `"http://ch:8123"` и `"http://CH:8123/"`
+  считаются одной и той же репликой.
+
+```toml
+[[routes."db.events".pools.default.replicas]]
+endpoint = "127.0.0.1"   # эквивалентно "http://127.0.0.1:8123"
+weight = 100
+```
+
+```yaml
+routes:
+  db.events:
+    pools:
+      default:
+        replicas:
+          - endpoint: "127.0.0.1" # эквивалентно "http://127.0.0.1:8123"
+            weight: 100
+```
 
 #### Per-table квоты на очередь в WAL
 
