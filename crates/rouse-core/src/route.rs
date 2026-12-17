@@ -1,0 +1,916 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::batch::{Compression, RouteTarget};
+use crate::error::RouteError;
+use crate::id::Generation;
+
+/// Статический снимок маршрутов потоков на конкретное поколение.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteSnapshot {
+    /// Поколение конфигурации маршрутов.
+    pub generation: Generation,
+    /// Потоки по имени (`db.table`).
+    pub streams: BTreeMap<String, StreamRoute>,
+}
+
+impl RouteSnapshot {
+    /// Проверяет целостность графа маршрутов: существование пулов, веса и отсутствие дублей.
+    pub fn validate(&self) -> Result<(), RouteError> {
+        for (name, route) in &self.streams {
+            route.validate(name)?;
+        }
+        Ok(())
+    }
+
+    /// Разрешает пул для потока и выбранной цели.
+    ///
+    /// Без `@N` выбирается `default_pool`; с `@N` — строго явное отображение `shards[N]`
+    /// без неявного взятия остатка по модулю.
+    pub fn resolve(&self, stream: &str, target: RouteTarget) -> Result<&PoolConfig, RouteError> {
+        let route = self
+            .streams
+            .get(stream)
+            .ok_or_else(|| RouteError::UnknownStream(stream.to_owned()))?;
+        route.resolve(stream, target)
+    }
+
+    /// Проверяет маршрут на admission (до декодирования Arrow IPC в WAL).
+    ///
+    /// Проверяет существование потока и явного `@N`, а также целостность hash-политики,
+    /// но не требует shard-ключ: для `ShardPolicy::Hash` ключ извлекается позже из колонок батча.
+    pub fn resolve_admission(
+        &self,
+        stream: &str,
+        target: RouteTarget,
+    ) -> Result<&PoolConfig, RouteError> {
+        let route = self
+            .streams
+            .get(stream)
+            .ok_or_else(|| RouteError::UnknownStream(stream.to_owned()))?;
+        route.resolve_admission(stream, target)
+    }
+
+    /// Разрешает маршрут с учётом опциональной политики `ShardPolicy::Hash` и канонического
+    /// shard-ключа.
+    ///
+    /// Явный `@N` всегда имеет приоритет и не требует `shard_key`. Без `@N` при политике `Hash`
+    /// вычисляется `XXH3-64` от канонического ключа и выбирается виртуальный бакет
+    /// `hash % bucket_count`. Если ключ отсутствует, применяется [`MissingHashKeyPolicy`].
+    pub fn resolve_with_key(
+        &self,
+        stream: &str,
+        target: RouteTarget,
+        shard_key: Option<&[u8]>,
+    ) -> Result<ResolvedRoute<'_>, RouteError> {
+        let route = self
+            .streams
+            .get(stream)
+            .ok_or_else(|| RouteError::UnknownStream(stream.to_owned()))?;
+        route.resolve_with_key(stream, target, shard_key)
+    }
+}
+
+/// Маршрут одного логического потока.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamRoute {
+    /// Пул по умолчанию (когда клиент не указал `@N`).
+    pub default_pool: String,
+    /// Политика выбора шарда.
+    pub policy: ShardPolicy,
+    /// Явное отображение логического `@N` в пул (несколько N могут указывать на один пул).
+    #[serde(default)]
+    pub shards: BTreeMap<u32, String>,
+    /// Физические пулы реплик.
+    pub pools: BTreeMap<String, PoolConfig>,
+}
+
+impl StreamRoute {
+    fn validate(&self, name: &str) -> Result<(), RouteError> {
+        if !self.pools.contains_key(&self.default_pool) {
+            return Err(RouteError::UnknownPool {
+                stream: name.to_owned(),
+                pool: self.default_pool.clone(),
+            });
+        }
+        for pool_id in self.shards.values() {
+            if !self.pools.contains_key(pool_id) {
+                return Err(RouteError::UnknownPool {
+                    stream: name.to_owned(),
+                    pool: pool_id.clone(),
+                });
+            }
+        }
+        if let ShardPolicy::Hash {
+            key_columns,
+            bucket_count,
+            bucket_to_pool,
+            ..
+        } = &self.policy
+        {
+            if key_columns.is_empty() || *bucket_count == 0 {
+                return Err(RouteError::InvalidHashPolicy {
+                    stream: name.to_owned(),
+                    reason: "key_columns и bucket_count обязаны быть непустыми",
+                });
+            }
+            if bucket_to_pool.len() != usize::try_from(*bucket_count).unwrap_or(usize::MAX) {
+                return Err(RouteError::InvalidHashPolicy {
+                    stream: name.to_owned(),
+                    reason: "bucket_to_pool должен содержать ровно bucket_count записей",
+                });
+            }
+            if bucket_to_pool.keys().any(|bucket| *bucket >= *bucket_count) {
+                return Err(RouteError::InvalidHashPolicy {
+                    stream: name.to_owned(),
+                    reason: "ключ bucket_to_pool обязан находиться в диапазоне 0..bucket_count",
+                });
+            }
+            for pool_id in bucket_to_pool.values() {
+                if !self.pools.contains_key(pool_id) {
+                    return Err(RouteError::UnknownPool {
+                        stream: name.to_owned(),
+                        pool: pool_id.clone(),
+                    });
+                }
+            }
+        }
+        for (pool_id, pool) in &self.pools {
+            pool.validate(name, pool_id)?;
+        }
+        Ok(())
+    }
+
+    /// Разрешает целевой пул без скрытого modulo-переназначения.
+    pub fn resolve(&self, name: &str, target: RouteTarget) -> Result<&PoolConfig, RouteError> {
+        self.resolve_with_key(name, target, None)
+            .map(|resolved| resolved.pool)
+    }
+
+    /// Проверяет существование цели на admission без требования hash-ключа.
+    pub fn resolve_admission(
+        &self,
+        name: &str,
+        target: RouteTarget,
+    ) -> Result<&PoolConfig, RouteError> {
+        if let RouteTarget::Shard(shard) = target {
+            let pool_id = self
+                .shards
+                .get(&shard)
+                .ok_or_else(|| RouteError::UnknownShard {
+                    stream: name.to_owned(),
+                    shard,
+                })?;
+            return self
+                .pools
+                .get(pool_id)
+                .ok_or_else(|| RouteError::UnknownPool {
+                    stream: name.to_owned(),
+                    pool: pool_id.clone(),
+                });
+        }
+        self.validate(name)?;
+        Ok(&self.pools[&self.default_pool])
+    }
+
+    /// Разрешает маршрут с явным каноническим shard-ключом.
+    pub fn resolve_with_key(
+        &self,
+        name: &str,
+        target: RouteTarget,
+        shard_key: Option<&[u8]>,
+    ) -> Result<ResolvedRoute<'_>, RouteError> {
+        let (pool_id, bucket) = match target {
+            RouteTarget::Shard(shard) => {
+                let pool_id = self
+                    .shards
+                    .get(&shard)
+                    .ok_or_else(|| RouteError::UnknownShard {
+                        stream: name.to_owned(),
+                        shard,
+                    })?;
+                (pool_id.as_str(), None)
+            }
+            RouteTarget::DefaultPool => match &self.policy {
+                ShardPolicy::Explicit => (self.default_pool.as_str(), None),
+                ShardPolicy::Hash {
+                    key_columns,
+                    bucket_count,
+                    bucket_to_pool,
+                    missing_key,
+                } => match shard_key.filter(|key| !key.is_empty()) {
+                    Some(key) => {
+                        let bucket = shard_key_bucket(key, *bucket_count)?;
+                        let pool_id =
+                            bucket_to_pool
+                                .get(&bucket)
+                                .ok_or(RouteError::InvalidHashPolicy {
+                                    stream: name.to_owned(),
+                                    reason: "в bucket_to_pool отсутствует бакет",
+                                })?;
+                        (pool_id.as_str(), Some(bucket))
+                    }
+                    None => match missing_key {
+                        MissingHashKeyPolicy::Error => {
+                            return Err(RouteError::MissingShardKey(key_columns.join(",")));
+                        }
+                        MissingHashKeyPolicy::FallbackToDefault => {
+                            (self.default_pool.as_str(), None)
+                        }
+                    },
+                },
+            },
+        };
+        let pool = self
+            .pools
+            .get(pool_id)
+            .ok_or_else(|| RouteError::UnknownPool {
+                stream: name.to_owned(),
+                pool: pool_id.to_owned(),
+            })?;
+        Ok(ResolvedRoute {
+            pool_id,
+            pool,
+            bucket,
+        })
+    }
+}
+
+/// Результат разрешения маршрута батча в конкретный физический пул.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedRoute<'a> {
+    /// Идентификатор выбранного пула.
+    pub pool_id: &'a str,
+    /// Конфигурация пула.
+    pub pool: &'a PoolConfig,
+    /// Виртуальный бакет при автоматическом хешировании.
+    pub bucket: Option<u32>,
+}
+
+/// Политика выбора шарда внутри потока.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShardPolicy {
+    /// Только `default_pool` и явные `@N`. Неизвестный `@N` — ошибка `UnknownShard`.
+    Explicit,
+    /// Опциональный автоматический выбор по XXH3-64 от канонического shard-ключа в виртуальные
+    /// бакеты; применяется только при отсутствии `@N`.
+    Hash {
+        /// Поля shard-ключа в порядке схемы.
+        key_columns: Vec<String>,
+        /// Число виртуальных бакетов (`> 0`).
+        bucket_count: u32,
+        /// Отображение бакета в физический пул.
+        bucket_to_pool: BTreeMap<u32, String>,
+        /// Поведение при отсутствии shard-ключа для батча без `@N`.
+        #[serde(default)]
+        missing_key: MissingHashKeyPolicy,
+    },
+}
+
+/// Поведение автоматической hash-политики, когда shard-ключ не передан.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingHashKeyPolicy {
+    /// Отклонить батч с понятной ошибкой [`RouteError::MissingShardKey`].
+    #[default]
+    Error,
+    /// Явно настроенный fallback на `default_pool`.
+    FallbackToDefault,
+}
+
+/// Типизированное значение поля канонического shard-ключа.
+///
+/// Каноническое представление сохраняет порядок колонок из схемы, добавляет length-prefix
+/// к имени колонки и значению, а также различает типы (`Int(1)`, `UInt(1)` и `Text("1")`
+/// дают разные ключи).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShardKeyValue<'a> {
+    /// SQL/CH `NULL`.
+    Null,
+    /// Булево значение.
+    Bool(bool),
+    /// Знаковое целое.
+    Int(i64),
+    /// Беззнаковое целое.
+    UInt(u64),
+    /// 128-битное знаковое целое.
+    Int128(i128),
+    /// 128-битное беззнаковое целое.
+    UInt128(u128),
+    /// Число с плавающей точкой (нормализуется `-0.0` в `0.0`, NaN — в канонический NaN).
+    Float(f64),
+    /// Произвольные байты (`FixedString`, `Binary`).
+    Bytes(&'a [u8]),
+    /// UTF-8 строка.
+    Text(&'a str),
+    /// Календарная дата `Date32` в днях от Unix epoch (отличается от обычного `Int32`).
+    Date32(i32),
+    /// Метка времени с явной единицей измерения (в секундах/миллисекундах/микросекундах/наносекундах).
+    Timestamp {
+        /// Единица времени Arrow/ClickHouse.
+        unit: TimeUnit,
+        /// Значение в указанной единице.
+        value: i64,
+    },
+    /// Десятичное число `Decimal128` с явными precision и scale.
+    Decimal128 {
+        /// Точность (число значащих цифр).
+        precision: u8,
+        /// Масштаб (число цифр после запятой).
+        scale: i8,
+        /// Немасштабированное целочисленное значение.
+        value: i128,
+    },
+}
+
+/// Единица измерения времени для канонического ключа `Timestamp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TimeUnit {
+    /// Секунды.
+    Second = 0,
+    /// Миллисекунды.
+    Millisecond = 1,
+    /// Микросекунды.
+    Microsecond = 2,
+    /// Наносекунды.
+    Nanosecond = 3,
+}
+
+impl ShardKeyValue<'_> {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(false) => 1,
+            Self::Bool(true) => 2,
+            Self::Int(_) => 3,
+            Self::UInt(_) => 4,
+            Self::Float(_) => 5,
+            Self::Bytes(_) => 6,
+            Self::Text(_) => 7,
+            Self::Int128(_) => 8,
+            Self::UInt128(_) => 9,
+            Self::Date32(_) => 10,
+            Self::Timestamp { .. } => 11,
+            Self::Decimal128 { .. } => 12,
+        }
+    }
+
+    fn payload_len(self) -> usize {
+        match self {
+            Self::Null | Self::Bool(_) => 0,
+            Self::Date32(_) => 4,
+            Self::Int(_) | Self::UInt(_) | Self::Float(_) => 8,
+            Self::Timestamp { .. } => 1 + 8,
+            Self::Int128(_) | Self::UInt128(_) => 16,
+            Self::Decimal128 { .. } => 1 + 1 + 16,
+            Self::Bytes(b) => b.len(),
+            Self::Text(s) => s.len(),
+        }
+    }
+
+    fn write_payload(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Null | Self::Bool(_) => {}
+            Self::Int(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Self::UInt(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Self::Int128(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Self::UInt128(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Self::Date32(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Self::Timestamp { unit, value } => {
+                out.push(unit as u8);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            Self::Decimal128 {
+                precision,
+                scale,
+                value,
+            } => {
+                out.push(precision);
+                out.push(scale as u8);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            Self::Float(v) => {
+                let normalized = if v.is_nan() {
+                    f64::NAN
+                } else if v == 0.0 {
+                    0.0
+                } else {
+                    v
+                };
+                out.extend_from_slice(&normalized.to_bits().to_le_bytes());
+            }
+            Self::Bytes(b) => out.extend_from_slice(b),
+            Self::Text(s) => out.extend_from_slice(s.as_bytes()),
+        }
+    }
+}
+
+/// Кодирует канонический shard-ключ из значений колонок в порядке `columns`.
+///
+/// Формат каждого поля: `u32 LE len(column) | column | u8 tag | u32 LE len(payload) | payload`.
+/// Такое представление однозначно для любых наборов колонок и не допускает склейки строк.
+pub fn encode_shard_key(
+    columns: &[String],
+    values: &[ShardKeyValue<'_>],
+) -> Result<Vec<u8>, RouteError> {
+    if columns.is_empty() || columns.len() != values.len() {
+        return Err(RouteError::InvalidHashPolicy {
+            stream: String::new(),
+            reason: "число значений shard-ключа должно совпадать с числом key_columns",
+        });
+    }
+    let total: usize = columns
+        .iter()
+        .zip(values.iter())
+        .map(|(col, val)| 4 + col.len() + 1 + 4 + val.payload_len())
+        .sum();
+    let mut out = Vec::with_capacity(total);
+    for (col, val) in columns.iter().zip(values.iter()) {
+        let col_len = u32::try_from(col.len()).map_err(|_| RouteError::InvalidHashPolicy {
+            stream: String::new(),
+            reason: "имя колонки shard-ключа превышает u32::MAX",
+        })?;
+        let payload_len =
+            u32::try_from(val.payload_len()).map_err(|_| RouteError::InvalidHashPolicy {
+                stream: String::new(),
+                reason: "значение shard-ключа превышает u32::MAX",
+            })?;
+        out.extend_from_slice(&col_len.to_le_bytes());
+        out.extend_from_slice(col.as_bytes());
+        out.push(val.tag());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        val.write_payload(&mut out);
+    }
+    Ok(out)
+}
+
+/// Вычисляет номер виртуального бакета `XXH3-64(key) % bucket_count`.
+pub fn shard_key_bucket(canonical_key: &[u8], bucket_count: u32) -> Result<u32, RouteError> {
+    if bucket_count == 0 {
+        return Err(RouteError::InvalidHashPolicy {
+            stream: String::new(),
+            reason: "bucket_count должен быть больше нуля",
+        });
+    }
+    Ok((xxh3_64(canonical_key) % u64::from(bucket_count)) as u32)
+}
+
+/// Кодирует значения колонок и сразу возвращает виртуальный бакет.
+pub fn bucket_for_values(
+    columns: &[String],
+    values: &[ShardKeyValue<'_>],
+    bucket_count: u32,
+) -> Result<u32, RouteError> {
+    let key = encode_shard_key(columns, values)?;
+    shard_key_bucket(&key, bucket_count)
+}
+
+/// Закреплённый на admission маршрут батча, сохраняемый в WAL.
+///
+/// Гарантирует, что retry после hot reload (в том числе 65+ поколений) и рестарта процесса
+/// отправит батч в тот же пул и на те же реплики, где было принято решение.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedRoute {
+    /// Идентификатор выбранного пула в `StreamRoute::pools`.
+    pub pool_id: String,
+    /// Виртуальный бакет (`Some` для `ShardPolicy::Hash`, `None` для explicit/default).
+    pub bucket: Option<u32>,
+    /// Конфигурация пула на момент приёма батча.
+    pub pool: PoolConfig,
+}
+
+/// Пул реплик одного физического шарда.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolConfig {
+    /// Реплики с ненулевыми статическими весами.
+    pub replicas: Vec<ReplicaConfig>,
+    /// Сжатие INSERT по умолчанию для пула.
+    pub compression: Compression,
+    /// Лимит одновременно выполняемых запросов на каждую реплику.
+    pub max_in_flight: usize,
+}
+
+impl PoolConfig {
+    fn validate(&self, stream: &str, pool: &str) -> Result<(), RouteError> {
+        if self.replicas.is_empty() {
+            return Err(RouteError::EmptyPool {
+                stream: stream.to_owned(),
+                pool: pool.to_owned(),
+            });
+        }
+        if self.max_in_flight == 0 {
+            return Err(RouteError::ZeroMaxInFlight {
+                stream: stream.to_owned(),
+                pool: pool.to_owned(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        let mut total_weight = 0u32;
+        for replica in &self.replicas {
+            if replica.weight == 0 {
+                return Err(RouteError::ZeroWeight {
+                    pool: pool.to_owned(),
+                    endpoint: replica.endpoint.clone(),
+                });
+            }
+            let normalized = normalize_endpoint(&replica.endpoint);
+            if !seen.insert(normalized) {
+                return Err(RouteError::DuplicateEndpoint {
+                    pool: pool.to_owned(),
+                    endpoint: replica.endpoint.clone(),
+                });
+            }
+            total_weight = total_weight
+                .checked_add(replica.weight)
+                .ok_or_else(|| RouteError::WeightOverflow(pool.to_owned()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Убирает схему и хвостовой `/`, чтобы `http://CH:8123/` и `ch:8123` не считались разными.
+fn normalize_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    without_scheme.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Одна реплика ClickHouse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaConfig {
+    /// HTTP-адрес узла ClickHouse или Rouse Edge.
+    pub endpoint: String,
+    /// Априорная ёмкость (ненулевой вес).
+    pub weight: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_route() -> RouteSnapshot {
+        let mut shards = BTreeMap::new();
+        shards.insert(0, "p0".to_owned());
+        shards.insert(1, "p1".to_owned());
+        shards.insert(2, "p1".to_owned());
+        let mut pools = BTreeMap::new();
+        for (id, port) in [("default", 8123), ("p0", 8123), ("p1", 8124)] {
+            pools.insert(
+                id.to_owned(),
+                PoolConfig {
+                    replicas: vec![ReplicaConfig {
+                        endpoint: format!("http://127.0.0.1:{port}"),
+                        weight: 10,
+                    }],
+                    compression: Compression::Zstd { level: 3 },
+                    max_in_flight: 8,
+                },
+            );
+        }
+        let mut streams = BTreeMap::new();
+        streams.insert(
+            "db.events".to_owned(),
+            StreamRoute {
+                default_pool: "default".to_owned(),
+                policy: ShardPolicy::Explicit,
+                shards,
+                pools,
+            },
+        );
+        RouteSnapshot {
+            generation: Generation::INITIAL,
+            streams,
+        }
+    }
+
+    #[test]
+    fn default_and_explicit_shards_have_no_hidden_modulo() {
+        let snap = sample_route();
+        snap.validate().unwrap();
+        assert_eq!(
+            snap.resolve("db.events", RouteTarget::DefaultPool)
+                .unwrap()
+                .replicas[0]
+                .endpoint,
+            "http://127.0.0.1:8123"
+        );
+        // Несколько логических N указывают на один физический пул.
+        assert_eq!(
+            snap.resolve("db.events", RouteTarget::Shard(2)).unwrap(),
+            snap.resolve("db.events", RouteTarget::Shard(1)).unwrap()
+        );
+        assert!(matches!(
+            snap.resolve("db.events", RouteTarget::Shard(3)),
+            Err(RouteError::UnknownShard { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_duplicate_and_overflowing_weights() {
+        let mut snap = sample_route();
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas
+            .push(ReplicaConfig {
+                endpoint: "127.0.0.1:8123/".to_owned(),
+                weight: 5,
+            });
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::DuplicateEndpoint { .. })
+        ));
+
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route.pools.get_mut("default").unwrap().replicas = vec![
+            ReplicaConfig {
+                endpoint: "a:8123".to_owned(),
+                weight: u32::MAX,
+            },
+            ReplicaConfig {
+                endpoint: "b:8123".to_owned(),
+                weight: 1,
+            },
+        ];
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::WeightOverflow(_))
+        ));
+
+        snap.streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas[0]
+            .weight = 0;
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::ZeroWeight { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_max_in_flight() {
+        let mut snap = sample_route();
+        snap.streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .max_in_flight = 0;
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::ZeroMaxInFlight { .. })
+        ));
+    }
+
+    #[test]
+    fn hash_policy_requires_complete_in_range_bucket_map() {
+        let mut snap = sample_route();
+        let mut buckets = BTreeMap::new();
+        buckets.insert(0, "p0".to_owned());
+        buckets.insert(2, "p1".to_owned());
+        snap.streams.get_mut("db.events").unwrap().policy = ShardPolicy::Hash {
+            key_columns: vec!["user_id".to_owned()],
+            bucket_count: 3,
+            bucket_to_pool: buckets.clone(),
+            missing_key: MissingHashKeyPolicy::default(),
+        };
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::InvalidHashPolicy { .. })
+        ));
+
+        buckets.insert(1, "p1".to_owned());
+        snap.streams.get_mut("db.events").unwrap().policy = ShardPolicy::Hash {
+            key_columns: vec!["user_id".to_owned()],
+            bucket_count: 3,
+            bucket_to_pool: buckets.clone(),
+            missing_key: MissingHashKeyPolicy::default(),
+        };
+        snap.validate().unwrap();
+
+        buckets.insert(3, "p0".to_owned());
+        snap.streams.get_mut("db.events").unwrap().policy = ShardPolicy::Hash {
+            key_columns: vec!["user_id".to_owned()],
+            bucket_count: 3,
+            bucket_to_pool: buckets,
+            missing_key: MissingHashKeyPolicy::default(),
+        };
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::InvalidHashPolicy { .. })
+        ));
+    }
+
+    #[test]
+    fn canonical_key_is_length_prefixed_and_type_tagged() {
+        let cols = vec!["a".to_owned(), "b".to_owned()];
+        let k1 = encode_shard_key(
+            &cols,
+            &[ShardKeyValue::Text("ab"), ShardKeyValue::Text("c")],
+        )
+        .unwrap();
+        let k2 = encode_shard_key(
+            &cols,
+            &[ShardKeyValue::Text("a"), ShardKeyValue::Text("bc")],
+        )
+        .unwrap();
+        assert_ne!(k1, k2, "length-prefix обязан разделять границы полей");
+
+        let int_key = encode_shard_key(&["x".into()], &[ShardKeyValue::Int(1)]).unwrap();
+        let uint_key = encode_shard_key(&["x".into()], &[ShardKeyValue::UInt(1)]).unwrap();
+        let text_key = encode_shard_key(&["x".into()], &[ShardKeyValue::Text("1")]).unwrap();
+        assert_ne!(int_key, uint_key);
+        assert_ne!(uint_key, text_key);
+
+        // -0.0 и +0.0 канонически равны, разные порядки колонок — различны.
+        let neg_zero = encode_shard_key(&["f".into()], &[ShardKeyValue::Float(-0.0)]).unwrap();
+        let pos_zero = encode_shard_key(&["f".into()], &[ShardKeyValue::Float(0.0)]).unwrap();
+        assert_eq!(neg_zero, pos_zero);
+        let swapped = encode_shard_key(
+            &["b".to_owned(), "a".to_owned()],
+            &[ShardKeyValue::Text("c"), ShardKeyValue::Text("ab")],
+        )
+        .unwrap();
+        assert_ne!(k1, swapped);
+    }
+
+    #[test]
+    fn hash_policy_routes_by_bucket_and_respects_missing_key_policy() {
+        let mut snap = sample_route();
+        let mut buckets = BTreeMap::new();
+        buckets.insert(0, "default".to_owned());
+        buckets.insert(1, "p0".to_owned());
+        buckets.insert(2, "p1".to_owned());
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route.policy = ShardPolicy::Hash {
+            key_columns: vec!["user_id".into()],
+            bucket_count: 3,
+            bucket_to_pool: buckets,
+            missing_key: MissingHashKeyPolicy::Error,
+        };
+        route.shards.insert(7, "p1".to_owned());
+
+        let key = encode_shard_key(&["user_id".into()], &[ShardKeyValue::UInt(42)]).unwrap();
+        let expected_bucket = shard_key_bucket(&key, 3).unwrap();
+        let resolved = snap
+            .resolve_with_key("db.events", RouteTarget::DefaultPool, Some(&key))
+            .unwrap();
+        assert_eq!(resolved.bucket, Some(expected_bucket));
+
+        // Явный @N имеет приоритет и не требует shard_key.
+        let explicit = snap
+            .resolve_with_key("db.events", RouteTarget::Shard(7), None)
+            .unwrap();
+        assert_eq!(explicit.pool_id, "p1");
+        assert_eq!(explicit.bucket, None);
+
+        assert!(matches!(
+            snap.resolve_with_key("db.events", RouteTarget::DefaultPool, None),
+            Err(RouteError::MissingShardKey(_))
+        ));
+
+        snap.streams.get_mut("db.events").unwrap().policy = ShardPolicy::Hash {
+            key_columns: vec!["user_id".into()],
+            bucket_count: 3,
+            bucket_to_pool: BTreeMap::from([
+                (0, "default".into()),
+                (1, "p0".into()),
+                (2, "p1".into()),
+            ]),
+            missing_key: MissingHashKeyPolicy::FallbackToDefault,
+        };
+        let fallback = snap
+            .resolve_with_key("db.events", RouteTarget::DefaultPool, None)
+            .unwrap();
+        assert_eq!(fallback.pool_id, "default");
+        assert_eq!(fallback.bucket, None);
+    }
+
+    #[test]
+    fn virtual_bucket_remap_moves_only_keys_of_remapped_buckets() {
+        let bucket_count = 256u32;
+        let col = ["tenant".into()];
+        let initial_map: BTreeMap<u32, String> = (0..bucket_count)
+            .map(|b| {
+                let pool = if b < 128 { "pool_a" } else { "pool_b" };
+                (b, pool.to_owned())
+            })
+            .collect();
+        let mut remapped_map = initial_map.clone();
+        // Переносим 16 бакетов (12,5% от диапазона pool_b) на новую реплику.
+        for b in 128..144 {
+            remapped_map.insert(b, "pool_c".into());
+        }
+
+        let mut unchanged_same = 0usize;
+        let mut changed = 0usize;
+        let mut c_received = 0usize;
+        for id in 0..10_000u64 {
+            let key = encode_shard_key(&col, &[ShardKeyValue::UInt(id)]).unwrap();
+            let bucket = shard_key_bucket(&key, bucket_count).unwrap();
+            let before = &initial_map[&bucket];
+            let after = &remapped_map[&bucket];
+            if before == after {
+                unchanged_same += 1;
+            } else {
+                changed += 1;
+                assert_eq!(before, "pool_b");
+                assert_eq!(after, "pool_c");
+            }
+            if after == "pool_c" {
+                c_received += 1;
+            }
+        }
+        assert_eq!(unchanged_same + changed, 10_000);
+        assert_eq!(c_received, changed);
+        // При наивном `hash % 2 -> hash % 3` переехало бы ~50% ключей; виртуальные бакеты
+        // перемещают только долю перенастроенных бакетов (~6,25% трафика).
+        assert!(changed < 1_000, "переехало {changed} из 10_000 ключей");
+    }
+
+    #[test]
+    fn canonical_key_distinguishes_temporal_units_and_decimal_scale() {
+        let col = ["k".into()];
+        let ts_s = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Timestamp {
+                unit: TimeUnit::Second,
+                value: 1_700_000_000,
+            }],
+        )
+        .unwrap();
+        let ts_ms = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Timestamp {
+                unit: TimeUnit::Millisecond,
+                value: 1_700_000_000,
+            }],
+        )
+        .unwrap();
+        let ts_us = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Timestamp {
+                unit: TimeUnit::Microsecond,
+                value: 1_700_000_000,
+            }],
+        )
+        .unwrap();
+        let plain_int = encode_shard_key(&col, &[ShardKeyValue::Int(1_700_000_000)]).unwrap();
+        assert_ne!(ts_s, ts_ms);
+        assert_ne!(ts_ms, ts_us);
+        assert_ne!(ts_s, plain_int);
+
+        let dec_a = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Decimal128 {
+                precision: 10,
+                scale: 2,
+                value: 12345,
+            }],
+        )
+        .unwrap();
+        let dec_b = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Decimal128 {
+                precision: 18,
+                scale: 4,
+                value: 12345,
+            }],
+        )
+        .unwrap();
+        let dec_c = encode_shard_key(
+            &col,
+            &[ShardKeyValue::Decimal128 {
+                precision: 10,
+                scale: 3,
+                value: 12345,
+            }],
+        )
+        .unwrap();
+        assert_ne!(dec_a, dec_b);
+        assert_ne!(dec_a, dec_c);
+        assert_ne!(
+            dec_a,
+            encode_shard_key(&col, &[ShardKeyValue::Int128(12345)]).unwrap()
+        );
+        let date = encode_shard_key(&col, &[ShardKeyValue::Date32(19_000)]).unwrap();
+        assert_ne!(
+            date,
+            encode_shard_key(&col, &[ShardKeyValue::Int(19_000)]).unwrap()
+        );
+    }
+}
