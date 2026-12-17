@@ -1,0 +1,86 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+# Базовая сборка требует Rust 1.89+ (apache-avro 0.23, uuid 1.29);
+# полная сборка со всеми фичами (--all-features, зависимость vrl 0.40) — Rust 1.95+.
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Внутренние крейты Rouse 2.0 (граф зависимостей направлен вниз к rouse-core).
+rouse-core = { version = "1.0.0", path = "crates/rouse-core" }
+rouse-proto = { version = "1.0.0", path = "crates/rouse-proto" }
+rouse-codec = { version = "1.0.0", path = "crates/rouse-codec" }
+rouse-store = { version = "1.0.0", path = "crates/rouse-store" }
+rouse-p2p = { version = "1.0.0", path = "crates/rouse-p2p" }
+rouse-telemetry = { version = "1.0.0", path = "crates/rouse-telemetry" }
+# Общие внешние зависимости.
+# В `[dependencies]` крейта подключается как `{ workspace = true, optional = true }` (control-nats).
+async-nats = { version = "0.50", default-features = false, features = ["ring", "jetstream", "kv", "object-store"] }
+apache-avro = { version = "0.23", default-features = false }
+arc-swap = "1.9"
+arrow-array = { version = "59", default-features = false }
+arrow-buffer = { version = "59", default-features = false }
+arrow-ipc = { version = "59", default-features = false }
+arrow-schema = "59"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+http-body-util = "0.1"
+http = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonschema = { version = "0.66", default-features = false }
+libp2p = { version = "=0.57.1", default-features = false, features = ["tokio", "tcp", "tls", "yamux", "gossipsub", "request-response", "identify", "macros"] }
+lru = "0.19"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
+prost = "0.14"
+prost-reflect = "0.16"
+prost-types = "0.14"
+protox = { version = "0.10", default-features = false }
+proptest = "1"
+protoc-bin-vendored = "3.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rustix = { version = "1.1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_yaml = "0.9"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3.47", default-features = false, features = ["parsing", "formatting", "macros", "std"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tower = { version = "0.5", features = ["limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["trace", "grpc-tonic", "tls-aws-lc", "tls-webpki-roots", "internal-logs"] }
+# Только для live-тестов (in-process OTLP/gRPC receiver).
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["trace", "gen-tonic"] }
+tracing-opentelemetry = { version = "=0.34.0", default-features = false }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+vrl = { version = "0.40", default-features = false, features = ["compiler", "value"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zstd = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# `panic = "abort"` намеренно не включаем: crates/rouse-agent/src/delivery.rs использует
+# catch_unwind для перевода батча в DLQ без остановки процесса.
