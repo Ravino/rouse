@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package rouse.v1;
+
+// Объявление о доступности immutable-бандла в приватном gossipsub-топике distribution group.
+// Само объявление не является доверенным manifest и не инициирует активацию конфигурации.
+message BundleAnnouncement {
+  uint64 generation = 1;
+  bytes bundle_hash = 2; // 32 байта BLAKE3 canonical-бандла
+}
+
+// Запрос чанка canonical-бандла по протоколу `/rouse/bundle/1`.
+message ChunkRequest {
+  bytes bundle_hash = 1; // 32 байта BLAKE3 canonical-бандла
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+// Ответ с чанком canonical-бандла. Целостность проверяется по `chunk_blake3`,
+// а полный бандл — по доверенному `bundle_hash` из manifest Control plane.
+message ChunkResponse {
+  uint64 offset = 1;
+  bytes data = 2;
+  bytes chunk_blake3 = 3; // 32 байта BLAKE3 от `data`
+  uint64 total_bytes = 4;
+  bool eof = 5;
+}
