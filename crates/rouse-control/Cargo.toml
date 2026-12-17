@@ -1,0 +1,51 @@
+[package]
+name = "rouse-control"
+description = "Опциональный Rouse Control 2.0: публикация content-addressed бандлов и rollout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+control-nats = ["dep:async-nats"]
+schemas = ["rouse-codec/schemas"]
+vrl = ["rouse-codec/vrl"]
+p2p = ["dep:rouse-p2p"]
+
+[dependencies]
+rouse-core = { workspace = true }
+rouse-codec = { workspace = true }
+rouse-p2p = { workspace = true, optional = true }
+rouse-telemetry = { workspace = true }
+anyhow = "1"
+async-nats = { workspace = true, optional = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.cargo]
+# В крейте с lib + bin зависимости composition root используются только бинарём.
+unused_dependencies = "allow"
+
+[[bin]]
+name = "rouse-control"
+path = "src/main.rs"
