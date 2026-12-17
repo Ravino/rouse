@@ -1,0 +1,126 @@
+syntax = "proto3";
+
+package rouse.v1;
+
+// RouseEdge — capability endpoint и bidirectional RouseStream.
+// Семантика BatchId, кредитов и ACK не зависит от транспорта (gRPC/HTTP2 или TCP Meow в M10).
+service RouseEdge {
+  rpc Capabilities(CapabilitiesRequest) returns (CapabilitiesResponse);
+  rpc Stream(stream StreamRequest) returns (stream StreamResponse);
+}
+
+message CapabilitiesRequest {}
+
+message CapabilitiesResponse {
+  string product = 1;
+  repeated uint32 stream_versions = 2;
+  repeated string transports = 3;
+  repeated string compression = 4;
+  uint64 max_batch_bytes = 5;
+  uint32 max_in_flight_batches = 6;
+  uint64 max_in_flight_bytes = 7;
+  map<string, string> features = 8;
+}
+
+enum PayloadFormat {
+  PAYLOAD_FORMAT_UNSPECIFIED = 0;
+  PAYLOAD_FORMAT_ARROW_IPC = 1;
+  PAYLOAD_FORMAT_NATIVE = 2;
+  PAYLOAD_FORMAT_ROW_BINARY = 3;
+  PAYLOAD_FORMAT_JSON_EACH_ROW = 4;
+  PAYLOAD_FORMAT_RAW_BYTES = 5;
+}
+
+enum Compression {
+  COMPRESSION_UNSPECIFIED = 0;
+  COMPRESSION_NONE = 1;
+  COMPRESSION_ZSTD = 2;
+  COMPRESSION_LZ4 = 3;
+}
+
+message BatchMetadata {
+  bytes batch_id = 1;        // ровно 16 байт
+  bytes bundle_hash = 2;     // ровно 32 байта BLAKE3
+  uint64 schema_id = 3;
+  uint64 schema_generation = 4;
+  uint64 route_generation = 5;
+  string stream = 6;
+  uint32 logical_shard = 7;
+  bool has_explicit_shard = 8;
+  PayloadFormat format = 9;
+  Compression compression = 10;
+  int32 compression_level = 11;
+  uint64 row_count = 12;
+  uint64 uncompressed_bytes = 13;
+  uint64 created_at_unix_ms = 14;
+  string dedup_token = 15;
+}
+
+message BatchFrame {
+  BatchMetadata metadata = 1;
+  bytes payload = 2;
+  uint64 sequence = 3;
+  string traceparent = 4;  // W3C Trace Context, пусто = нет контекста
+  string tracestate = 5;   // W3C tracestate, опционально
+}
+
+// Прикладной кредит на количество и байты неподтверждённых батчей.
+message Credits {
+  uint32 max_in_flight_batches = 1;
+  uint64 max_in_flight_bytes = 2;
+  uint64 sequence = 3;
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  ACK_STATUS_DELIVERED = 1;
+  ACK_STATUS_RETRYABLE = 2;
+  ACK_STATUS_PERMANENT = 3;
+  ACK_STATUS_CANCELLED = 4;
+}
+
+// ACK означает ответ ClickHouse (wait_end_of_query=1), а не получение кадра Edge.
+message DeliveryAck {
+  bytes batch_id = 1;
+  uint64 sequence = 2;
+  AckStatus status = 3;
+  uint64 rows_written = 4;
+  optional uint32 http_status = 5;
+  optional uint32 clickhouse_code = 6;
+  string message = 7;
+}
+
+message Cancel {
+  bytes batch_id = 1;
+  string query_id = 2;
+  uint64 sequence = 3;
+}
+
+message Heartbeat {
+  uint64 sequence = 1;
+  uint64 unix_ms = 2;
+}
+
+message StreamError {
+  uint64 sequence = 1;
+  string code = 2;
+  string message = 3;
+  bool retryable = 4;
+}
+
+message StreamRequest {
+  oneof body {
+    BatchFrame batch = 1;
+    Credits credits = 2;
+    Cancel cancel = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message StreamResponse {
+  oneof body {
+    DeliveryAck ack = 1;
+    Credits grant = 2;
+    StreamError error = 3;
+  }
+}
