@@ -1,0 +1,244 @@
+use std::future::Future;
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use rouse_core::{BatchMetadata, DeliveryAck, TraceContext};
+
+/// Целевой канал доставки батча.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EgressTarget {
+    /// Прямой HTTP POST в ClickHouse (`wait_end_of_query=1`).
+    DirectHttp,
+    /// Bidirectional RouseStream через Rouse Edge.
+    RouseEdge,
+}
+
+/// Неизменяемый батч для одной попытки доставки.
+///
+/// При повторе (`attempt + 1`) `batch_id` и `dedup_token` сохраняются, а `query_id`
+/// генерируется заново на каждую попытку (ADR-0003, раздел 2).
+#[derive(Debug, Clone)]
+pub struct EgressBatch {
+    /// Метаданные батча, зафиксированные в WAL.
+    pub metadata: BatchMetadata,
+    /// Полезная нагрузка (Native или RowBinary для ClickHouse).
+    pub payload: Bytes,
+    /// Стабильный `insert_deduplication_token`.
+    pub dedup_token: String,
+    /// Номер попытки доставки (0 — первая).
+    pub attempt: u32,
+    /// Уникальный per-attempt `query_id`.
+    pub query_id: String,
+    /// Выбранный канал доставки.
+    pub target: EgressTarget,
+    /// Родительский W3C-контекст спана `rouse.delivery` (только с фичей `otel`).
+    #[cfg(feature = "otel")]
+    pub trace_context: Option<TraceContext>,
+    /// Идентификатор пула маршрутизации для атрибута `rouse.pool` (только с фичей `otel`).
+    #[cfg(feature = "otel")]
+    pub trace_pool: Option<String>,
+}
+
+impl EgressBatch {
+    /// Создаёт попытку отправки батча.
+    pub fn new(
+        metadata: BatchMetadata,
+        payload: Bytes,
+        attempt: u32,
+        target: EgressTarget,
+    ) -> Self {
+        let dedup_token = metadata.batch_id.dedup_token();
+        let query_id = format!("rouse-{dedup_token}-{attempt}-{}", BatchIdGen::next());
+        Self {
+            metadata,
+            payload,
+            dedup_token,
+            attempt,
+            query_id,
+            target,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            #[cfg(feature = "otel")]
+            trace_pool: None,
+        }
+    }
+
+    /// Привязывает контекст родительского спана `rouse.delivery` и пул маршрутизации.
+    ///
+    /// Без фичи `otel` метод не сохраняет аргументы и не изменяет размер структуры.
+    pub fn with_trace(self, context: Option<TraceContext>, pool: Option<String>) -> Self {
+        #[cfg(feature = "otel")]
+        {
+            let mut batch = self;
+            batch.trace_context = context;
+            batch.trace_pool = pool;
+            batch
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            let _ = (context, pool);
+            self
+        }
+    }
+
+    /// Возвращает родительский W3C-контекст `rouse.delivery`, если фича `otel` включена.
+    pub fn trace_context(&self) -> Option<&TraceContext> {
+        #[cfg(feature = "otel")]
+        {
+            self.trace_context.as_ref()
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            None
+        }
+    }
+
+    /// Возвращает идентификатор пула для trace-атрибутов, если фича `otel` включена.
+    pub fn trace_pool(&self) -> Option<&str> {
+        #[cfg(feature = "otel")]
+        {
+            self.trace_pool.as_deref()
+        }
+        #[cfg(not(feature = "otel"))]
+        {
+            None
+        }
+    }
+}
+
+struct BatchIdGen;
+
+impl BatchIdGen {
+    fn next() -> String {
+        let id = rouse_core::BatchId::new();
+        let hex = id.dedup_token();
+        hex[..8].to_owned()
+    }
+}
+
+/// Типизированная ошибка отправки.
+#[derive(Debug, Error)]
+pub enum EgressError {
+    /// Перегрузка Edge или ClickHouse: повторить позже с backoff + jitter в том же pool/shard.
+    #[error("перегрузка назначения, повтор через {retry_after:?}: {reason}")]
+    Backpressure {
+        /// Рекомендуемая задержка перед повтором.
+        retry_after: Duration,
+        /// Причина (санитизированная).
+        reason: String,
+    },
+    /// Временная сетевая/транспортная ошибка или таймаут.
+    #[error("временная ошибка доставки: {0}")]
+    Transient(String),
+    /// Постоянная ошибка ClickHouse: батч переводится в DLQ, а не пропускается молча.
+    #[error("постоянная ошибка ClickHouse (код {code:?}): {message}")]
+    Permanent {
+        /// HTTP-статус, если известен.
+        http_status: Option<u16>,
+        /// Код исключения ClickHouse.
+        code: Option<u32>,
+        /// Санитизированное сообщение.
+        message: String,
+    },
+    /// Отмена запроса (например, при shutdown до получения ACK).
+    #[error("доставка отменена")]
+    Cancelled,
+    /// Ошибка конфигурации назначения.
+    #[error("ошибка конфигурации egress: {0}")]
+    Config(String),
+}
+
+impl EgressError {
+    /// Возвращает `true`, если ошибку допустимо повторить в рамках исходного pool/shard.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Backpressure { .. } | Self::Transient(_))
+    }
+
+    /// Возвращает `true`, если батч следует перевести в DLQ.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Permanent { .. })
+    }
+
+    /// Возвращает стабильный класс ошибки для атрибута `error.type` (без текста ошибки).
+    pub const fn error_type(&self) -> &'static str {
+        match self {
+            Self::Backpressure { .. } => "backpressure",
+            Self::Transient(_) => "transient",
+            Self::Permanent { .. } => "permanent",
+            Self::Cancelled => "cancelled",
+            Self::Config(_) => "config",
+        }
+    }
+}
+
+/// Контракт отправки одного неизменяемого батча.
+pub trait Egress: Send + Sync {
+    /// Отправляет батч и возвращает подтверждение ClickHouse или типизированную ошибку.
+    fn send(
+        &self,
+        batch: EgressBatch,
+    ) -> impl Future<Output = Result<DeliveryAck, EgressError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rouse_core::{
+        BatchId, BundleHash, Compression, Generation, PayloadFormat, RouteTarget, SchemaId,
+    };
+
+    fn meta() -> BatchMetadata {
+        BatchMetadata {
+            batch_id: BatchId::new(),
+            bundle_hash: BundleHash::ZERO,
+            schema_id: SchemaId(1),
+            schema_generation: Generation::INITIAL,
+            route_generation: Generation::INITIAL,
+            stream: "db.t".to_owned(),
+            target: RouteTarget::DefaultPool,
+            format: PayloadFormat::Native,
+            compression: Compression::Zstd { level: 3 },
+            row_count: 10,
+            uncompressed_bytes: 100,
+            created_at_unix_ms: 1,
+            pinned_route: None,
+        }
+    }
+
+    #[test]
+    fn retry_keeps_dedup_token_but_rotates_query_id() {
+        let first = EgressBatch::new(
+            meta(),
+            Bytes::from_static(b"x"),
+            0,
+            EgressTarget::DirectHttp,
+        );
+        let retry = EgressBatch::new(
+            first.metadata.clone(),
+            Bytes::from_static(b"x"),
+            1,
+            EgressTarget::RouseEdge,
+        );
+        assert_eq!(first.metadata.batch_id, retry.metadata.batch_id);
+        assert_eq!(first.dedup_token, retry.dedup_token);
+        assert_ne!(first.query_id, retry.query_id);
+        assert!(
+            EgressError::Backpressure {
+                retry_after: Duration::from_millis(50),
+                reason: "429".into()
+            }
+            .is_retryable()
+        );
+        assert!(
+            EgressError::Permanent {
+                http_status: Some(404),
+                code: Some(60),
+                message: "unknown table".into()
+            }
+            .is_permanent()
+        );
+    }
+}
