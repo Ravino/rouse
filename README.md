@@ -1,6 +1,6 @@
 # Rouse
 
-Rouse — самостоятельный open-source прокси/батчер записи в ClickHouse на Rust (версия `1.1.0`).
+Rouse — самостоятельный open-source прокси/батчер записи в ClickHouse на Rust (версия `1.2.0`).
 Принимает батчи по HTTP, gRPC и UDP, читает потоки из Kafka, надёжно буферизует их в WAL на диске
 и доставляет пачками в ClickHouse напрямую или через reverse-proxy `rouse-edge`.
 
@@ -622,7 +622,7 @@ let engine = KafkaPullEngine::from_snapshot(
 
 ## Статус проекта
 
-Текущая версия — **1.1.0**. Все девять крейтов workspace реализованы, обязательный гейт
+Текущая версия — **1.2.0**. Все девять крейтов workspace реализованы, обязательный гейт
 (`./scripts/verify.sh`) проходит `cargo fmt`, `cargo clippy`, `cargo test`, `cargo deny` и `cargo audit`.
 
 Реализованные возможности Rouse 2.0:
@@ -636,6 +636,13 @@ let engine = KafkaPullEngine::from_snapshot(
 - опциональный Control plane (`rouse-control`) с canary-rollout, PromQL-гейтами, HTTPS/NATS
   и P2P-раздачей бандлов через `rouse-p2p`;
 - метрики Prometheus (`/metrics`) и сквозная OpenTelemetry-трассировка за фичей `otel`.
+
+### Нагрузочный soak-тест
+
+В [`docs/soak-test.md`](docs/soak-test.md) приведены результаты 4,48-часового прогона Rouse v1.2.0
+под нагрузкой по HTTP, gRPC и Kafka (ClickHouse 25.8 и Redpanda v25.3.1 в Docker) с перезапуском
+`rouse-edge` и 45-секундной остановкой ClickHouse: без отказов ingress backpressure, без записей
+в DLQ и без потерь или дублей (`count() == uniqExact(id)`).
 
 ### Известные ограничения
 
