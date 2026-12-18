@@ -596,18 +596,16 @@ fn invalid_endpoint(endpoint: &str, reason: &'static str) -> RouteError {
     }
 }
 
-/// Маскирует `userinfo@` в authority endpoint перед сохранением в ошибку:
+/// Маскирует `userinfo@` перед сохранением endpoint в ошибку:
 /// пароль из строки подключения не должен попадать в логи через `Display` ошибки.
 fn redact_endpoint(endpoint: &str) -> String {
     let authority_start = match endpoint.find("://") {
         Some(idx) => idx + 3,
         None => 0,
     };
-    let authority_end = endpoint[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(endpoint.len(), |idx| authority_start + idx);
-    let authority = &endpoint[authority_start..authority_end];
-    match authority.rfind('@') {
+    // Fail-closed: ищем последний '@' по всему хвосту после схемы без обрезки по '/', '?' или '#',
+    // чтобы сырой разделитель в пароле не позволил логину или паролю попасть в логи.
+    match endpoint[authority_start..].rfind('@') {
         Some(at) => {
             let mut redacted = String::with_capacity(endpoint.len());
             redacted.push_str(&endpoint[..authority_start]);
@@ -1060,6 +1058,25 @@ mod tests {
             !rendered.contains("supersecret"),
             "секрет в ZeroWeight: {rendered}"
         );
+    }
+
+    #[test]
+    fn redacts_userinfo_with_raw_delimiters_in_password() {
+        for input in [
+            "http://superuser:supersecret/frag@ch:99999",
+            "http://superuser:supersecret?frag@ch:99999",
+            "https://superuser:supersecret#frag@ch:99999",
+        ] {
+            let err = normalize_endpoint(input).unwrap_err();
+            let rendered = err.to_string();
+            for secret_part in ["superuser", "supersecret", "secret", "frag"] {
+                assert!(
+                    !rendered.contains(secret_part),
+                    "фрагмент {secret_part:?} утёк в ошибку: {rendered}"
+                );
+            }
+            assert!(rendered.contains("<redacted>@ch:99999"));
+        }
     }
 
     #[test]
