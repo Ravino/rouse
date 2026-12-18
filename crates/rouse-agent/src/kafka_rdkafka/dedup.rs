@@ -15,6 +15,7 @@ use rouse_core::BatchId;
 use crate::kafka::KafkaPartition;
 
 const FILE_NAME: &str = "kafka_dedup.log";
+const LOCK_FILE_NAME: &str = "kafka_dedup.lock";
 const MAGIC: &[u8; 4] = b"RKD1";
 const TAG_LEN: usize = 16;
 const MAX_RECORD_LEN: u32 = 1 << 20;
@@ -79,62 +80,72 @@ pub(crate) fn insert_range(ranges: &mut Vec<(i64, i64)>, mut start: i64, mut end
 }
 
 /// Журнал и индекс диапазонов offsets, уже записанных в WAL.
+///
+/// Несколько `KafkaPullEngine` (по одному на поток) разделяют один каталог WAL и один файл
+/// `kafka_dedup.log`. Поэтому все операции с журналом сериализуются эксклюзивным `flock`
+/// на соседнем `kafka_dedup.lock`, а перед компактификацией и дозаписью сливаются записи,
+/// дописанные другими экземплярами.
 pub(crate) struct KafkaOffsetIndex {
     dir: PathBuf,
     file: File,
     sync_writes: bool,
     ranges: HashMap<OffsetKey, Vec<(i64, i64)>>,
     file_bytes: u64,
+    /// Позиция в файле, до которой записи уже прочитаны и слиты в `ranges`.
+    /// Отличается от позиции записи: другой экземпляр мог дописать диапазоны между нашими
+    /// записями, и без чтения этого хвоста компактификация перезаписала бы их старым снимком.
+    merged_offset: u64,
+    /// Идентификатор `(dev, ino)` открытого файла для распознавания атомарной замены при
+    /// компактификации: длина нового файла может быть больше старого `merged_offset`.
+    file_id: Option<(u64, u64)>,
 }
 
 impl KafkaOffsetIndex {
     /// Открывает журнал в каталоге WAL, отсекает повреждённый хвост и восстанавливает индекс.
     pub fn open(dir: &Path, sync_writes: bool) -> std::io::Result<Self> {
-        let path = dir.join(FILE_NAME);
-        let existed = path.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        if !existed {
-            file.write_all(MAGIC)?;
-            file.sync_data()?;
-            File::open(dir)?.sync_all()?;
-        }
-        let mut file_bytes = file.metadata()?.len();
-        if file_bytes < MAGIC.len() as u64 {
-            file.set_len(0)?;
-            file.write_all(MAGIC)?;
-            file.sync_data()?;
-            file_bytes = MAGIC.len() as u64;
-        }
+        let _lock = lock_journal(dir)?;
+        cleanup_stale_tmp_files(dir)?;
+        let file = open_log_file(dir)?;
+        let metadata = file.metadata()?;
+        let file_bytes = metadata.len();
+        let file_id = file_identity(&metadata);
         let mut index = Self {
             dir: dir.to_path_buf(),
             file,
             sync_writes,
             ranges: HashMap::new(),
             file_bytes,
+            merged_offset: MAGIC.len() as u64,
+            file_id,
         };
-        let valid_len = index.scan()?;
+        let valid_len = index.scan(MAGIC.len() as u64)?;
         if valid_len < index.file_bytes {
             index.file.set_len(valid_len)?;
             index.file.sync_data()?;
             index.file_bytes = valid_len;
         }
+        index.merged_offset = valid_len;
         index.file.seek(SeekFrom::Start(valid_len))?;
         if valid_len > COMPACT_THRESHOLD_BYTES {
-            index.compact()?;
+            index.compact_locked()?;
         }
         Ok(index)
     }
 
     /// Возвращает `true`, если запись `(key, offset)` уже сохранена в WAL.
+    ///
+    /// Читает локальный снимок `ranges`: для актуальности между движками перед проверкой
+    /// вызывайте [`Self::refresh`] под общей блокировкой.
     pub fn contains(&self, key: &OffsetKey, offset: i64) -> bool {
         self.ranges
             .get(key)
             .is_some_and(|ranges| is_covered(ranges, offset))
+    }
+
+    /// Сливает в индекс записи других движков под эксклюзивной блокировкой журнала.
+    pub fn refresh(&mut self) -> std::io::Result<()> {
+        let _lock = lock_journal(&self.dir)?;
+        self.refresh_locked()
     }
 
     /// Фиксирует пакет диапазонов как сохранённые в WAL одним `sync_data` журнала.
@@ -142,6 +153,8 @@ impl KafkaOffsetIndex {
         &mut self,
         updates: impl IntoIterator<Item = (OffsetKey, i64, i64)>,
     ) -> std::io::Result<()> {
+        let _lock = lock_journal(&self.dir)?;
+        self.refresh_locked()?;
         let mut changed = Vec::new();
         for (key, start, end) in updates {
             if start >= end {
@@ -158,20 +171,61 @@ impl KafkaOffsetIndex {
         for (key, ranges) in &changed {
             let encoded = encode_record(key, ranges);
             self.file.write_all(&encoded)?;
-            self.file_bytes += encoded.len() as u64;
+            let len = encoded.len() as u64;
+            self.file_bytes += len;
+            self.merged_offset += len;
         }
         if self.sync_writes {
             self.file.sync_data()?;
         }
         if self.file_bytes > COMPACT_THRESHOLD_BYTES {
-            self.compact()?;
+            self.compact_locked()?;
         }
         Ok(())
     }
 
-    fn scan(&mut self) -> std::io::Result<u64> {
-        self.file.seek(SeekFrom::Start(MAGIC.len() as u64))?;
-        let mut offset = MAGIC.len() as u64;
+    /// Переоткрывает актуальный `kafka_dedup.log` и сливает хвост, дописанный другими движками.
+    ///
+    /// После атомарной компактификации соседним движком прежний FD указывает на отвязанный inode,
+    /// поэтому писать в него без переоткрытия означало бы молча потерять запись.
+    /// Вызывается под эксклюзивной блокировкой каталога.
+    fn refresh_locked(&mut self) -> std::io::Result<()> {
+        let file = open_log_file(&self.dir)?;
+        let metadata = file.metadata()?;
+        let current_len = metadata.len();
+        let current_id = file_identity(&metadata);
+        // Если соседний движок выполнил компактификацию, новый файл может быть не короче
+        // прежнего merged_offset: инкрементальное чтение со старого смещения попало бы в середину
+        // чужого кадра, а отсечение «хвоста» уничтожило бы валидный журнал. При замене inode
+        // (или неизвестной идентичности на не-Unix) перечитываем журнал с начала.
+        let same_file = match (self.file_id, current_id) {
+            (Some(prev), Some(curr)) => prev == curr && current_len >= self.merged_offset,
+            _ => false,
+        };
+        if !same_file {
+            self.ranges.clear();
+            self.merged_offset = MAGIC.len() as u64;
+        }
+        self.file = file;
+        self.file_id = current_id;
+        self.file_bytes = current_len;
+        if self.merged_offset < current_len {
+            let valid_len = self.scan(self.merged_offset)?;
+            if valid_len < current_len {
+                self.file.set_len(valid_len)?;
+                self.file.sync_data()?;
+            }
+            self.file_bytes = valid_len;
+            self.merged_offset = valid_len;
+        }
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    /// Дочитывает и проверяет кадры журнала начиная со смещения `from`.
+    fn scan(&mut self, from: u64) -> std::io::Result<u64> {
+        self.file.seek(SeekFrom::Start(from))?;
+        let mut offset = from;
         let mut len_buf = [0u8; 4];
         loop {
             match self.file.read_exact(&mut len_buf) {
@@ -203,9 +257,20 @@ impl KafkaOffsetIndex {
     }
 
     /// Атомарно перезаписывает журнал одной записью на ключ и синхронизирует каталог.
+    #[cfg(test)]
     fn compact(&mut self) -> std::io::Result<()> {
-        let tmp_path = self.dir.join(format!("{FILE_NAME}.tmp"));
-        {
+        let _lock = lock_journal(&self.dir)?;
+        self.refresh_locked()?;
+        self.compact_locked()
+    }
+
+    /// Компактификация под уже удерживаемой блокировкой каталога.
+    fn compact_locked(&mut self) -> std::io::Result<()> {
+        // Уникальный суффикс PID защищает от гонки за общий .tmp даже с некооперативным процессом.
+        let tmp_path = self
+            .dir
+            .join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
             let mut tmp = File::create(&tmp_path)?;
             tmp.write_all(MAGIC)?;
             let mut keys: Vec<&OffsetKey> = self.ranges.keys().collect();
@@ -222,17 +287,103 @@ impl KafkaOffsetIndex {
                 }
             }
             tmp.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        std::fs::rename(&tmp_path, self.dir.join(FILE_NAME))?;
+        let final_path = self.dir.join(FILE_NAME);
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         File::open(&self.dir)?.sync_all()?;
-        self.file = OpenOptions::new()
+        // create(true) страхует от внешней ротации/удаления файла между rename и reopen.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join(FILE_NAME))?;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file_bytes = self.file.metadata()?.len();
+            .open(&final_path)?;
+        let len = file.metadata()?.len();
+        if len < MAGIC.len() as u64 {
+            file.set_len(0)?;
+            file.write_all(MAGIC)?;
+            file.sync_all()?;
+        }
+        file.seek(SeekFrom::End(0))?;
+        self.file_bytes = file.metadata()?.len();
+        self.merged_offset = self.file_bytes;
+        self.file_id = file_identity(&file.metadata()?);
+        self.file = file;
         Ok(())
     }
+}
+
+/// Идентификатор файла для отличия дозаписи от атомарной замены при компактификации.
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// На платформах без `(dev, ino)` возвращаем `None`: refresh перечитывает журнал целиком.
+#[cfg(not(unix))]
+fn file_identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Удаляет временные файлы компактификации, оставшиеся после аварийного завершения процесса.
+/// Вызывается при `open` под эксклюзивной блокировкой каталога.
+fn cleanup_stale_tmp_files(dir: &Path) -> std::io::Result<()> {
+    let prefix = format!("{FILE_NAME}.");
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Захватывает эксклюзивную блокировку журнала; снимается при закрытии FD (включая панику и kill).
+fn lock_journal(dir: &Path) -> std::io::Result<File> {
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(LOCK_FILE_NAME))?;
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(lock_file)
+}
+
+/// Открывает журнал на чтение/запись без усечения, создавая заголовок при первом создании.
+fn open_log_file(dir: &Path) -> std::io::Result<File> {
+    let path = dir.join(FILE_NAME);
+    let existed = path.exists();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    if !existed || file.metadata()?.len() < MAGIC.len() as u64 {
+        file.set_len(0)?;
+        file.write_all(MAGIC)?;
+        file.sync_data()?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(file)
 }
 
 fn record_tag(len: u32, body: &[u8]) -> [u8; TAG_LEN] {
@@ -372,15 +523,31 @@ mod tests {
         assert!(!index.contains(&key(1), 6));
     }
 
+    fn tmp_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("kafka_dedup.log.") && name.ends_with(".tmp")
+                    })
+            })
+            .collect()
+    }
+
     #[test]
     fn journal_compacts_atomically_preserving_state() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(format!("{FILE_NAME}.999999.tmp")), b"stale").unwrap();
         let mut index = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        assert!(tmp_files(dir.path()).is_empty());
         index.mark_durable_batch([(key(0), 0, 100)]).unwrap();
         let batches = (100..2_000).map(|offset| (key(0), offset, offset + 1));
         index.mark_durable_batch(batches).unwrap();
         index.mark_durable_batch([(key(1), 7, 9)]).unwrap();
-        assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
+        assert!(tmp_files(dir.path()).is_empty());
         drop(index);
 
         let reopened = KafkaOffsetIndex::open(dir.path(), false).unwrap();
@@ -388,6 +555,115 @@ mod tests {
         assert!(reopened.contains(&key(0), 1_999));
         assert!(!reopened.contains(&key(0), 2_000));
         assert!(reopened.contains(&key(1), 8));
+    }
+
+    #[test]
+    fn refresh_after_neighbor_compaction_with_larger_file_preserves_all_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        let mut second = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+
+        // Второй движок видел журнал с двумя отдельными записями одного ключа.
+        first.mark_durable_batch([(key(0), 0, 10)]).unwrap();
+        first.mark_durable_batch([(key(0), 10, 20)]).unwrap();
+        second.refresh().unwrap();
+        let old_merged_offset = second.merged_offset;
+        assert_eq!(second.ranges[&key(0)], vec![(0, 20)]);
+
+        // Первый движок дописывает ещё ключи и уплотняет журнал в новый inode: после слияния
+        // диапазонов key(0) старое смещение оказывается внутри более длинной записи key(1),
+        // а длина нового файла — больше прежнего merged_offset.
+        first
+            .mark_durable_batch([(key(1), 0, 50), (key(1), 100, 150)])
+            .unwrap();
+        for partition in 2..6 {
+            first.mark_durable_batch([(key(partition), 0, 50)]).unwrap();
+        }
+        first.compact().unwrap();
+        let compacted_len = std::fs::metadata(dir.path().join(FILE_NAME)).unwrap().len();
+        assert!(compacted_len > old_merged_offset);
+        assert!(!second.contains(&key(3), 25));
+
+        second.refresh().unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join(FILE_NAME)).unwrap().len(),
+            compacted_len,
+            "refresh не должен обрезать заменённый журнал с середины кадра"
+        );
+        for partition in 0..6 {
+            let end = if partition == 0 { 20 } else { 50 };
+            assert!(second.contains(&key(partition), end - 1));
+            assert!(!second.contains(&key(partition), end));
+        }
+        second.mark_durable_batch([(key(7), 100, 200)]).unwrap();
+        drop(first);
+        drop(second);
+
+        let reopened = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        for partition in 0..6 {
+            let end = if partition == 0 { 20 } else { 50 };
+            assert!(reopened.contains(&key(partition), end - 1));
+        }
+        assert!(reopened.contains(&key(7), 150));
+    }
+
+    #[test]
+    fn refresh_makes_neighbor_committed_offsets_visible_before_own_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        let mut second = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+
+        first.mark_durable_batch([(key(0), 10, 20)]).unwrap();
+        assert!(!second.contains(&key(0), 15));
+        second.refresh().unwrap();
+        assert!(second.contains(&key(0), 10));
+        assert!(second.contains(&key(0), 19));
+        assert!(!second.contains(&key(0), 20));
+    }
+
+    #[test]
+    fn concurrent_compaction_from_shared_wal_engines_does_not_fail_or_lose_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        // Два движка Kafka pull (по одному на поток) разделяют каталог одного WalOutbox
+        // и открывают независимые экземпляры индекса над общим kafka_dedup.log.
+        let mut first = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        let mut second = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        first.mark_durable_batch([(key(0), 0, 10)]).unwrap();
+        second.mark_durable_batch([(key(1), 0, 10)]).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                for offset in 10..4_010 {
+                    first
+                        .mark_durable_batch([(key(0), offset, offset + 1)])
+                        .unwrap();
+                }
+            });
+            s.spawn(|| {
+                barrier.wait();
+                for offset in 10..4_010 {
+                    second
+                        .mark_durable_batch([(key(1), offset, offset + 1)])
+                        .unwrap();
+                }
+            });
+        });
+
+        // Запись после компактификации соседнего движка должна попасть в актуальный файл.
+        second.mark_durable_batch([(key(2), 100, 200)]).unwrap();
+        drop(first);
+        drop(second);
+
+        let reopened = KafkaOffsetIndex::open(dir.path(), false).unwrap();
+        assert!(reopened.contains(&key(0), 0));
+        assert!(reopened.contains(&key(0), 4_009));
+        assert!(!reopened.contains(&key(0), 4_010));
+        assert!(reopened.contains(&key(1), 0));
+        assert!(reopened.contains(&key(1), 4_009));
+        assert!(!reopened.contains(&key(1), 4_010));
+        assert!(reopened.contains(&key(2), 150));
     }
 
     #[test]

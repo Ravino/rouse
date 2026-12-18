@@ -4250,6 +4250,7 @@ dependencies = [
  "rouse-proto",
  "rouse-store",
  "rouse-telemetry",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",

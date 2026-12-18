@@ -657,40 +657,56 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             process_span,
         } = *ctx;
         self.ensure_offset_index().await?;
-        // При повторном чтении после рестарта/сброса группы границы микробатчей могут сместиться:
-        // исключаем записи, чьи offsets уже durably записаны в WAL, чтобы не создавать дубли.
-        let mut keys: HashMap<KafkaPartition, OffsetKey> = HashMap::new();
-        let pending: Vec<DecodedRecord<'_>> = {
-            let guard = self
-                .offsets
-                .lock()
-                .map_err(|_| Self::journal_err("блокировка индекса повреждена"))?;
-            let index = guard
-                .as_ref()
-                .ok_or_else(|| Self::journal_err("индекс не инициализирован"))?;
-            group
-                .iter()
-                .filter(|item| {
-                    let key = keys
-                        .entry(item.record.partition.clone())
-                        .or_insert_with(|| OffsetKey {
-                            group_id: self.config.group_id.clone(),
-                            partition: item.record.partition.clone(),
-                        });
-                    !index.contains(key, item.record.offset.0)
-                })
-                .cloned()
-                .collect()
-        };
-        let skipped = group.len() - pending.len();
+        // При повторном чтении после рестарта/сброса группы, rebalance или переносе партиции
+        // от другого движка границы микробатчей могут сместиться: обновляем индекс под flock
+        // и исключаем записи, чьи offsets уже durably записаны в WAL.
+        let mut keys: HashMap<&KafkaPartition, OffsetKey> = HashMap::new();
+        let candidates: Vec<(usize, OffsetKey, i64)> = group
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let key = keys
+                    .entry(&item.record.partition)
+                    .or_insert_with(|| OffsetKey {
+                        group_id: self.config.group_id.clone(),
+                        partition: item.record.partition.clone(),
+                    });
+                (idx, key.clone(), item.record.offset.0)
+            })
+            .collect();
+        let slot = Arc::clone(&self.offsets);
+        let pending_indices =
+            tokio::task::spawn_blocking(move || -> Result<Vec<usize>, KafkaSourceError> {
+                let mut guard = slot
+                    .lock()
+                    .map_err(|_| Self::journal_err("блокировка индекса повреждена"))?;
+                let index = guard
+                    .as_mut()
+                    .ok_or_else(|| Self::journal_err("индекс не инициализирован"))?;
+                index
+                    .refresh()
+                    .map_err(|err| Self::journal_err(err.to_string()))?;
+                Ok(candidates
+                    .into_iter()
+                    .filter(|(_, key, offset)| !index.contains(key, *offset))
+                    .map(|(idx, _, _)| idx)
+                    .collect())
+            })
+            .await
+            .map_err(|err| Self::journal_err(err.to_string()))??;
+        let skipped = group.len() - pending_indices.len();
         if skipped > 0 {
             self.stats
                 .deduplicated_records_total
                 .fetch_add(skipped as u64, Ordering::Relaxed);
         }
-        if pending.is_empty() {
+        if pending_indices.is_empty() {
             return Ok(());
         }
+        let pending: Vec<DecodedRecord<'_>> = pending_indices
+            .into_iter()
+            .map(|idx| group[idx].clone())
+            .collect();
         let group = pending.as_slice();
 
         let schema = group[0].batch.schema();
