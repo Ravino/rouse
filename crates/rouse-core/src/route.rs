@@ -527,14 +527,14 @@ impl PoolConfig {
             if replica.weight == 0 {
                 return Err(RouteError::ZeroWeight {
                     pool: pool.to_owned(),
-                    endpoint: replica.endpoint.clone(),
+                    endpoint: redact_endpoint(&replica.endpoint),
                 });
             }
             let canonical = normalize_endpoint(&replica.endpoint)?;
             if !seen.insert(endpoint_dedup_key(&canonical)) {
                 return Err(RouteError::DuplicateEndpoint {
                     pool: pool.to_owned(),
-                    endpoint: replica.endpoint.clone(),
+                    endpoint: redact_endpoint(&replica.endpoint),
                 });
             }
             total_weight = total_weight
@@ -591,8 +591,31 @@ pub fn normalize_endpoint(endpoint: &str) -> Result<String, RouteError> {
 
 fn invalid_endpoint(endpoint: &str, reason: &'static str) -> RouteError {
     RouteError::InvalidEndpoint {
-        endpoint: endpoint.to_owned(),
+        endpoint: redact_endpoint(endpoint),
         reason,
+    }
+}
+
+/// Маскирует `userinfo@` в authority endpoint перед сохранением в ошибку:
+/// пароль из строки подключения не должен попадать в логи через `Display` ошибки.
+fn redact_endpoint(endpoint: &str) -> String {
+    let authority_start = match endpoint.find("://") {
+        Some(idx) => idx + 3,
+        None => 0,
+    };
+    let authority_end = endpoint[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(endpoint.len(), |idx| authority_start + idx);
+    let authority = &endpoint[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => {
+            let mut redacted = String::with_capacity(endpoint.len());
+            redacted.push_str(&endpoint[..authority_start]);
+            redacted.push_str("<redacted>@");
+            redacted.push_str(&endpoint[authority_start + at + 1..]);
+            redacted
+        }
+        None => endpoint.to_owned(),
     }
 }
 
@@ -977,6 +1000,66 @@ mod tests {
             snap.validate(),
             Err(RouteError::InvalidEndpoint { .. })
         ));
+    }
+
+    #[test]
+    fn redacts_userinfo_in_endpoint_errors() {
+        for input in [
+            "user:supersecret@ch:99999",
+            "http://user:supersecret@ch:99999",
+            "https://user:supersecret@ch:abc",
+        ] {
+            let err = normalize_endpoint(input).unwrap_err();
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("supersecret") && !rendered.contains(input),
+                "секрет утёк в ошибку: {rendered}"
+            );
+            assert!(
+                rendered.contains("<redacted>@ch:"),
+                "ожидалась маскировка userinfo: {rendered}"
+            );
+        }
+
+        let mut snap = sample_route();
+        {
+            let replicas = &mut snap
+                .streams
+                .get_mut("db.events")
+                .unwrap()
+                .pools
+                .get_mut("default")
+                .unwrap()
+                .replicas;
+            replicas[0].endpoint = "http://user:supersecret@ch:8123".to_owned();
+            replicas.push(ReplicaConfig {
+                endpoint: "http://user:supersecret@CH:8123/".to_owned(),
+                weight: 1,
+            });
+        }
+        let dup_err = snap.validate().unwrap_err();
+        let rendered = dup_err.to_string();
+        assert!(matches!(dup_err, RouteError::DuplicateEndpoint { .. }));
+        assert!(
+            !rendered.contains("supersecret"),
+            "секрет в DuplicateEndpoint: {rendered}"
+        );
+
+        snap.streams
+            .get_mut("db.events")
+            .unwrap()
+            .pools
+            .get_mut("default")
+            .unwrap()
+            .replicas[1]
+            .weight = 0;
+        let zero_err = snap.validate().unwrap_err();
+        let rendered = zero_err.to_string();
+        assert!(matches!(zero_err, RouteError::ZeroWeight { .. }));
+        assert!(
+            !rendered.contains("supersecret"),
+            "секрет в ZeroWeight: {rendered}"
+        );
     }
 
     #[test]

@@ -27,6 +27,15 @@ use super::{
 
 const MAX_HEADER_BUF: usize = 64 << 10;
 
+/// Режим HTTP-входа: определяет, доступен ли `GET /metrics` на данном слушателе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HttpIngressMode {
+    /// Отдельный слушатель `listen_http`: `GET /metrics` обслуживается.
+    Standalone,
+    /// Общий порт `listen_unified`: `GET /metrics` отключён и возвращает `404`.
+    Unified,
+}
+
 /// Запускает HTTP/1.1 сервер на готовом слушателе до отмены `cancel`.
 pub async fn serve_http(
     listener: TcpListener,
@@ -41,7 +50,13 @@ pub async fn serve_http(
                 let (stream, peer) = accept?;
                 let core = core.clone();
                 let conn_cancel = cancel.child_token();
-                tasks.spawn(serve_http_connection(stream, peer, core, conn_cancel));
+                tasks.spawn(serve_http_connection(
+                    stream,
+                    peer,
+                    core,
+                    HttpIngressMode::Standalone,
+                    conn_cancel,
+                ));
             }
             Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(err) = res {
@@ -61,12 +76,13 @@ pub(super) async fn serve_http_connection(
     stream: TcpStream,
     peer: std::net::SocketAddr,
     core: IngressCore,
+    mode: HttpIngressMode,
     conn_cancel: CancellationToken,
 ) {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let core = core.clone();
-        async move { Ok::<_, Infallible>(handle_request(core, req).await) }
+        async move { Ok::<_, Infallible>(handle_request(core, req, mode).await) }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -101,18 +117,24 @@ struct BatchAcceptedBody {
 async fn handle_request(
     core: IngressCore,
     mut req: Request<hyper::body::Incoming>,
+    mode: HttpIngressMode,
 ) -> Response<Full<Bytes>> {
-    if req.method() == Method::GET && req.uri().path() == "/metrics" {
-        return match core.metrics().telemetry() {
-            Some(telemetry) => Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, crate::telemetry::PROMETHEUS_CONTENT_TYPE)
-                .body(Full::new(Bytes::from(telemetry.render_prometheus())))
-                .unwrap_or_else(|_| {
-                    text_response(StatusCode::INTERNAL_SERVER_ERROR, "render error")
-                }),
-            None => text_response(StatusCode::NOT_FOUND, "metrics not enabled"),
-        };
+    if req.uri().path() == "/metrics" {
+        if mode == HttpIngressMode::Unified {
+            return text_response(StatusCode::NOT_FOUND, "not found");
+        }
+        if req.method() == Method::GET {
+            return match core.metrics().telemetry() {
+                Some(telemetry) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, crate::telemetry::PROMETHEUS_CONTENT_TYPE)
+                    .body(Full::new(Bytes::from(telemetry.render_prometheus())))
+                    .unwrap_or_else(|_| {
+                        text_response(StatusCode::INTERNAL_SERVER_ERROR, "render error")
+                    }),
+                None => text_response(StatusCode::NOT_FOUND, "metrics not enabled"),
+            };
+        }
     }
     if req.method() != Method::POST {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");

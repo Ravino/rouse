@@ -7,16 +7,20 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::{IngressCore, grpc, http};
+use http::HttpIngressMode;
 
 /// Префикс HTTP/2 prior knowledge (RFC 9113, раздел 3.5).
 const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -61,7 +65,7 @@ async fn serve_unified_with_limit(
 ) -> Result<(), io::Error> {
     let local_addr = listener.local_addr()?;
     let tracker = TaskTracker::new();
-    let (grpc_tx, grpc_rx) = mpsc::channel::<io::Result<TcpStream>>(GRPC_PENDING_CAPACITY);
+    let (grpc_tx, grpc_rx) = mpsc::channel::<io::Result<PermitTcpStream>>(GRPC_PENDING_CAPACITY);
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
 
     let grpc_core = core.clone();
@@ -109,8 +113,7 @@ async fn serve_unified_with_limit(
                 let conn_grpc_tx = grpc_tx.clone();
                 let conn_cancel = cancel.child_token();
                 tasks.spawn(async move {
-                    let _permit = permit;
-                    dispatch(stream, peer, conn_core, conn_grpc_tx, conn_cancel).await;
+                    dispatch(stream, peer, permit, conn_core, conn_grpc_tx, conn_cancel).await;
                 });
             }
             Some(res) = tasks.join_next(), if !tasks.is_empty() => {
@@ -133,8 +136,9 @@ async fn serve_unified_with_limit(
 async fn dispatch(
     stream: TcpStream,
     peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
     core: IngressCore,
-    grpc_tx: mpsc::Sender<io::Result<TcpStream>>,
+    grpc_tx: mpsc::Sender<io::Result<PermitTcpStream>>,
     cancel: CancellationToken,
 ) {
     let is_grpc = tokio::select! {
@@ -153,6 +157,13 @@ async fn dispatch(
     };
 
     if is_grpc {
+        // Permit переходит вместе с сокетом к tonic и освобождается только при закрытии
+        // HTTP/2-соединения, а не сразу после постановки в канал.
+        let stream = PermitTcpStream {
+            stream,
+            peer,
+            _permit: permit,
+        };
         tokio::select! {
             _ = cancel.cancelled() => {}
             sent = grpc_tx.send(Ok(stream)) => {
@@ -162,7 +173,54 @@ async fn dispatch(
             }
         }
     } else {
-        http::serve_http_connection(stream, peer, core, cancel).await;
+        let _permit = permit;
+        http::serve_http_connection(stream, peer, core, HttpIngressMode::Unified, cancel).await;
+    }
+}
+
+/// Сокет gRPC-соединения, удерживающий слот лимита соединений `listen_unified`.
+///
+/// tonic владеет потоком после передачи через канал, поэтому без обёртки permit освобождался бы
+/// в задаче `dispatch` сразу после `send`, пока HTTP/2-сессия остаётся открытой.
+struct PermitTcpStream {
+    stream: TcpStream,
+    peer: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for PermitTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermitTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl tonic::transport::server::Connected for PermitTcpStream {
+    type ConnectInfo = SocketAddr;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.peer
     }
 }
 
@@ -311,6 +369,86 @@ mod tests {
         assert!(n > 0);
         assert!(resp[..n].starts_with(b"HTTP/1.1 "));
 
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("сервер завис при остановке")
+            .unwrap()
+            .unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_idle_connections_hold_permits_until_closed() {
+        let dir = TempDir::new().unwrap();
+        let wal = WalOutbox::open(WalConfig {
+            dir: dir.path().to_owned(),
+            max_wal_bytes: 4 << 20,
+            max_frame_bytes: 4 << 20,
+            max_segment_bytes: 64 << 20,
+            ..WalConfig::default()
+        })
+        .await
+        .unwrap();
+        let core = IngressCore::new(
+            wal.clone(),
+            Arc::new(SnapshotStore::default()),
+            IngressConfig::default(),
+            Arc::new(IngressMetrics::default()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.child_token();
+        let server = tokio::spawn(serve_unified_with_limit(listener, core, server_cancel, 4));
+
+        // Занимаем все 4 слота idle HTTP/2 prior-knowledge соединениями (только preface,
+        // без SETTINGS-кадра: tonic держит соединение открытым в ожидании настроек).
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(HTTP2_PREFACE).await.unwrap();
+            active.push(client);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Избыточные gRPC-клиенты закрываются сразу, несмотря на то, что задачи dispatch завершены.
+        for _ in 0..8 {
+            let mut excess = TcpStream::connect(addr).await.unwrap();
+            excess.write_all(HTTP2_PREFACE).await.unwrap();
+            let mut buf = [0u8; 1];
+            let result = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut buf))
+                .await
+                .expect("лишнее gRPC-соединение должно закрываться сразу, а не висеть");
+            match result {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                other => {
+                    panic!("ожидалось закрытие gRPC-соединения сверх лимита, получено: {other:?}")
+                }
+            }
+        }
+
+        // После закрытия одной idle gRPC-сессии слот освобождается, и слушатель принимает HTTP/1.1.
+        drop(active.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /v1/batches HTTP/1.1\r\nhost: localhost\r\nx-rouse-table: db.events\r\ncontent-length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = [0u8; 128];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut resp))
+            .await
+            .expect("слушатель не отвечает после освобождения gRPC-слота")
+            .unwrap();
+        assert!(n > 0);
+        assert!(resp[..n].starts_with(b"HTTP/1.1 "));
+
+        drop(active);
+        drop(client);
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), server)
             .await

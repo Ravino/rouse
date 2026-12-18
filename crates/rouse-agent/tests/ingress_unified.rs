@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rouse_agent::ingress::{IngressMetrics, IngressServers};
+use rouse_agent::telemetry::Telemetry;
 use rouse_agent::{
     AgentConfig, ConfigError, ConfigFormat, IngressConfig, LocalConfigSource, UdpIngressConfig,
 };
@@ -129,6 +130,26 @@ async fn http_post(addr: SocketAddr, body: &[u8]) -> (StatusCode, Bytes) {
         .header("x-rouse-table", "db.events")
         .header("content-type", "application/octet-stream")
         .body(Full::new(Bytes::copy_from_slice(body)))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes)
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> (StatusCode, Bytes) {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = sender.send_request(req).await.unwrap();
     let status = resp.status();
@@ -310,6 +331,45 @@ async fn unified_port_survives_garbage_and_silent_clients_and_shuts_down_fast() 
         .await
         .expect("shutdown unified ingress завис на молчащих клиентах");
     assert!(started.elapsed() < Duration::from_secs(2));
+    wal.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn metrics_endpoint_is_served_on_http_port_and_hidden_on_unified_port() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(SnapshotStore::default());
+    store.activate(None, test_snapshot()).unwrap();
+    let http_addr = free_addr().await;
+    let unified_addr = free_addr().await;
+    let http_listener = TcpListener::bind(http_addr).await.unwrap();
+    let wal = open_wal(dir.path()).await;
+    let config = agent_config(http_addr, unified_addr, dir.path().to_owned());
+    let cancel = CancellationToken::new();
+
+    let servers = IngressServers::start_with_telemetry(
+        http_listener,
+        &config,
+        store,
+        wal.clone(),
+        Arc::new(IngressMetrics::default()),
+        Some(Telemetry::new()),
+        cancel.child_token(),
+    )
+    .await
+    .unwrap();
+
+    // Отдельный listen_http сохраняет Prometheus endpoint.
+    let (status, body) = http_get(http_addr, "/metrics").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.is_empty());
+
+    // На едином порту /metrics не раскрывается, а приём батчей продолжает работать.
+    let (status, _) = http_get(unified_addr, "/metrics").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = http_post(unified_addr, b"metrics-hidden").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    servers.shutdown().await;
     wal.shutdown().await.unwrap();
 }
 
