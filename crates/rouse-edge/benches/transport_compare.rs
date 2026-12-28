@@ -583,7 +583,7 @@ fn bench_throughput(c: &mut Criterion) {
         ));
     }
     json.push_str("\n]\n");
-    let out_dir = std::path::Path::new("/www/rouse/.cache/tmp");
+    let out_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     let _ = std::fs::create_dir_all(out_dir);
     let _ = std::fs::write(out_dir.join("m10_bench_results.json"), json);
 

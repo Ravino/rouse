@@ -412,7 +412,7 @@ fn parse_code_from_message(message: &str) -> Option<u32> {
     rest[..digits].parse().ok()
 }
 
-/// Классифицирует ошибку ClickHouse по HTTP-статусу и коду исключения (ADR-0003, раздел 2).
+/// Классифицирует ошибку ClickHouse по HTTP-статусу и коду исключения.
 ///
 /// Известный код исключения имеет приоритет над HTTP-статусом и текстом тела:
 /// 159 (`TIMEOUT_EXCEEDED`) всегда retryable, 242 (`TABLE_IS_READ_ONLY`) — permanent,

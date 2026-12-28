@@ -1,9 +1,9 @@
 # Политика зависимостей Rouse 2.0 (cargo-deny).
 # Минимальная сборка rouse-agent/rouse-edge/rouse-control не тянет native-зависимости.
-# Native exception (ADR-0003): librdkafka/OpenSSL разрешены только внутри feature-gated
+# Native exception: librdkafka/OpenSSL разрешены только внутри feature-gated
 # реализации KafkaSource (фича `kafka` в `rouse-agent`); SASL/SSL включаются вместе с ней.
 #
-# Примечание: `cargo-deny` и `cargo-audit` установлены локально в `/www/rouse/.cache/cargo/bin`
+# Примечание: `cargo-deny` и `cargo-audit` устанавливаются локально в `$CARGO_HOME/bin`
 # и запускаются перед ревью: `cargo deny --all-features check` и `cargo audit --color never`.
 
 [advisories]

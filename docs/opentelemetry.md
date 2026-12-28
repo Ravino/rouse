@@ -5,18 +5,16 @@ Rouse 2.0 поддерживает опциональную сквозную Ope
 OTLP/gRPC на `http://127.0.0.1:4317` по умолчанию. Существующие lock-free метрики
 Prometheus/VictoriaMetrics в `rouse-telemetry` не заменяются и не переносятся в OpenTelemetry SDK.
 
-Архитектурное решение зафиксировано в ADR-0006; спецификация изложена в этом документе.
+Спецификация изложена в этом документе.
 
 ## Сборка
 
 Трассировка включается Cargo-фичей `otel`, которая не входит в сборку по умолчанию. При сборке без
 `otel` OTel-зависимости и код экспорта отсутствуют, а WAL остаётся строго в формате v1.
 
-Команды выполняются из корня `/www/rouse` с локальным тулчейном:
+Команды выполняются из корня репозитория:
 
 ```sh
-. /www/rouse/.cache/env.sh
-
 # Агент и Edge с OpenTelemetry (стандартный набор фич + otel)
 cargo build --release -p rouse-agent --features otel
 cargo build --release -p rouse-edge --features otel

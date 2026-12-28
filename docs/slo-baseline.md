@@ -15,7 +15,7 @@
 | **RAM** | 30 GiB (доступно ~22 GiB на момент старта), Swap 23 GiB |
 | **ОС / ядро** | Debian 13 (trixie), Linux 7.3.4+deb13-amd64, x86_64 |
 | **Диск / ФС** | `/dev/mapper/root` 100 ГБ, **btrfs** (`rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2`, subvol `/@`) |
-| **Каталог WAL в тестах** | `TMPDIR=/www/rouse/.cache/tmp` — реальный btrfs на системном диске (не tmpfs) |
+| **Каталог WAL в тестах** | `TMPDIR` на системном диске — реальный btrfs (не tmpfs) |
 | **Rust toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)`, LLVM 23.1.5, `CARGO_INCREMENTAL=0` |
 | **ClickHouse** | Docker-образ `clickhouse/clickhouse-server:25.8` (25.8.33.6), loopback HTTP `127.0.0.1` |
 
@@ -39,19 +39,17 @@
 
 ### Статус установки
 
-Оба инструмента установлены локально в `/www/rouse/.cache/cargo/bin` командой:
+Оба инструмента установлены локально (в пользовательский префикс, без системных пакетов) командой:
 
 ```sh
-. /www/rouse/.cache/env.sh && export CARGO_INCREMENTAL=0
-cargo install --root /www/rouse/.cache/cargo \
-  --target-dir /www/rouse/.cache/tmp/audit-build --locked -j 2 cargo-deny cargo-audit
+export CARGO_INCREMENTAL=0
+cargo install --locked cargo-deny cargo-audit
 ```
 
 - `cargo-deny 0.22.3`
 - `cargo-audit 0.23.0`
 
-Временная директория сборки `/www/rouse/.cache/tmp/audit-build` после установки удалена.
-Глобальная установка не выполнялась. Предупреждения `rustls_platform_verifier` о недоступных
+Предупреждения `rustls_platform_verifier` о недоступных
 на чтение корпоративных CA на работу аудита не повлияли: база RustSec (1651 advisory) и индекс
 crates.io успешно загружены.
 
@@ -254,7 +252,7 @@ ClickHouse). Для debug-сборки SLO **не применяются** — �
 ## 5. Команды воспроизведения
 
 ```sh
-. /www/rouse/.cache/env.sh && export CARGO_INCREMENTAL=0
+export CARGO_INCREMENTAL=0
 
 # Supply-chain аудит
 cargo deny check advisories bans licenses sources

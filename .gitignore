@@ -3,7 +3,7 @@
 /CLAUDE.md
 /.mcp.json
 
-# Rust build artifacts (по умолчанию CARGO_TARGET_DIR=/www/rouse/.cache/target)
+# Rust build artifacts
 /target/
 **/*.rs.bk
 /.cache/

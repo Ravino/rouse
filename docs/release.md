@@ -8,10 +8,10 @@
 Минимальная версия Rust (MSRV) для базовой сборки workspace — **1.89+**; профили с фичей `vrl`
 (`--all-features`) требуют **Rust 1.95+**.
 
-Все команды выполняются из корня `/www/rouse` с локальным окружением:
+Все команды выполняются из корня репозитория. Для воспроизводимости сборки рекомендуется
+отключить инкрементальную компиляцию:
 
 ```sh
-. /www/rouse/.cache/env.sh
 export CARGO_INCREMENTAL=0
 ```
 
@@ -29,8 +29,7 @@ export CARGO_INCREMENTAL=0
 > `arrow`/`schemas`. Для Kafka pull в `AgentConfig` требуется набор `clickhouse,kafka,vrl,control-nats`
 > (либо `default` + `kafka,vrl,control-nats`), так как декодеры схем собираются из `RuntimeSnapshot`.
 
-Профили **Control** и **P2P offload** соответствуют ADR-0004
-и ADR-0005; детали протокола P2P — в
+Детали протокола P2P и профиля **P2P offload** — в
 [`docs/p2p.md`](p2p.md).
 
 Проверка линтера для обеих целевых конфигураций агента:
@@ -60,7 +59,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 скрипт также завершается с ошибкой. Для релизной сборки рекомендуется онлайн-прогон без
 `--offline-security`.
 
-Скрипт подключает `/www/rouse/.cache/env.sh`, выставляет `CARGO_INCREMENTAL=0` и `TMPDIR` и выполняет
+Скрипт выставляет `CARGO_INCREMENTAL=0` и `TMPDIR` и выполняет
 шесть шагов:
 
 ```sh
@@ -86,19 +85,17 @@ produce/WAL/DLQ/commit/restart/rebalance и SASL/SCRAM проверяют гор
 
 - Политика зависимостей хранится в `deny.toml`: разрешён только `crates.io` index,
   неизвестные registry/git-источники запрещены, нежелательные лицензии и `yanked`-версии блокируются.
-- `cargo-deny` и `cargo-audit` установлены локально в `/www/rouse/.cache/cargo/bin` и входят в
+- `cargo-deny` и `cargo-audit` должны быть установлены и доступны в `PATH`; они входят в
   `./scripts/verify.sh`. По умолчанию проверки выполняются в режиме fail-closed: при недоступности
   сети для обновления advisory-базы скрипт падает с ошибкой. Для явного офлайн-запуска по свежему
   локальному кэшу используйте флаг `--offline-security` (лимит возраста кэша — `ROUSE_MAX_ADVISORY_AGE_HOURS`,
-  по умолчанию 24 ч). При необходимости переустановки в локальный префикс:
+  по умолчанию 24 ч). Установка:
 
 ```sh
-cargo install --root /www/rouse/.cache/cargo --locked cargo-deny cargo-audit
+cargo install --locked cargo-deny cargo-audit
 cargo deny --all-features check
 cargo audit --color never
 ```
-
-Ничего не устанавливается глобально (`~/.cargo`, системные пакеты).
 
 ## Релизный чек-лист
 

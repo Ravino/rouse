@@ -18,7 +18,7 @@ pub enum RequestOutcome {
     Failure,
 }
 
-/// Параметры адаптивной балансировки неоднородных узлов (ADR-0003, раздел 5).
+/// Параметры адаптивной балансировки неоднородных узлов.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BalancePolicy {
     /// Минимум наблюдений до включения адаптации (иначе действует статический вес).

@@ -8,7 +8,7 @@ edition = "2024"
 # Базовая сборка требует Rust 1.89+ (apache-avro 0.23, uuid 1.29);
 # полная сборка со всеми фичами (--all-features, зависимость vrl 0.40) — Rust 1.95+.
 rust-version = "1.89"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 # Внутренние крейты Rouse 2.0 (граф зависимостей направлен вниз к rouse-core).

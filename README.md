@@ -34,25 +34,15 @@ Rouse — самостоятельный open-source прокси/батчер �
   сквозная OpenTelemetry-трассировка `ingress → WAL → delivery → Edge → ClickHouse` (W3C Trace
   Context, OTLP/gRPC) за фичей `otel` (см. [`docs/opentelemetry.md`](docs/opentelemetry.md)).
 
-## Локальный тулчейн и сборка
+## Сборка и проверки
 
 Минимальная версия Rust (MSRV) для базовой сборки workspace — **1.89+** (требуется для
 `apache-avro 0.23` и `uuid 1.29`); полная сборка со всеми фичами (`--all-features`,
 включая `vrl 0.40`) требует **Rust 1.95+**.
 
-Все инструменты, зависимости и артефакты сборки находятся внутри `/www/rouse/.cache`
-(ничего не устанавливается глобально). Перед командами `cargo` подключите окружение:
+Сборка и проверки качества выполняются из корня репозитория:
 
 ```sh
-cd /www/rouse
-. /www/rouse/.cache/env.sh
-```
-
-Сборка и проверки качества (из корня `/www/rouse`):
-
-```sh
-. /www/rouse/.cache/env.sh
-
 cargo build --release -p rouse-agent --all-features
 cargo build --release -p rouse-edge --features otel
 cargo build --release -p rouse-control
@@ -63,9 +53,8 @@ cargo build --release -p rouse-control
 ./scripts/verify.sh --quick
 ```
 
-Из-за `CARGO_TARGET_DIR=/www/rouse/.cache/target` скомпилированные бинарники лежат по пути
-`/www/rouse/.cache/target/release/` (`rouse-agent`, `rouse-edge`, `rouse-control`),
-а не в `./target/release/`.
+Скомпилированные бинарники лежат в `target/release/` (`rouse-agent`, `rouse-edge`,
+`rouse-control`).
 
 ## Запуск и проверка конфигов
 
@@ -312,11 +301,11 @@ weight = 100
 
 - **Control plane:** опциональная публикация canonical JSON-бандлов с единым BLAKE3-хешем,
   волновой rollout с fail-closed Prometheus gates и локальная атомарная активация через один
-  `ConfigManager` actor (по умолчанию используется локальный TOML/YAML; архитектурное решение ADR-0004).
+  `ConfigManager` actor (по умолчанию используется локальный TOML/YAML).
 - **P2P offload:** опциональная раздача immutable-бандлов между узлами через `libp2p`
   (фича `p2p`, крейт `rouse-p2p`) с обязательной проверкой BLAKE3 из доверенного манифеста и
-  fallback на HTTPS/NATS. Протокол и лимиты описаны в [`docs/p2p.md`](docs/p2p.md), выбор
-  транспорта и бюджеты — в ADR-0005.
+  fallback на HTTPS/NATS. Протокол, выбор транспорта и бюджеты описаны в
+  [`docs/p2p.md`](docs/p2p.md).
 
 ### OpenTelemetry-трассировка
 
@@ -335,7 +324,7 @@ INSERT-запросов в ClickHouse передаётся `log_comment` с `tra
 
 Конфигурация, таблица спанов, поиск в `system.query_log` и ограничения (drain WAL перед откатом на
 сборку без `otel`, отсутствие контекста в UDP и `tcp-meow`, а также DLQ redrive) описаны в
-[`docs/opentelemetry.md`](docs/opentelemetry.md); архитектурное решение — ADR-0006.
+[`docs/opentelemetry.md`](docs/opentelemetry.md).
 
 ## Kafka pull-источник
 
@@ -350,8 +339,6 @@ INSERT-запросов в ClickHouse передаётся `log_comment` с `tra
 и OpenSSL (`openssl-sys`). Без фичи `kafka` ни `rdkafka`, ни `openssl-sys` в граф сборки не входят.
 
 ```sh
-. /www/rouse/.cache/env.sh
-
 cargo build -p rouse-agent --features kafka
 cargo test -p rouse-agent --features kafka
 # Полный гейт workspace:
@@ -359,8 +346,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features
 ```
 
-`env.sh` подключает локальный sysroot с Cyrus SASL (`libsasl2-dev`) через `PKG_CONFIG_PATH`,
-не устанавливая пакеты в систему. Живые E2E-тесты (`tests/kafka_rdkafka_e2e.rs`) автоматически
+Для сборки с фичей `kafka` нужны системные `libsasl2-dev` (Cyrus SASL через `pkg-config`), а также
+`cmake` и `perl` для сборки OpenSSL. Живые E2E-тесты (`tests/kafka_rdkafka_e2e.rs`) автоматически
 поднимают Redpanda `v25.3.1` в Docker при наличии локального образа; без Docker/образа они
 штатно пропускаются, а для внешнего PLAIN-брокера можно задать `ROUSE_KAFKA_BROKERS`.
 
@@ -652,3 +639,8 @@ let engine = KafkaPullEngine::from_snapshot(
 - **OpenTelemetry:** перед откатом на бинарь без фичи `otel` требуется drain traced WAL frame v2;
   UDP и `tcp-meow` не переносят trace-контекст, redrive из DLQ начинает новый трейс.
 - **Платформа:** релизные сборки и E2E-тесты проверялись на Linux x86_64.
+
+## Лицензия
+
+Проект распространяется под лицензией **Apache License 2.0** (см. [`Cargo.toml`](Cargo.toml));
+полный текст — в [`LICENSE`](LICENSE).

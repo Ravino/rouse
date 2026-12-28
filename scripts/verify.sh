@@ -52,9 +52,6 @@ done
 if [[ -f "$REPO_ROOT/.cache/env.sh" ]]; then
     # shellcheck disable=SC1091
     . "$REPO_ROOT/.cache/env.sh"
-elif [[ -f /www/rouse/.cache/env.sh ]]; then
-    # shellcheck disable=SC1091
-    . /www/rouse/.cache/env.sh
 fi
 export CARGO_INCREMENTAL=0
 export TMPDIR="$REPO_ROOT/.cache/tmp"

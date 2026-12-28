@@ -36,7 +36,7 @@ Control plane и ClickHouse. Все крейты Rouse 2.0 собираются 
 Минимальная сборка `rouse-agent --no-default-features --features clickhouse` не содержит
 `rdkafka`, `librdkafka`, `openssl-sys` и `cmake`. В full-сборке (`kafka`) подключается
 `rdkafka 0.40` / `librdkafka 2.16` с фичами `tokio`, `sasl`, `ssl`, `libz-static`:
-- это нативный C/C++ код вне границы `#![forbid(unsafe_code)]` (исключение ADR-0003);
+- это нативный C/C++ код вне границы `#![forbid(unsafe_code)]`;
 - типы `rdkafka` не выходят за пределы приватного модуля `kafka_rdkafka`;
 - сборка `librdkafka` и OpenSSL выполняется статически внутри `target/`, без установки пакетов
   в систему.
