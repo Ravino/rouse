@@ -1,0 +1,9 @@
+# Тяжёлые P2P-сюиты поднимают libp2p swarm и моделируют рои, churn и задержки.
+# Выполняем их строго последовательно (1 слот на группу), чтобы параллельные
+# процессы тестов не сталкивались по портам, peer-id и таймерам на CI.
+[test-groups]
+p2p-swarm = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p)"
+test-group = "p2p-swarm"
