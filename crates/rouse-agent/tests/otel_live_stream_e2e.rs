@@ -342,7 +342,11 @@ async fn live_routestream_agent_edge_process_full_trace_hierarchy() {
         },
         cancel.child_token(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = delivery_loop.stats();
     let delivery_handle = tokio::spawn(delivery_loop.run());
 

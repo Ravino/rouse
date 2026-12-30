@@ -28,8 +28,9 @@ use rouse_agent::{AgentConfig, IngressConfig, UdpIngressConfig};
 use rouse_core::TraceContext;
 #[cfg(feature = "otel")]
 use rouse_core::{
-    BatchId, BundleHash, Compression, Generation, PoolConfig, ReplicaConfig, RouteTarget,
-    RuntimeSnapshot, SchemaId, SchemaSnapshot, ShardPolicy, SnapshotStore, StreamRoute,
+    BatchId, BundleHash, ColumnMapping, Compression, Generation, PoolConfig, ReplicaConfig,
+    RouteTarget, RuntimeSnapshot, SchemaDefinition, SchemaFormat, SchemaId, SchemaSnapshot,
+    ShardPolicy, SnapshotStore, StreamRoute,
 };
 #[cfg(feature = "otel")]
 use rouse_proto::v1::ingest_client::IngestClient;
@@ -179,20 +180,45 @@ fn test_snapshot() -> RuntimeSnapshot {
     );
     let mut shards = BTreeMap::new();
     shards.insert(2, "default".to_owned());
+    let base_route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
+        default_pool: "default".to_owned(),
+        policy: ShardPolicy::Explicit,
+        shards: shards.clone(),
+        pools: pools.clone(),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
+    };
     let mut streams = BTreeMap::new();
+    streams.insert("db.events".to_owned(), base_route.clone());
+    // Отдельный строгий маршрут для UDP (`RawLines`): проверяем спаны/ACK, а не raw-матрицу.
     streams.insert(
-        "db.events".to_owned(),
+        "db.udp_events".to_owned(),
         StreamRoute {
-            storage: rouse_core::StorageBackend::Disk,
-            push_schema: None,
-            default_pool: "default".to_owned(),
-            policy: ShardPolicy::Explicit,
-            shards,
-            pools,
-            max_outbox_bytes: None,
-            max_pending_batches: None,
-            schema_validation: false,
-            batching: None,
+            shards: BTreeMap::new(),
+            schema_validation: true,
+            ..base_route
+        },
+    );
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        SchemaId(2),
+        SchemaDefinition {
+            id: SchemaId(2),
+            generation: Generation(3),
+            format: SchemaFormat::JsonSchema,
+            subject: "db.udp_events-value".to_owned(),
+            version: 1,
+            definition: r#"{"type":"object"}"#.to_owned(),
+            columns: vec![ColumnMapping {
+                source_path: "payload".to_owned(),
+                ch_column: "payload".to_owned(),
+                ch_type: "String".to_owned(),
+                nullable: false,
+            }],
         },
     );
     let mut snap = RuntimeSnapshot {
@@ -204,7 +230,7 @@ fn test_snapshot() -> RuntimeSnapshot {
         },
         schemas: SchemaSnapshot {
             generation: Generation(3),
-            schemas: BTreeMap::new(),
+            schemas,
         },
         transforms: Vec::new(),
         created_at_unix_ms: 1_800_000_000_000,
@@ -429,10 +455,11 @@ async fn http_ingress_valid_parent_tracestate_and_dedup() {
         &[
             ("x-rouse-table", "db.events"),
             ("x-rouse-batch-id", &batch_hex),
+            ("x-rouse-format", "values"),
             ("traceparent", &traceparent),
             ("tracestate", "vendor=opaque-value"),
         ],
-        b"first-payload",
+        b"(12345678901)",
     )
     .await;
     assert_eq!(
@@ -454,10 +481,11 @@ async fn http_ingress_valid_parent_tracestate_and_dedup() {
         &[
             ("x-rouse-table", "db.events"),
             ("x-rouse-batch-id", &batch_hex),
+            ("x-rouse-format", "values"),
             ("traceparent", &traceparent),
             ("tracestate", "vendor=opaque-value"),
         ],
-        b"first-payload",
+        b"(12345678901)",
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -558,6 +586,7 @@ async fn http_ingress_malformed_traceparent_and_invalid_tracestate() {
             ("x-rouse-table", "db.events"),
             ("traceparent", "00-not-a-valid-traceparent-01"),
             ("tracestate", "secret=should-be-dropped"),
+            ("x-rouse-format", "native"),
         ],
         b"malformed",
     )
@@ -589,6 +618,7 @@ async fn http_ingress_malformed_traceparent_and_invalid_tracestate() {
             ("x-rouse-table", "db.events"),
             ("traceparent", &bad_state_tp),
             ("tracestate", "broken-tracestate-without-equals"),
+            ("x-rouse-format", "native"),
         ],
         b"bad-tracestate",
     )
@@ -732,11 +762,12 @@ async fn udp_ingress_creates_independent_root_spans_with_ack() {
     client.connect(udp_addr).await.unwrap();
     let mut batch_ids = Vec::new();
     for payload in [b"udp-one".as_slice(), b"udp-two".as_slice()] {
+        let stream = b"db.udp_events";
         let batch_id = BatchId::new();
         let mut datagram = Vec::new();
         datagram.extend_from_slice(b"RU1");
-        datagram.extend_from_slice(&(9u16).to_le_bytes());
-        datagram.extend_from_slice(b"db.events");
+        datagram.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+        datagram.extend_from_slice(stream);
         datagram.push(1);
         datagram.extend_from_slice(batch_id.as_bytes());
         datagram.extend_from_slice(payload);
@@ -1193,6 +1224,9 @@ max_ingress_bytes = 4194304
 max_in_flight_requests = 256
 durability = "GroupSync"
 retry_after_secs = 1
+
+[batching]
+enabled = false
 
 [routes."db.events"]
 default_pool = "default"
