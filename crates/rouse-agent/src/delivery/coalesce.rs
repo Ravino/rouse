@@ -607,6 +607,8 @@ impl SplitLayout {
             Self::Arrow { row_offsets, batch } => {
                 let &start = row_offsets.get(i)?;
                 let &end = row_offsets.get(j)?;
+                // В arrow 59 у RecordBatch нет try_slice: явная проверка диапазона перед slice
+                // гарантирует отсутствие паники (при невалидных границах возвращаем None).
                 if end < start || end > batch.num_rows() {
                     return None;
                 }
@@ -2025,5 +2027,18 @@ mod tests {
         };
         assert_eq!(empty_slice.num_rows(), 0);
         assert!(manual.slice(&m.payload, 0, 4).is_none());
+
+        // Некорректные смещения за пределами batch.num_rows() или инвертированные: None без паники.
+        let out_of_range = SplitLayout::Arrow {
+            row_offsets: vec![0, 50, 100],
+            batch: batch.clone(),
+        };
+        assert!(out_of_range.slice(&m.payload, 0, 1).is_none());
+        assert!(out_of_range.slice(&m.payload, 1, 2).is_none());
+        let inverted = SplitLayout::Arrow {
+            row_offsets: vec![0, 5, 3],
+            batch: batch.clone(),
+        };
+        assert!(inverted.slice(&m.payload, 1, 2).is_none());
     }
 }

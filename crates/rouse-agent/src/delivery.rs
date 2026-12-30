@@ -919,6 +919,15 @@ where
                 .min()
                 .unwrap_or(0),
         };
+        let max_sequence = match &job {
+            UnitJob::Single(entry) => entry.sequence,
+            UnitJob::Merged(group) => group
+                .entries()
+                .iter()
+                .map(|e| e.sequence)
+                .max()
+                .unwrap_or(min_sequence),
+        };
         let first_batch_id = constituent_ids
             .first()
             .copied()
@@ -1010,16 +1019,45 @@ where
                     }
                     if is_merged_job {
                         // Merged задача могла успеть подтвердить листья в WAL как Delivered:
-                        // откатываем курсор через Pending с reread backoff — Outbox.read пропустит
-                        // уже Delivered кадры и вернёт только недоставленные (без fallback_queue).
-                        (
-                            constituent_ids,
-                            Vec::new(),
+                        // вычитываем фактически Pending кадры группы из Outbox, чтобы в
+                        // reread.stranded попали ТОЛЬКО недоставленные кадры (уже Delivered не
+                        // должны вечно держать reread.round повышенным). Если Pending не осталось —
+                        // обычный Delivered-учёт снимает constituent_ids из pending_ids.
+                        match unresolved_after_merged_panic(
+                            &*outbox,
+                            &constituent_ids,
                             min_sequence,
-                            UnitCompletion::Pending {
-                                retry_after: None,
-                            },
+                            max_sequence,
                         )
+                        .await
+                        {
+                            Some((unresolved, already_resolved, min_unresolved))
+                                if unresolved.is_empty() =>
+                            {
+                                (
+                                    Vec::new(),
+                                    already_resolved,
+                                    min_unresolved,
+                                    UnitCompletion::Delivered,
+                                )
+                            }
+                            Some((unresolved, already_resolved, min_unresolved)) => (
+                                unresolved,
+                                already_resolved,
+                                min_unresolved,
+                                UnitCompletion::Pending {
+                                    retry_after: None,
+                                },
+                            ),
+                            None => (
+                                constituent_ids,
+                                Vec::new(),
+                                min_sequence,
+                                UnitCompletion::Pending {
+                                    retry_after: None,
+                                },
+                            ),
+                        }
                     } else {
                         (
                             constituent_ids,
@@ -1122,6 +1160,71 @@ fn from_entry_completion(completion: EntryCompletion) -> UnitCompletion {
         EntryCompletion::OutboxRetry => UnitCompletion::OutboxRetry,
         EntryCompletion::Stopped => UnitCompletion::Stopped,
     }
+}
+
+/// Сверяет исходные кадры merged группы после паники с фактическим статусом `Pending` в Outbox.
+///
+/// Возвращает `(unresolved_ids, already_delivered_ids, min_unresolved_sequence)`. Постраничное
+/// чтение от `group_min_sequence` защищено тем же `Outbox::read` (пропускающим `Delivered`/`Dlq`),
+/// поэтому в `reread.stranded` никогда не попадают уже закрытые в WAL кадры. `None` — ошибка
+/// чтения Outbox: вызывающий использует консервативный откат по всем исходным кадрам группы.
+async fn unresolved_after_merged_panic<O: Outbox + ?Sized>(
+    outbox: &O,
+    constituent_ids: &[BatchId],
+    group_min_sequence: u64,
+    group_max_sequence: u64,
+) -> Option<(Vec<BatchId>, Vec<BatchId>, u64)> {
+    let target: HashSet<BatchId> = constituent_ids.iter().copied().collect();
+    let mut from_sequence = group_min_sequence;
+    let mut pending_sequences: HashMap<BatchId, u64> = HashMap::new();
+    loop {
+        let entries = outbox
+            .read(
+                rouse_store::OutboxCursor { from_sequence },
+                ReadLimits {
+                    max_entries: constituent_ids.len().max(1),
+                    max_bytes: u64::MAX,
+                },
+            )
+            .await
+            .ok()?;
+        let Some(last_seq) = entries.last().map(|entry| entry.sequence) else {
+            break;
+        };
+        for entry in entries {
+            if target.contains(&entry.metadata.batch_id) {
+                pending_sequences.insert(entry.metadata.batch_id, entry.sequence);
+            }
+        }
+        // Кадры группы лежат в [group_min_sequence, group_max_sequence]: как только страница
+        // покрыла последний sequence группы (или страница пуста), дальше кадры группы искать негде.
+        if last_seq >= group_max_sequence {
+            break;
+        }
+        from_sequence = last_seq.saturating_add(1);
+    }
+
+    let unresolved_ids: Vec<BatchId> = constituent_ids
+        .iter()
+        .copied()
+        .filter(|id| pending_sequences.contains_key(id))
+        .collect();
+    let min_unresolved_sequence = unresolved_ids
+        .iter()
+        .filter_map(|id| pending_sequences.get(id))
+        .min()
+        .copied()
+        .unwrap_or(u64::MAX);
+    let already_delivered_ids: Vec<BatchId> = constituent_ids
+        .iter()
+        .copied()
+        .filter(|id| !pending_sequences.contains_key(id))
+        .collect();
+    Some((
+        unresolved_ids,
+        already_delivered_ids,
+        min_unresolved_sequence,
+    ))
 }
 
 fn enqueue_flushed_groups(
@@ -5349,5 +5452,215 @@ mod tests {
         );
         assert_eq!(calls[1].1, 30);
         assert_eq!(calls[2].1, 30);
+    }
+
+    struct TinyPageOutbox {
+        inner: InMemoryOutbox,
+    }
+
+    impl Outbox for TinyPageOutbox {
+        async fn append(
+            &self,
+            entry: NewOutboxEntry,
+        ) -> Result<rouse_store::OutboxAck, rouse_store::OutboxError> {
+            self.inner.append(entry).await
+        }
+
+        async fn read(
+            &self,
+            cursor: rouse_store::OutboxCursor,
+            limits: ReadLimits,
+        ) -> Result<Vec<OutboxEntry>, rouse_store::OutboxError> {
+            self.inner
+                .read(
+                    cursor,
+                    ReadLimits {
+                        max_entries: limits.max_entries.min(3),
+                        max_bytes: limits.max_bytes,
+                    },
+                )
+                .await
+        }
+
+        async fn mark_delivered(&self, batch_id: BatchId) -> Result<(), rouse_store::OutboxError> {
+            self.inner.mark_delivered(batch_id).await
+        }
+
+        async fn mark_dlq(
+            &self,
+            batch_id: BatchId,
+            reason: DlqReason,
+        ) -> Result<(), rouse_store::OutboxError> {
+            self.inner.mark_dlq(batch_id, reason).await
+        }
+
+        async fn checkpoint(&self) -> Result<rouse_store::Checkpoint, rouse_store::OutboxError> {
+            self.inner.checkpoint().await
+        }
+
+        async fn recover(&self) -> Result<rouse_store::RecoveryState, rouse_store::OutboxError> {
+            self.inner.recover().await
+        }
+    }
+
+    #[tokio::test]
+    async fn split_panic_after_partial_ack_excludes_delivered_from_reread_stranded() {
+        // Страница read ограничена 3 записями, чтобы проверить и постраничный обход хелпера.
+        let outbox = TinyPageOutbox {
+            inner: InMemoryOutbox::new(64 << 20),
+        };
+        let entries: Vec<OutboxEntry> = (0..10)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, k))
+            .collect();
+        for e in &entries {
+            outbox
+                .append(NewOutboxEntry {
+                    metadata: e.metadata.clone(),
+                    payload: e.payload.clone(),
+                    durability: Durability::Relaxed,
+                    table_quota: TableQuota::default(),
+                    #[cfg(feature = "otel")]
+                    trace_context: None,
+                    columns: e.columns.clone(),
+                    body_kind: e.body_kind,
+                })
+                .await
+                .unwrap();
+        }
+        let constituent_ids: Vec<BatchId> = entries.iter().map(|e| e.metadata.batch_id).collect();
+
+        // Первые 6 кадров уже Delivered в WAL, остальные 4 остались Pending — паника случилась дальше.
+        outbox
+            .mark_delivered_many(&constituent_ids[..6])
+            .await
+            .unwrap();
+
+        let (unresolved, already_resolved, min_unresolved) =
+            unresolved_after_merged_panic(&outbox, &constituent_ids, 1, 10)
+                .await
+                .expect("read после паники успешно");
+        assert_eq!(unresolved, constituent_ids[6..].to_vec());
+        assert_eq!(already_resolved, constituent_ids[..6].to_vec());
+        assert_eq!(min_unresolved, entries[6].sequence);
+
+        // Проходим штатный учёт on_unit_task_finished из ветки паники (Pending по unresolved).
+        let mut cursor = rouse_store::OutboxCursor { from_sequence: 500 };
+        let mut pending_ids: HashSet<BatchId> = constituent_ids.iter().copied().collect();
+        let mut task_units = HashMap::new();
+        let mut active = 1usize;
+        let mut reread = PendingReread {
+            round: 5, // очередь уже накапливала backoff до паники
+            ..Default::default()
+        };
+        let mut fallback_queue = VecDeque::new();
+        on_unit_task_finished(
+            &mut cursor,
+            &mut pending_ids,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue,
+            Some(Ok((
+                tokio::spawn(async {}).id(),
+                (
+                    unresolved.clone(),
+                    already_resolved.clone(),
+                    min_unresolved,
+                    UnitCompletion::Pending { retry_after: None },
+                ),
+            ))),
+        );
+
+        let unresolved_set: HashSet<BatchId> = unresolved.iter().copied().collect();
+        assert_eq!(
+            reread.stranded.keys().copied().collect::<HashSet<_>>(),
+            unresolved_set,
+            "в reread.stranded только реально Pending кадры, ни одного уже Delivered"
+        );
+        assert!(
+            reread
+                .stranded
+                .keys()
+                .all(|id| !constituent_ids[..6].contains(id))
+        );
+        assert!(
+            pending_ids.is_empty(),
+            "Pending-ветка снимает unresolved с pending_ids (они перечитываются из Outbox)"
+        );
+        let reread_entries = outbox
+            .inner
+            .read(
+                rouse_store::OutboxCursor {
+                    from_sequence: cursor.from_sequence,
+                },
+                ReadLimits::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reread_entries
+                .iter()
+                .map(|e| e.metadata.batch_id)
+                .collect::<HashSet<_>>(),
+            unresolved_set,
+            "Outbox.read после отката курсора возвращает только недоставленные кадры"
+        );
+
+        // Доставляем остаток: stranded пустеет и round сбрасывается в 0 (backoff не держится).
+        on_unit_task_finished(
+            &mut cursor,
+            &mut pending_ids,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue,
+            Some(Ok((
+                tokio::spawn(async {}).id(),
+                (
+                    unresolved.clone(),
+                    Vec::new(),
+                    u64::MAX,
+                    UnitCompletion::Delivered,
+                ),
+            ))),
+        );
+        assert!(reread.stranded.is_empty());
+        assert_eq!(
+            reread.round, 0,
+            "пустой stranded сбрасывает накопленный round backoff"
+        );
+
+        // Случай, когда к панике Delivered уже ВСЯ группа: ветка возвращает Delivered и полностью чистит учёт.
+        outbox
+            .mark_delivered_many(&constituent_ids[6..])
+            .await
+            .unwrap();
+        let (unresolved2, resolved2, min2) = unresolved_after_merged_panic(
+            &outbox,
+            &constituent_ids,
+            entries.first().map_or(1, |e| e.sequence),
+            entries.last().map_or(1, |e| e.sequence),
+        )
+        .await
+        .unwrap();
+        assert!(unresolved2.is_empty());
+        pending_ids = constituent_ids.iter().copied().collect();
+        on_unit_task_finished(
+            &mut cursor,
+            &mut pending_ids,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue,
+            Some(Ok((
+                tokio::spawn(async {}).id(),
+                (Vec::new(), resolved2, min2, UnitCompletion::Delivered),
+            ))),
+        );
+        assert!(
+            pending_ids.is_empty(),
+            "Delivered-учёт снимает все исходные id из pending_ids"
+        );
+        assert!(reread.stranded.is_empty());
     }
 }
