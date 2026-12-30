@@ -718,9 +718,14 @@ pub struct IngressConfig {
     /// Общий бюджет памяти на буферы тел входящих HTTP-запросов в байтах.
     #[serde(default = "default_max_in_flight_body_bytes")]
     pub max_in_flight_body_bytes: u64,
-    /// Режим долговечности при записи в WAL.
+    /// Режим долговечности при записи в WAL (может переопределяться `routes.<table>.durability`).
     #[serde(default = "default_durability")]
     pub durability: Durability,
+    /// Интервал фонового группового `fdatasync` несинхронизированных `Relaxed` записей в мс
+    /// (`0` — фоновый таймер выключен, сброс только при GroupSync / `flush` / shutdown / ротации).
+    /// Startup-only параметр потока WAL actor.
+    #[serde(default = "default_relaxed_sync_interval_ms")]
+    pub relaxed_sync_interval_ms: u64,
     /// Рекомендуемое значение заголовка `Retry-After` (секунды) при переполнении WAL.
     #[serde(default = "default_retry_after_secs")]
     pub retry_after_secs: u64,
@@ -738,6 +743,7 @@ impl Default for IngressConfig {
             max_in_flight_requests: default_max_in_flight_requests(),
             max_in_flight_body_bytes: default_max_in_flight_body_bytes(),
             durability: Durability::GroupSync,
+            relaxed_sync_interval_ms: default_relaxed_sync_interval_ms(),
             retry_after_secs: default_retry_after_secs(),
             udp: None,
         }
@@ -797,6 +803,10 @@ fn default_retry_after_secs() -> u64 {
 
 const fn default_durability() -> Durability {
     Durability::GroupSync
+}
+
+const fn default_relaxed_sync_interval_ms() -> u64 {
+    200
 }
 
 /// Политика начального смещения при отсутствии committed offset в consumer group.
@@ -1462,6 +1472,11 @@ impl StartupConfig {
                 field: "ingress.max_ingress_bytes",
             });
         }
+        if self.ingress.relaxed_sync_interval_ms != next.ingress.relaxed_sync_interval_ms {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.relaxed_sync_interval_ms",
+            });
+        }
         if self.control != next.control {
             return Err(ConfigError::StartupOnlyChanged { field: "control" });
         }
@@ -2104,6 +2119,42 @@ weight = 10
         ));
         assert_eq!(store.load().generation, good.generation);
         assert_eq!(store.load().bundle_hash, good.bundle_hash);
+    }
+
+    #[test]
+    fn relaxed_sync_interval_default_zero_and_startup_only() {
+        let default_cfg: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        assert_eq!(default_cfg.ingress.relaxed_sync_interval_ms, 200);
+
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let zero_text = format!(
+            "{}\n[ingress]\nrelaxed_sync_interval_ms = 0\n",
+            valid_toml(1)
+        );
+        let initial = src.apply_text(&zero_text, ConfigFormat::Toml).unwrap();
+        assert_eq!(store.load().routes.streams["db.events"].durability, None);
+        assert_eq!(initial.generation, Generation(1));
+
+        // YAML-строка `durability: Relaxed` десериализуется в `StreamRoute`.
+        let yaml_text = "generation: 2\nroutes:\n  db.events:\n    default_pool: default\n    policy: { type: explicit }\n    durability: Relaxed\n    pools:\n      default:\n        compression: None\n        max_in_flight: 8\n        replicas:\n          - endpoint: http://127.0.0.1:8123\n            weight: 10\n";
+        let yaml_cfg: AgentConfig = serde_yaml::from_str(yaml_text).unwrap();
+        assert_eq!(
+            yaml_cfg.routes["db.events"].durability,
+            Some(rouse_core::RouteDurability::Relaxed)
+        );
+
+        let changed = format!(
+            "{}\n[ingress]\nrelaxed_sync_interval_ms = 500\n",
+            valid_toml(2)
+        );
+        assert!(matches!(
+            src.apply_text(&changed, ConfigFormat::Toml),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.relaxed_sync_interval_ms"
+            })
+        ));
+        assert_eq!(store.load().generation, initial.generation);
     }
 
     #[test]

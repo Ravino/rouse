@@ -195,6 +195,7 @@ listen_unified = "127.0.0.1:13383"
 max_ingress_bytes = 16777216
 max_in_flight_requests = 256
 durability = "GroupSync"
+relaxed_sync_interval_ms = 200
 retry_after_secs = 1
 ```
 
@@ -206,8 +207,22 @@ ingress:
   max_ingress_bytes: 16777216
   max_in_flight_requests: 256
   durability: GroupSync
+  relaxed_sync_interval_ms: 200
   retry_after_secs: 1
 ```
+
+`ingress.durability` задаёт глобальный режим долговечности WAL по умолчанию (`GroupSync` или
+`Relaxed`). В режиме `GroupSync` (по умолчанию) актор WAL выполняет групповой `fdatasync` сегмента
+до отправки ACK пачки клиенту. В режиме `Relaxed` кадр записывается через `write(2)` в page cache
+ОС и клиент получает ACK сразу, без ожидания `fdatasync`.
+
+Накопленные несинхронизированные `Relaxed` записи фоново сбрасываются одним групповым `fdatasync`
+на сегмент раз в `ingress.relaxed_sync_interval_ms` миллисекунд (по умолчанию `200`). Если сегмент
+чист (нет записей после последнего успешного `fdatasync`, включая общий сброс `GroupSync`-группы,
+`flush`, ротацию или shutdown), фоновый таймер не будит поток и не вызывает холостых `fdatasync`.
+Значение `0` полностью отключает фоновый таймер — тогда сброс происходит только ядром ОС, записью
+`GroupSync`, явным `flush`, ротацией сегмента или при штатном shutdown. Интервал является
+startup-only параметром потока WAL: изменение через hot-reload отклоняется (`StartupOnlyChanged`).
 
 #### Нормализация адресов реплик (`ReplicaConfig.endpoint`)
 
@@ -310,6 +325,68 @@ max_in_flight = 8
 endpoint = "http://127.0.0.1:8123"
 weight = 100
 ```
+
+#### Переопределение долговечности WAL на таблицу (`durability`)
+
+Опциональное поле `durability` в `StreamRoute` (`routes.<name>.durability` в YAML или
+`routes."<name>".durability` в TOML) принимает строковое значение `GroupSync` или `Relaxed`
+(без переименования в нижний регистр, так же как `ingress.durability`):
+
+```toml
+[routes."db.events"]
+default_pool = "default"
+policy = { type = "explicit" }
+durability = "Relaxed"   # GroupSync | Relaxed; если не задано — наследуется ingress.durability
+
+[routes."db.events".pools.default]
+compression = { Zstd = { level = 3 } }
+max_in_flight = 8
+
+[[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 100
+```
+
+```yaml
+routes:
+  db.events:
+    default_pool: default
+    policy: { type: explicit }
+    durability: Relaxed    # GroupSync | Relaxed; по умолчанию не задано
+    pools:
+      default:
+        compression: !Zstd { level: 3 }
+        max_in_flight: 8
+        replicas:
+          - endpoint: "http://127.0.0.1:8123"
+            weight: 100
+```
+
+- **Наследование и override:** если `route.durability` не задан (`null`/отсутствует), запись в этот
+  поток использует `ingress.durability`; заданное значение перекрывает глобальное в обе стороны
+  (`Relaxed` таблица внутри `GroupSync` агента и наоборот). Неизвестный маршрут до записи отклоняется
+  штатным admission, поэтому его запись в WAL не попадает.
+- **Hot-reload и хеш бандла:** параметр reloadable — применяется к следующим батчам из актуального
+  `RouteSnapshot` без рестарта процесса и без переоткрытия WAL (push и Kafka pull читают его из того
+  же снимка маршрутов, по которому маршрутизируется кадр). При незаданном значении поле опускается
+  при сериализации, поэтому canonical JSON и `bundle_hash` старых бандлов побайтово не меняются.
+- **Для `storage: "memory"`** запись идёт в `InMemoryOutbox` в RAM — там всегда действует
+  `Relaxed` независимо от выбранного `Durability` (override для RAM долговечность не повышает).
+- **Точные гарантии `Relaxed` на дисковом WAL:**
+  - *падение процесса (`kill -9`, паника, OOM-killer)* — данные **не теряются**: после ответа `202`
+    кадр уже записан через `write(2)` в page cache ОС и будет дописан диску самой ОС;
+  - *штатный `SIGTERM` / graceful shutdown* — `process_shutdown` выполняет полный `fdatasync`
+    сегментов, DLQ и `dedup.log` перед выходом, потери нет;
+  - *сбой питания или паника ядра* — возможна потеря **только** несинхронизированных `Relaxed`
+    записей за последнее окно `relaxed_sync_interval_ms` (или с момента последнего `fdatasync`
+    при `relaxed_sync_interval_ms = 0`). Ранее подтверждённые `GroupSync` записи не затрагиваются,
+    а сам файл WAL не портится: на Linux с `data=ordered` данные страниц фиксируются до расширения
+    размера файла, потерянные кадры могут остаться только на хвосте и отсекаются по CRC32C при
+    recovery (`TruncatedTail`), как у PostgreSQL `synchronous_commit=off`.
+- **Kafka pull:** обычные батчи Kafka берут эффективную `route.durability` из своего снимка. Коммит
+  смещений при выбранной `Relaxed`-политике (глобальной или на маршруте) следует той же модели явно
+  ослабленной долговечности: при сбое питания возможна потеря окна несинхронизированных записей WAL,
+  как и при глобальном `kafka_pull.durability = Relaxed` (при перезапуске возможен replay с брокера).
 
 #### Склейка батчей, хранение в RAM и нормализация push
 
@@ -644,8 +721,9 @@ cargo test --workspace --all-targets --all-features
 - **Backpressure:** при достижении `high_watermark_pct` по in-flight записям или байтам партиции
   ставятся на `pause`, при снижении до `low_watermark_pct` возобновляются (`resume`). При переполнении
   WAL (`StorageFull`) запись повторяется с паузой `KafkaPullConfig::retry_backoff`, а commit
-  откладывается до успешной записи. Режим долговечности `KafkaPullConfig::durability` принудительно
-  применяется и к обычным батчам, и к DLQ.
+  откладывается до успешной записи. По умолчанию режим долговечности `KafkaPullConfig::durability`
+  применяется к обычным батчам и DLQ, если он не переопределён `route.durability` целевого потока
+  (для индекса offsets `sync_writes` остаётся привязанным к `KafkaPullConfig::durability`).
 - **Дедупликация диапазонов оффсетов (`kafka_dedup.log`):** `BatchId` зависит от границ микробатча,
   поэтому replay после рестарта со сдвинутыми границами давал бы дубли строк. `KafkaPullEngine`
   хранит для ключа `(group_id, topic, partition)` отсортированные непересекающиеся диапазоны

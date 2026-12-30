@@ -35,7 +35,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use rouse_core::{
-    BatchId, BatchMetadata, Compression, PayloadFormat, RouteTarget, RuntimeSnapshot, SnapshotStore,
+    BatchId, BatchMetadata, Compression, PayloadFormat, RouteDurability, RouteTarget,
+    RuntimeSnapshot, SnapshotStore,
 };
 use rouse_store::{BodyKind, Durability, NewOutboxEntry, Outbox, OutboxError, TableQuota};
 use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
@@ -334,6 +335,7 @@ impl IngressCore {
             }
         };
         let mut table_quota = TableQuota::default();
+        let mut durability = self.config.durability;
         if !snapshot.routes.streams.is_empty() {
             #[cfg(feature = "clickhouse")]
             {
@@ -385,6 +387,7 @@ impl IngressCore {
                     max_outbox_bytes: route.max_outbox_bytes,
                     max_pending_batches: route.max_pending_batches,
                 };
+                durability = effective_durability(route.durability, self.config.durability);
             }
             metadata.bundle_hash = snapshot.bundle_hash;
             metadata.route_generation = snapshot.routes.generation;
@@ -402,7 +405,7 @@ impl IngressCore {
         let entry = NewOutboxEntry {
             metadata,
             payload,
-            durability: self.config.durability,
+            durability,
             table_quota,
             #[cfg(feature = "otel")]
             trace_context: receive_parent,
@@ -871,6 +874,21 @@ pub const fn default_durability() -> Durability {
     Durability::GroupSync
 }
 
+/// Эффективная долговечность записи: override маршрута (`Some`) либо глобальный дефолт.
+///
+/// `RouteDurability` и `Durability` — одноимённые режимы в разных крейтах (`rouse-core` не зависит
+/// от `rouse-store`); строки сериализации совпадают побайтово.
+pub(crate) fn effective_durability(
+    route_d: Option<RouteDurability>,
+    default_d: Durability,
+) -> Durability {
+    match route_d {
+        Some(RouteDurability::GroupSync) => Durability::GroupSync,
+        Some(RouteDurability::Relaxed) => Durability::Relaxed,
+        None => default_d,
+    }
+}
+
 /// Создаёт спан `rouse.ingress.decode` как дочерний к `rouse.ingress.receive`.
 pub(crate) fn start_decode_span(receive: &OtelSpan) -> OtelSpan {
     let parent = receive.context();
@@ -992,5 +1010,189 @@ mod target_tests {
                 "ожидалась ошибка для ({raw:?}, {shard:?}, {cols:?})"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use rouse_core::{
+        BundleHash, Generation, PoolConfig, ReplicaConfig, RouteSnapshot, SchemaId, SchemaSnapshot,
+        ShardPolicy, StorageBackend, StreamRoute,
+    };
+    use rouse_store::{WalConfig, WalOutbox};
+    use rouse_telemetry::MetricsCollector;
+
+    use super::*;
+
+    fn route_with(durability: Option<RouteDurability>) -> StreamRoute {
+        let mut pools = BTreeMap::new();
+        pools.insert(
+            "default".to_owned(),
+            PoolConfig {
+                replicas: vec![ReplicaConfig {
+                    endpoint: "http://127.0.0.1:8123".to_owned(),
+                    weight: 10,
+                }],
+                compression: Compression::None,
+                max_in_flight: 4,
+            },
+        );
+        StreamRoute {
+            default_pool: "default".to_owned(),
+            policy: ShardPolicy::Explicit,
+            shards: BTreeMap::new(),
+            pools,
+            max_outbox_bytes: None,
+            max_pending_batches: None,
+            storage: StorageBackend::Disk,
+            push_schema: None,
+            schema_validation: false,
+            batching: None,
+            durability,
+        }
+    }
+
+    fn snapshot_with(
+        generation: Generation,
+        events: Option<RouteDurability>,
+        audit: Option<RouteDurability>,
+    ) -> RuntimeSnapshot {
+        let mut streams = BTreeMap::new();
+        streams.insert("db.events".to_owned(), route_with(events));
+        streams.insert("db.audit".to_owned(), route_with(audit));
+        RuntimeSnapshot {
+            generation,
+            bundle_hash: BundleHash::ZERO,
+            routes: RouteSnapshot {
+                generation,
+                streams,
+            },
+            schemas: SchemaSnapshot {
+                generation,
+                schemas: BTreeMap::new(),
+            },
+            transforms: Vec::new(),
+            created_at_unix_ms: 0,
+        }
+    }
+
+    fn metadata_for(stream: &str) -> BatchMetadata {
+        BatchMetadata {
+            batch_id: BatchId::new(),
+            bundle_hash: BundleHash::ZERO,
+            schema_id: SchemaId(1),
+            schema_generation: Generation::INITIAL,
+            route_generation: Generation::INITIAL,
+            stream: stream.to_owned(),
+            target: RouteTarget::DefaultPool,
+            format: PayloadFormat::RawBytes,
+            compression: Compression::None,
+            row_count: 1,
+            uncompressed_bytes: 0,
+            created_at_unix_ms: 1,
+            pinned_route: None,
+        }
+    }
+
+    fn segment_sync_count(wal: &WalOutbox) -> u64 {
+        let mut out = String::new();
+        wal.metrics().collect(&mut out);
+        out.lines()
+            .find_map(|line| {
+                line.strip_prefix("rouse_wal_fdatasync_duration_seconds_count{file=\"segment\"} ")
+            })
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    async fn segment_syncs_for_submit(core: &IngressCore, wal: &WalOutbox, stream: &str) -> u64 {
+        let before = segment_sync_count(wal);
+        core.submit(metadata_for(stream), Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        segment_sync_count(wal) - before
+    }
+
+    #[tokio::test]
+    async fn route_durability_overrides_global_and_hot_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal_cfg = WalConfig::new(dir.path(), 64 << 20);
+        // Выключаем фоновый таймер, чтобы точно считать fdatasync только от самих записей.
+        wal_cfg.relaxed_sync_interval = Duration::ZERO;
+        let wal = WalOutbox::open(wal_cfg).await.unwrap();
+        let router = OutboxRouter::from_disk(wal.clone());
+
+        let store = Arc::new(SnapshotStore::new(snapshot_with(
+            Generation::INITIAL,
+            Some(RouteDurability::Relaxed),
+            None,
+        )));
+
+        let global_sync = IngressCore::new(
+            router.clone(),
+            Arc::clone(&store),
+            IngressConfig {
+                durability: Durability::GroupSync,
+                ..IngressConfig::default()
+            },
+            Arc::new(IngressMetrics::default()),
+        );
+        let global_relaxed = IngressCore::new(
+            router,
+            Arc::clone(&store),
+            IngressConfig {
+                durability: Durability::Relaxed,
+                ..IngressConfig::default()
+            },
+            Arc::new(IngressMetrics::default()),
+        );
+
+        // При глобальном GroupSync override Relaxed снимает ожидание fdatasync, а None наследует GroupSync.
+        assert_eq!(
+            segment_syncs_for_submit(&global_sync, &wal, "db.events").await,
+            0
+        );
+        assert_eq!(
+            segment_syncs_for_submit(&global_sync, &wal, "db.audit").await,
+            1
+        );
+        // При глобальном Relaxed маршрут без override наследует Relaxed.
+        assert_eq!(
+            segment_syncs_for_submit(&global_relaxed, &wal, "db.audit").await,
+            0
+        );
+        // Публичный глобальный геттер сигнатуры и значения не меняет.
+        assert_eq!(global_sync.durability(), Durability::GroupSync);
+
+        // Hot reload: меняем только `route.durability` новым снимком без пересоздания ядра/WAL.
+        let next_gen = Generation::INITIAL.next();
+        store
+            .activate(
+                None,
+                snapshot_with(
+                    next_gen,
+                    Some(RouteDurability::GroupSync),
+                    Some(RouteDurability::Relaxed),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(
+            segment_syncs_for_submit(&global_sync, &wal, "db.events").await,
+            1
+        );
+        assert_eq!(
+            segment_syncs_for_submit(&global_relaxed, &wal, "db.events").await,
+            1
+        );
+        assert_eq!(
+            segment_syncs_for_submit(&global_relaxed, &wal, "db.audit").await,
+            0
+        );
+
+        wal.shutdown().await.unwrap();
     }
 }

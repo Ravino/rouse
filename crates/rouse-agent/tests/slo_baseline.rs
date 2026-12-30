@@ -88,6 +88,7 @@ fn test_snapshot() -> RuntimeSnapshot {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert("db.events".to_owned(), route);

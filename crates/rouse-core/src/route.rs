@@ -114,6 +114,12 @@ pub struct StreamRoute {
     /// Переопределения порогов post-WAL склейки для этого маршрута (reloadable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batching: Option<RouteBatchingOverride>,
+    /// Переопределение долговечности WAL для маршрута (reloadable).
+    ///
+    /// `None` наследует глобальный `ingress.durability` и опускается при сериализации,
+    /// чтобы canonical JSON и `bundle_hash` существующих бандлов не менялись.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<RouteDurability>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -173,6 +179,16 @@ impl StorageBackend {
     pub fn is_disk(&self) -> bool {
         matches!(self, Self::Disk)
     }
+}
+
+/// Режим долговечности записи маршрута в WAL (строковые значения совпадают с `rouse_store::Durability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RouteDurability {
+    /// Групповой `fdatasync` сегмента WAL до отправки ACK клиенту.
+    #[default]
+    GroupSync,
+    /// Запись в page cache ОС и немедленный ACK без ожидания `fdatasync`.
+    Relaxed,
 }
 
 /// Режим Confluent wire framing для push-запросов маршрута.
@@ -956,12 +972,60 @@ mod tests {
                 max_pending_batches: None,
                 schema_validation: false,
                 batching: None,
+                durability: None,
             },
         );
         RouteSnapshot {
             generation: Generation::INITIAL,
             streams,
         }
+    }
+
+    #[test]
+    fn durability_override_serde_and_canonical_compatibility() {
+        let mut snap = crate::RuntimeSnapshot {
+            generation: Generation::INITIAL,
+            bundle_hash: crate::BundleHash::ZERO,
+            routes: sample_route(),
+            schemas: crate::SchemaSnapshot {
+                generation: Generation::INITIAL,
+                schemas: BTreeMap::new(),
+            },
+            transforms: Vec::new(),
+            created_at_unix_ms: 0,
+        };
+        let route = snap.routes.streams.get("db.events").unwrap();
+        let json = serde_json::to_string(route).unwrap();
+        assert!(!json.contains("\"durability\""));
+        let parsed: StreamRoute = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.durability, None);
+
+        // Канонический JSON и bundle_hash маршрута без override побайтово совпадают с форматом
+        // без поля `durability` (ключ опускается на том же месте порядка полей структуры).
+        let canonical = snap.canonical_bytes().unwrap();
+        let canonical_str = std::str::from_utf8(&canonical).unwrap();
+        assert!(!canonical_str.contains("\"durability\""));
+        let hash_without = snap.compute_bundle_hash().unwrap();
+        assert_eq!(hash_without, crate::BundleHash::compute(&canonical));
+
+        // Строковые варианты совпадают с `Durability` в WAL.
+        for (text, expected) in [
+            ("\"Relaxed\"", RouteDurability::Relaxed),
+            ("\"GroupSync\"", RouteDurability::GroupSync),
+        ] {
+            let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            v["durability"] = serde_json::from_str(text).unwrap();
+            let r: StreamRoute = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(r.durability, Some(expected));
+            v["durability"] = serde_json::Value::Null;
+            let r_null: StreamRoute = serde_json::from_value(v).unwrap();
+            assert_eq!(r_null.durability, None);
+        }
+
+        snap.routes.streams.get_mut("db.events").unwrap().durability =
+            Some(RouteDurability::Relaxed);
+        let with_override = snap.compute_bundle_hash().unwrap();
+        assert_ne!(with_override, hash_without);
     }
 
     #[test]

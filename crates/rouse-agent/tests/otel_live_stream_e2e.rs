@@ -73,6 +73,7 @@ fn test_snapshot(edge_url: &str) -> RuntimeSnapshot {
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let mut snap = RuntimeSnapshot {

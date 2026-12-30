@@ -44,6 +44,7 @@ fn snapshot(generation: u64) -> rouse_core::RuntimeSnapshot {
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let mut snap = rouse_core::RuntimeSnapshot {

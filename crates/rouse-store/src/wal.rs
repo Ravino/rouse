@@ -61,6 +61,9 @@ pub struct WalConfig {
     pub group_commit_max_bytes: u64,
     /// Окно объединения конкурентных `GroupSync`-записей перед единым `fdatasync`.
     pub group_sync_delay: Duration,
+    /// Интервал фонового группового `fdatasync` несинхронизированных `Relaxed` записей
+    /// (`Duration::ZERO` отключает фоновый таймер).
+    pub relaxed_sync_interval: Duration,
     /// Ёмкость bounded-очереди команд к actor-потоку.
     pub command_queue_capacity: usize,
     /// Максимальное число `BatchId` в окне durable-дедупликации (28 байт на запись на диске).
@@ -117,6 +120,7 @@ impl Default for WalConfig {
             group_commit_max_commands: 128,
             group_commit_max_bytes: 4 << 20,
             group_sync_delay: Duration::from_millis(1),
+            relaxed_sync_interval: Duration::from_millis(200),
             command_queue_capacity: 4096,
             dedup_window_entries: 1_000_000,
         }

@@ -61,6 +61,7 @@ fn snapshot_with_template(
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let mut schemas = BTreeMap::new();

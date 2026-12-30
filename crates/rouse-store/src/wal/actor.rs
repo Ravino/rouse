@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -366,6 +366,12 @@ struct WalActor {
     quarantined_count: u64,
     pending_bytes: u64,
     oldest_unacked_unix_ms: Option<u64>,
+    /// Монотонный счётчик успешных записей кадров в текущий активный сегмент.
+    segment_write_counter: u64,
+    /// Значение `segment_write_counter` на момент последнего успешного `fdatasync` сегмента.
+    last_synced_counter: u64,
+    /// Момент последнего успешного сброса сегмента (или последней попытки фонового сброса).
+    last_segment_sync: Instant,
     published: Arc<ArcSwap<Checkpoint>>,
     metrics: Arc<WalMetrics>,
     broken: bool,
@@ -1070,6 +1076,9 @@ impl WalActor {
             quarantined_count: recovered.quarantined_count,
             pending_bytes: recovered.pending_bytes,
             oldest_unacked_unix_ms: recovered.oldest_unacked_unix_ms,
+            segment_write_counter: 0,
+            last_synced_counter: 0,
+            last_segment_sync: Instant::now(),
             published,
             metrics,
             broken: false,
@@ -1131,6 +1140,8 @@ impl WalActor {
         ));
         self.active_file = file;
         self.segment_created_at = Instant::now();
+        // Старый сегмент синхронизирован выше, новый активный сегмент пока пуст и чист.
+        self.note_segment_synced();
         self.persist_checkpoint()?;
         Ok(())
     }
@@ -1157,6 +1168,22 @@ impl WalActor {
             )));
         }
         Ok(())
+    }
+
+    /// Сегмент считается грязным, только если после последнего успешного `fdatasync` сегмента
+    /// были успешно записаны новые кадры.
+    ///
+    /// При потере питания недостающие `Relaxed`-кадры могут остаться только на хвосте файла:
+    /// файловые системы с `data=ordered` фиксируют данные страниц до расширения размера файла,
+    /// а CRC32C каждого кадра отсекает неполный хвост штатным `TruncatedTail` при recovery
+    /// (модель PostgreSQL `synchronous_commit=off` — дыры в середине журнала не возникают).
+    fn segment_is_dirty(&self) -> bool {
+        self.segment_write_counter != self.last_synced_counter
+    }
+
+    fn note_segment_synced(&mut self) {
+        self.last_synced_counter = self.segment_write_counter;
+        self.last_segment_sync = Instant::now();
     }
 
     fn rollback_tail(file: &mut File, offset: u64) -> Result<(), OutboxError> {
@@ -1194,6 +1221,8 @@ impl WalActor {
             if rollback_failed || Self::rollback_tail(&mut self.active_file, offset).is_err() {
                 self.broken = true;
             }
+        } else {
+            self.segment_write_counter = self.segment_write_counter.saturating_add(1);
         }
         res
     }
@@ -1421,6 +1450,7 @@ impl WalActor {
                 self.maybe_rotate(frame.total_len)?;
                 self.write_segment_frame(&frame)?;
                 timed_sync_data(&self.active_file, &self.metrics, WalSyncFile::Segment)?;
+                self.note_segment_synced();
                 self.active_segment.size_bytes = self
                     .active_segment
                     .size_bytes
@@ -1508,6 +1538,7 @@ impl WalActor {
                 return Err(OutboxError::Io(std::io::Error::from_raw_os_error(5)));
             }
             timed_sync_data(&self.active_file, &self.metrics, WalSyncFile::Segment)?;
+            self.note_segment_synced();
 
             self.active_segment.max_sequence = self.active_segment.max_sequence.max(max_seq);
             for &seq in chunk {
@@ -1729,6 +1760,7 @@ impl WalActor {
 
     fn process_shutdown(&mut self) -> Result<(), OutboxError> {
         timed_sync_data(&self.active_file, &self.metrics, WalSyncFile::Segment)?;
+        self.note_segment_synced();
         self.active_file.sync_all()?;
         timed_sync_data(&self.dlq_file, &self.metrics, WalSyncFile::Dlq)?;
         timed_sync_data(&self.dedup_file, &self.metrics, WalSyncFile::Dedup)?;
@@ -1774,9 +1806,34 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
     let mut shutting_down = false;
     let mut graceful_shutdown_done = false;
     while !shutting_down {
-        let first = match rx.recv() {
-            Ok(cmd) => cmd,
-            Err(_) => break,
+        let interval = actor.config.relaxed_sync_interval;
+        if interval > Duration::ZERO
+            && actor.segment_is_dirty()
+            && actor.last_segment_sync.elapsed() >= interval
+        {
+            match timed_sync_data(&actor.active_file, &actor.metrics, WalSyncFile::Segment) {
+                Ok(()) => actor.note_segment_synced(),
+                Err(err) => {
+                    // Повторная попытка не чаще одного интервала, чтобы ошибка диска не создавала busy-loop.
+                    actor.last_segment_sync = Instant::now();
+                    tracing::error!(%err, "фоновый fdatasync сегмента WAL завершился ошибкой");
+                }
+            }
+        }
+        // На грязном сегменте ждём команду не дольше остатка интервала: по таймауту цикл просыпается
+        // и сбрасывает накопленные `Relaxed` кадры ровно один раз. Чистый сегмент блокируется в `recv()`.
+        let first = if interval > Duration::ZERO && actor.segment_is_dirty() {
+            let remaining = interval.saturating_sub(actor.last_segment_sync.elapsed());
+            match rx.recv_timeout(remaining.max(Duration::from_millis(1))) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
         };
         let first_bytes = match &first {
             Command::Append { frame_bytes, .. } => *frame_bytes,
@@ -1925,6 +1982,9 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
                     let res =
                         timed_sync_data(&actor.active_file, &actor.metrics, WalSyncFile::Segment)
                             .map_err(OutboxError::Io);
+                    if res.is_ok() {
+                        actor.note_segment_synced();
+                    }
                     let _ = reply.send(res);
                 }
                 #[cfg(test)]
@@ -1952,6 +2012,10 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
         } else {
             None
         };
+        // Общий `fdatasync` группы сбрасывает и все предшествующие `Relaxed` записи этого файла.
+        if matches!(sync_res, Some(Ok(()))) {
+            actor.note_segment_synced();
+        }
         // Публикуем чекпоинт до отправки ACK, чтобы `checkpoint()` сразу после `append()`
         // или `mark_delivered`/`mark_dlq` (в том числе при gap в голове) видел новое состояние.
         actor.publish_checkpoint();

@@ -32,7 +32,10 @@ use rouse_telemetry::OtelSpan;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{IngressConfig, KafkaPullFormatConfig};
-use crate::ingress::{IngestError, IngressCore, IngressMetrics, OutboxRouter, parse_route_target};
+use crate::ingress::{
+    IngestError, IngressCore, IngressMetrics, OutboxRouter, effective_durability,
+    parse_route_target,
+};
 use crate::kafka::{
     KafkaAssignment, KafkaCommitOffset, KafkaOffset, KafkaPartition, KafkaRecord, KafkaRevocation,
     KafkaSource, KafkaSourceError, KafkaSourceEvent, RebalanceEvent, RevocationOutcome,
@@ -491,6 +494,20 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                 .get(&base)
                 .is_some_and(|route| route.storage == StorageBackend::Memory)
         })
+    }
+
+    /// Эффективная долговечность WAL для кадров DLQ потока этого consumer'а из текущего снимка маршрутов.
+    /// Обычные батчи проходят через `IngressCore::submit*`, который читает `route.durability` из того
+    /// же снимка маршрутизации.
+    fn wal_dlq_durability(&self) -> Durability {
+        let default_d = self.config.durability;
+        if let Ok((base, _)) = parse_route_target(&self.config.stream, self.config.explicit_shard) {
+            let snapshot = self.snapshot_store.load();
+            if let Some(route) = snapshot.routes.streams.get(&base) {
+                return effective_durability(route.durability, default_d);
+            }
+        }
+        default_d
     }
 
     /// Периодический тик memory-режима: коммит разрешённого водяного знака offsets.
@@ -1118,6 +1135,11 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             }
         }
         let dir = self.outbox.dir().to_path_buf();
+        // `sync_writes` индекса offsets остаётся привязанным к глобальному `kafka_pull.durability`:
+        // если индекс синкается строже WAL маршрута — он только надёжнее; если глобальный `Relaxed`
+        // делает индекс несинхронным, а маршрут переопределён в `GroupSync`, то потеря записи индекса
+        // при сбое питания лишь повторно прочитает уже durable в WAL кадр, а дедуп `batch_id` в WAL/CH
+        // устранит повтор (потери записи нет). Коммит offset происходит только после durable-ACK WAL.
         let sync_writes = self.config.durability == Durability::GroupSync;
         let slot = Arc::clone(&self.offsets);
         tokio::task::spawn_blocking(move || -> Result<(), KafkaSourceError> {
@@ -1267,7 +1289,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     NewOutboxEntry {
                         metadata: metadata.clone(),
                         payload: payload.clone(),
-                        durability: self.config.durability,
+                        durability: self.wal_dlq_durability(),
                         table_quota: rouse_store::TableQuota::default(),
                         #[cfg(feature = "otel")]
                         trace_context: trace_context.clone(),
@@ -2249,6 +2271,7 @@ mod tests {
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         };
         let mut streams = BTreeMap::new();
         streams.insert("db.events".to_owned(), route);

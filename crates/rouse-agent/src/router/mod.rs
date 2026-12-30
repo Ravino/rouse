@@ -819,6 +819,7 @@ mod tests {
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         }
     }
 
@@ -1115,6 +1116,7 @@ mod tests {
                 max_pending_batches: None,
                 schema_validation: false,
                 batching: None,
+                durability: None,
             },
         )])));
         let flaky = Arc::new(SwitchableEgress {
@@ -1284,6 +1286,7 @@ mod tests {
                 max_pending_batches: None,
                 schema_validation: false,
                 batching: None,
+                durability: None,
             };
             let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
                 "db.t", route,

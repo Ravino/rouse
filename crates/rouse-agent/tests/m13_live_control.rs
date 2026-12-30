@@ -70,6 +70,7 @@ fn sample_snapshot(generation: u64, extra_stream: Option<&str>) -> RuntimeSnapsh
                 max_pending_batches: None,
                 schema_validation: false,
                 batching: None,
+                durability: None,
             },
         );
     }

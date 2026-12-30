@@ -1005,6 +1005,142 @@ async fn wal_metrics_track_group_commit_flush_delivery_and_dlq() {
     reopened.shutdown().await.unwrap();
 }
 
+fn relaxed_entry(size: usize, ts: u64) -> NewOutboxEntry {
+    let mut e = entry(size, ts);
+    e.durability = Durability::Relaxed;
+    e
+}
+
+async fn wait_segment_syncs(metrics: &WalMetrics, min_count: u64, timeout: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let count = metrics.sync_count(WalSyncFile::Segment);
+        if count >= min_count || tokio::time::Instant::now() >= deadline {
+            return count;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn relaxed_background_timer_syncs_dirty_segment_once_and_recovers() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.relaxed_sync_interval = Duration::from_millis(50);
+    let metrics = Arc::new(WalMetrics::new());
+    let wal = WalOutbox::open_with_metrics(cfg.clone(), Arc::clone(&metrics))
+        .await
+        .unwrap();
+
+    let base = metrics.sync_count(WalSyncFile::Segment);
+    let e = relaxed_entry(128, 10);
+    let batch_id = e.metadata.batch_id;
+    let payload = e.payload.clone();
+    let ack = wal.append(e).await.unwrap();
+    assert_eq!(ack.durability, Durability::Relaxed);
+
+    // Без единого GroupSync или ручного flush фоновый таймер обязан сбросить грязный сегмент.
+    let after_bg = wait_segment_syncs(&metrics, base + 1, Duration::from_secs(2)).await;
+    assert!(after_bg > base, "фоновый fdatasync не сработал за 2 с");
+    // Счётчик грязности обнулился: в последующие интервалы повторных срабатываний на idle нет.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(metrics.sync_count(WalSyncFile::Segment), after_bg);
+
+    wal.shutdown().await.unwrap();
+    drop(wal);
+
+    let reopened = WalOutbox::open(cfg).await.unwrap();
+    let entries = reopened
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|stored| stored.metadata.batch_id == batch_id && stored.payload == payload),
+        "записанный после фонового сброса Relaxed-кадр обязан восстанавливаться после рестарта"
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn relaxed_background_timer_idle_does_not_sync_clean_segment() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.relaxed_sync_interval = Duration::from_millis(50);
+    let metrics = Arc::new(WalMetrics::new());
+    let wal = WalOutbox::open_with_metrics(cfg, Arc::clone(&metrics))
+        .await
+        .unwrap();
+
+    let base = metrics.sync_count(WalSyncFile::Segment);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        metrics.sync_count(WalSyncFile::Segment),
+        base,
+        "пустой простой не должен будить диск"
+    );
+
+    wal.append(relaxed_entry(128, 20)).await.unwrap();
+    wal.flush().await.unwrap();
+    let after_flush = metrics.sync_count(WalSyncFile::Segment);
+    assert!(after_flush > base);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        metrics.sync_count(WalSyncFile::Segment),
+        after_flush,
+        "после ручного flush сегмент чист — фоновый таймер не должен срабатывать"
+    );
+    wal.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn relaxed_background_timer_zero_interval_disables_flush() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.relaxed_sync_interval = Duration::ZERO;
+    let metrics = Arc::new(WalMetrics::new());
+    let wal = WalOutbox::open_with_metrics(cfg, Arc::clone(&metrics))
+        .await
+        .unwrap();
+
+    let base = metrics.sync_count(WalSyncFile::Segment);
+    let ack = wal.append(relaxed_entry(128, 30)).await.unwrap();
+    assert_eq!(ack.durability, Durability::Relaxed);
+    let after_append = metrics.sync_count(WalSyncFile::Segment);
+    assert_eq!(after_append, base, "Relaxed append сам не делает fdatasync");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        metrics.sync_count(WalSyncFile::Segment),
+        after_append,
+        "при relaxed_sync_interval = 0 фоновый сброс выключен"
+    );
+    wal.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn relaxed_group_sync_clears_dirty_flag() {
+    let dir = tempdir().unwrap();
+    let mut cfg = fast_config(dir.path(), 1 << 20);
+    cfg.relaxed_sync_interval = Duration::from_millis(50);
+    let metrics = Arc::new(WalMetrics::new());
+    let wal = WalOutbox::open_with_metrics(cfg, Arc::clone(&metrics))
+        .await
+        .unwrap();
+
+    wal.append(relaxed_entry(128, 40)).await.unwrap();
+    let gs_ack = wal.append(entry(128, 41)).await.unwrap();
+    assert_eq!(gs_ack.durability, Durability::GroupSync);
+    let after_group = metrics.sync_count(WalSyncFile::Segment);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        metrics.sync_count(WalSyncFile::Segment),
+        after_group,
+        "GroupSync-сброс группы обязан снимать грязность предыдущих Relaxed кадров"
+    );
+    wal.shutdown().await.unwrap();
+}
+
 fn quota_entry(stream: &str, size: usize, ts: u64, table_quota: TableQuota) -> NewOutboxEntry {
     let mut e = entry(size, ts);
     e.metadata.stream = stream.to_owned();

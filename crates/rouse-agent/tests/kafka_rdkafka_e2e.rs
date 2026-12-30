@@ -317,6 +317,7 @@ fn test_snapshot(schema_id: SchemaId, stream: &str) -> Arc<SnapshotStore> {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert(stream.to_owned(), route);

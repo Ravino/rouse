@@ -273,12 +273,12 @@ async fn run_data_plane(
     let http_listener = tokio::net::TcpListener::bind(config.listen_http)
         .await
         .with_context(|| format!("bind HTTP ingress {}", config.listen_http))?;
-    let wal = WalOutbox::open(WalConfig::new(
-        config.outbox_dir.clone(),
-        config.max_outbox_bytes,
-    ))
-    .await
-    .context("открытие локального WAL")?;
+    let mut wal_config = WalConfig::new(config.outbox_dir.clone(), config.max_outbox_bytes);
+    wal_config.relaxed_sync_interval =
+        Duration::from_millis(config.ingress.relaxed_sync_interval_ms);
+    let wal = WalOutbox::open(wal_config)
+        .await
+        .context("открытие локального WAL")?;
     telemetry.register_collector(wal.metrics());
     let recovered_wal = wal.recover().await?;
     info!(

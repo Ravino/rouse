@@ -105,6 +105,7 @@ async fn cold_start_fetch_aborts_on_global_error_budget_despite_healthy_control(
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let mut snap = RuntimeSnapshot {

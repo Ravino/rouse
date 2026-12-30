@@ -60,6 +60,7 @@ fn route(validate: bool) -> StreamRoute {
         max_pending_batches: None,
         schema_validation: validate,
         batching: None,
+        durability: None,
     }
 }
 

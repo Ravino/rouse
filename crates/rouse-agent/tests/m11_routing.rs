@@ -322,6 +322,7 @@ async fn explicit_shards_default_pool_dlq_and_hot_reload() {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route.clone())));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -397,6 +398,7 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
@@ -504,6 +506,7 @@ async fn hash_missing_key_goes_to_dlq_without_calling_replicas() {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -580,6 +583,7 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -689,6 +693,7 @@ async fn fallback_to_default_handles_missing_arrow_column_but_not_corrupt_ipc() 
         max_pending_batches: None,
         schema_validation: false,
         batching: None,
+        durability: None,
     };
     let other_schema = Arc::new(Schema::new(vec![
         Field::new("other_id", DataType::Int64, false).with_metadata(
@@ -774,6 +779,7 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -828,6 +834,7 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -883,6 +890,7 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -926,6 +934,7 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             )
         } else {
@@ -1018,6 +1027,7 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -1072,6 +1082,7 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -1130,6 +1141,7 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             ),
         )
@@ -1181,6 +1193,7 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
                         max_pending_batches: None,
                         schema_validation: false,
                         batching: None,
+                        durability: None,
                     },
                 ),
             )

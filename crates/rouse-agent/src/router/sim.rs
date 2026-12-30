@@ -230,6 +230,7 @@ pub async fn run_cluster_simulation(cfg: ClusterSimConfig, adaptive: bool) -> Cl
                     max_pending_batches: None,
                     schema_validation: false,
                     batching: None,
+                    durability: None,
                 },
             )]),
         },

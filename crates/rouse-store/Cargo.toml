@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 default = []
-otel = ["rouse-telemetry/otel", "dep:tracing"]
+otel = ["rouse-telemetry/otel"]
 
 [dependencies]
 arc-swap = { workspace = true }
@@ -20,7 +20,7 @@ rustix = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true, optional = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

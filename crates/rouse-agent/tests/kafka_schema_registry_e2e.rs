@@ -360,6 +360,7 @@ fn test_snapshot(stream: &str, mappings: &[SchemaDefinition]) -> Arc<SnapshotSto
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let schemas: BTreeMap<SchemaId, SchemaDefinition> =

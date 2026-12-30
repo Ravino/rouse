@@ -164,6 +164,7 @@ fn test_store() -> Arc<SnapshotStore> {
             max_pending_batches: None,
             schema_validation: false,
             batching: None,
+            durability: None,
         },
     );
     let mut schemas = BTreeMap::new();

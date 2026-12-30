@@ -174,6 +174,7 @@ async fn udp_envelope_fuzz_preserves_ingress_liveness() {
                     max_pending_batches: None,
                     schema_validation: true,
                     batching: None,
+                    durability: None,
                 },
             )]
             .into_iter()

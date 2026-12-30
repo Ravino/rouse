@@ -374,6 +374,7 @@ mod tests {
                 max_pending_batches: None,
                 schema_validation: false,
                 batching: None,
+                durability: None,
             },
         );
         let mut snap = RuntimeSnapshot {

@@ -152,6 +152,7 @@ fn route(endpoint: &str, batching: Option<RouteBatchingOverride>) -> StreamRoute
         max_pending_batches: None,
         schema_validation: false,
         batching,
+        durability: None,
     }
 }
 

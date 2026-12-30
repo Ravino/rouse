@@ -1304,6 +1304,7 @@ mod tests {
             max_pending_batches: None,
             schema_validation: true,
             batching: None,
+            durability: None,
         };
         let raw_route = StreamRoute {
             push_schema: Some(PushSchemaRouteConfig {
