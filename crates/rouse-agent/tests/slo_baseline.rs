@@ -156,6 +156,11 @@ impl HttpClient {
     }
 
     async fn post_batch(&mut self, addr: SocketAddr, payload: &Bytes) -> Duration {
+        // hyper 1.x требует готовности диспетчера перед повторным send_request по keep-alive.
+        // Если сервер закрыл простаивающее соединение, переподключаемся до отправки запроса.
+        if self.sender.ready().await.is_err() {
+            *self = Self::connect(addr).await;
+        }
         let batch_id = BatchId::new().to_string();
         let req = Request::builder()
             .method(Method::POST)
