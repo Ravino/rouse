@@ -405,7 +405,7 @@ async fn group_sync_caps_links_at_128() {
     let exporter = exporter();
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path());
-    cfg.group_sync_delay = Duration::from_millis(50);
+    cfg.group_sync_delay = Duration::from_millis(200);
     let wal = WalOutbox::open(cfg).await.unwrap();
 
     let barrier = Arc::new(tokio::sync::Barrier::new(130));
@@ -432,6 +432,7 @@ async fn group_sync_caps_links_at_128() {
         span.links
             .iter()
             .any(|l| l.span_context.trace_id().to_bytes()[0] == CAP_TRACE_PREFIX)
+            && attr_i64(span, "rouse.trace_links_dropped") == Some(2)
     })
     .await;
     assert_eq!(sync_span.links.len(), 128);

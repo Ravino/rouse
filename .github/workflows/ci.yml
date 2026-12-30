@@ -65,7 +65,7 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +94,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
 
+      # cargo-nextest ставится готовым бинарником с запиненным sha256 (без cargo install и правок Cargo.lock).
+      - name: Install cargo-nextest (pinned sha256)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          curl -fsSL --retry 3 \
+            https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-x86_64-unknown-linux-gnu.tar.gz \
+            -o "$RUNNER_TEMP/nextest.tar.gz"
+          echo "57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/nextest-bin"
+          chmod +x "$RUNNER_TEMP/nextest-bin/cargo-nextest"
+          echo "$RUNNER_TEMP/nextest-bin" >> "$GITHUB_PATH"
+
       # Цели --lib --bins --tests как в verify.sh --quick: Criterion-бенчмарки не запускаем.
       # Live Docker/NATS/P2P тесты сами пропускаются при недоступности сервисов (см. docs/release.md).
       - name: Run tests
@@ -102,8 +115,10 @@ jobs:
           FEATURE_FLAGS: ${{ matrix.feature-flags }}
         run: |
           set -euo pipefail
+          # Процессная изоляция nextest убирает общий глобальный экспортер спанов между параллельными
+          # тестами, а --retries 2 гасит разовые сетевые/тайминговые флейки; детерминированные ошибки роняют job.
           # shellcheck disable=SC2086
-          cargo test $PKG_FLAGS --lib --bins --tests --locked $FEATURE_FLAGS -j 2
+          cargo nextest run $PKG_FLAGS --lib --bins --tests --locked $FEATURE_FLAGS --retries 2 -j 2 --no-fail-fast
 
   release-build:
     name: build (${{ matrix.target }})

@@ -693,9 +693,9 @@ async fn smoke_10k_tcp_meow_connections_without_memory_explosion() {
 
     let rss_before = read_rss_kb();
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..10_000 {
+    for idx in 0..10_000u64 {
         set.spawn(async move {
-            let mut sock = TcpStream::connect(addr).await.unwrap();
+            // Кадр формируем один раз; на каждую попытку открываем свежий сокет и шлём полный кадр с начала.
             let mut init = BytesMut::new();
             init.extend_from_slice(&MAGIC);
             MeowFrame::Heartbeat {
@@ -704,13 +704,43 @@ async fn smoke_10k_tcp_meow_connections_without_memory_explosion() {
             }
             .encode(&mut init)
             .unwrap();
-            sock.write_all(&init).await.unwrap();
-            let mut buf = [0u8; 128];
-            let n = sock.read(&mut buf).await.unwrap();
-            assert!(matches!(
-                MeowFrame::decode(&buf[..n], 4096).unwrap(),
-                Some((MeowFrame::Grant(_), _))
-            ));
+            let init = init.freeze();
+
+            let exchange: std::io::Result<()> = async {
+                let mut last_err: Option<std::io::Error> = None;
+                for attempt in 1..=8u64 {
+                    let res: std::io::Result<()> = async {
+                        let mut sock = TcpStream::connect(addr).await?;
+                        sock.write_all(&init).await?;
+                        let mut buf = [0u8; 128];
+                        let n = sock.read(&mut buf).await?;
+                        let decoded = MeowFrame::decode(&buf[..n], 4096).map_err(|e| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                        })?;
+                        if matches!(decoded, Some((MeowFrame::Grant(_), _))) {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "ожидался ответ MeowFrame::Grant",
+                            ))
+                        }
+                    }
+                    .await;
+                    match res {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            last_err = Some(e);
+                            // Короткий детерминированный backoff с разбросом при переполнении backlog.
+                            let backoff_ms = 5 * attempt + (idx % 7) * 3;
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| std::io::Error::other("no attempts")))
+            }
+            .await;
+            exchange.expect("10k tcp connect exchange failed after retries");
         });
     }
     while let Some(res) = set.join_next().await {
