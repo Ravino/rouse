@@ -60,12 +60,16 @@ fn sample_snapshot(generation: u64, extra_stream: Option<&str>) -> RuntimeSnapsh
         streams.insert(
             name.to_owned(),
             StreamRoute {
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "default".to_owned(),
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
                 pools: pools.clone(),
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             },
         );
     }
@@ -387,7 +391,7 @@ async fn post_batch(
     client
         .post(format!("http://{addr}/v1/batches"))
         .header("x-rouse-table", stream)
-        .header("x-rouse-format", "raw")
+        .header("x-rouse-format", "native")
         .body(b"live-e2e".as_slice())
         .send()
         .await

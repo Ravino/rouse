@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use rouse_core::{
     BundleHash, Generation, ManifestError, RouteError, RuntimeSnapshot, SchemaDefinition, SchemaId,
-    SchemaSnapshot, SnapshotError, SnapshotStore, StreamRoute, TransformSpec,
+    SchemaSnapshot, SnapshotError, SnapshotStore, StorageBackend, StreamRoute, TransformSpec,
 };
 use rouse_store::Durability;
 
@@ -234,6 +234,162 @@ pub struct AgentConfig {
     /// [`rouse_telemetry::OtelConfigError::FeatureDisabled`].
     #[serde(default)]
     pub otel: Option<rouse_telemetry::OtelConfig>,
+    /// Параметры post-WAL склейки батчей в `DeliveryLoop` (**startup-only**, включена по умолчанию).
+    #[serde(default)]
+    pub batching: BatchingConfig,
+    /// Лимиты RAM in-memory Outbox для маршрутов с `storage = "memory"` (**startup-only**).
+    #[serde(default)]
+    pub memory_store: MemoryStoreConfig,
+    /// Именованные профили Schema Registry (переиспользуются push и Kafka, **startup-only**).
+    #[serde(default)]
+    pub schema_registries: BTreeMap<String, KafkaSchemaRegistryConfigDto>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_batch_max_rows() -> usize {
+    100_000
+}
+
+const fn default_batch_max_bytes() -> u64 {
+    33_554_432
+}
+
+const fn default_batch_max_wait_ms() -> u64 {
+    50
+}
+
+const fn default_batch_max_buffered_bytes() -> u64 {
+    268_435_456
+}
+
+const fn default_batch_max_open_groups() -> usize {
+    128
+}
+
+const fn default_memory_max_bytes() -> u64 {
+    536_870_912
+}
+
+const fn default_memory_max_entries() -> usize {
+    262_144
+}
+
+/// Глобальные параметры post-WAL coalescer'а в `DeliveryLoop` (одинаковые для disk и memory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchingConfig {
+    /// Включает склейку ArrowIpc кадров перед INSERT (`false` — прежний режим 1 кадр = 1 INSERT).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Порог числа строк в одной склеенной группе (`> 0`).
+    #[serde(default = "default_batch_max_rows")]
+    pub max_rows: usize,
+    /// Порог суммарного размера входных Arrow IPC кадров группы в байтах (`> 0`).
+    #[serde(default = "default_batch_max_bytes")]
+    pub max_bytes: u64,
+    /// Максимальное время ожидания кадра в открытой группе в миллисекундах (`> 0`).
+    #[serde(default = "default_batch_max_wait_ms")]
+    pub max_wait_ms: u64,
+    /// Общий потолок байт открытых групп на один `DeliveryLoop` (`>= max_bytes`).
+    #[serde(default = "default_batch_max_buffered_bytes")]
+    pub max_buffered_bytes: u64,
+    /// Максимальное число одновременно открытых групп (`> 0`).
+    #[serde(default = "default_batch_max_open_groups")]
+    pub max_open_groups: usize,
+}
+
+impl Default for BatchingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            max_rows: default_batch_max_rows(),
+            max_bytes: default_batch_max_bytes(),
+            max_wait_ms: default_batch_max_wait_ms(),
+            max_buffered_bytes: default_batch_max_buffered_bytes(),
+            max_open_groups: default_batch_max_open_groups(),
+        }
+    }
+}
+
+impl BatchingConfig {
+    /// Проверяет положительность порогов и согласованность буферных лимитов.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_rows == 0 {
+            return Err(ConfigError::Parse(
+                "batching.max_rows должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_bytes == 0 {
+            return Err(ConfigError::Parse(
+                "batching.max_bytes должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_wait_ms == 0 {
+            return Err(ConfigError::Parse(
+                "batching.max_wait_ms должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_buffered_bytes < self.max_bytes {
+            return Err(ConfigError::Parse(
+                "batching.max_buffered_bytes должен быть >= batching.max_bytes".to_owned(),
+            ));
+        }
+        if self.max_open_groups == 0 {
+            return Err(ConfigError::Parse(
+                "batching.max_open_groups должен быть > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Лимиты оперативной памяти для `InMemoryOutbox` (маршруты `storage = "memory"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStoreConfig {
+    /// Максимальный суммарный объём незавершённых данных в RAM (`> 0`, `0` не означает бесконечность).
+    #[serde(default = "default_memory_max_bytes")]
+    pub max_bytes: u64,
+    /// Максимальное число незавершённых записей в RAM (`> 0`).
+    #[serde(default = "default_memory_max_entries")]
+    pub max_entries: usize,
+}
+
+impl Default for MemoryStoreConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_memory_max_bytes(),
+            max_entries: default_memory_max_entries(),
+        }
+    }
+}
+
+impl MemoryStoreConfig {
+    /// Проверяет, что оба глобальных лимита строго положительны.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_bytes == 0 {
+            return Err(ConfigError::Parse(
+                "memory_store.max_bytes должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_entries == 0 {
+            return Err(ConfigError::Parse(
+                "memory_store.max_entries должен быть > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Опциональный override формата сообщений однородного Kafka-топика.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KafkaPullFormatConfig {
+    /// Сообщение — Arrow IPC `RecordBatch`/stream.
+    ArrowIpc,
+    /// Сообщение — текстовые строки (CSV без кавычек).
+    RawLines,
 }
 
 /// Секция `[p2p]` локального конфига агента.
@@ -844,6 +1000,12 @@ pub struct KafkaPullEntryConfig {
     /// Подключение к Schema Registry (startup-only; при отсутствии поведение не меняется).
     #[serde(default)]
     pub schema_registry: Option<KafkaSchemaRegistryConfigDto>,
+    /// Опциональный override формата записей топика (`arrow_ipc` или `raw_lines`, default `None`).
+    #[serde(default)]
+    pub record_format: Option<KafkaPullFormatConfig>,
+    /// Опциональный явный список колонок для `record_format` (проекция/позиционный порядок).
+    #[serde(default)]
+    pub record_columns: Option<Vec<String>>,
 }
 
 /// Режим разбора Confluent wire framing в конфигурации агента.
@@ -985,7 +1147,7 @@ impl std::fmt::Debug for KafkaSchemaRegistryConfigDto {
     }
 }
 
-#[cfg(feature = "kafka")]
+#[cfg(all(feature = "arrow", feature = "schemas"))]
 impl KafkaSchemaRegistryConfigDto {
     /// Преобразует DTO в runtime-конфигурацию, проверив лимиты и безопасность URL.
     pub fn to_runtime(&self) -> Result<crate::KafkaSchemaRegistryConfig, ConfigError> {
@@ -1191,7 +1353,7 @@ impl KafkaPullEntryConfig {
                 stream = self.stream
             )));
         }
-        #[cfg(feature = "kafka")]
+        #[cfg(all(feature = "arrow", feature = "schemas"))]
         if let Some(registry) = &self.schema_registry {
             registry.to_runtime().map_err(|err| {
                 ConfigError::Parse(format!(
@@ -1199,6 +1361,23 @@ impl KafkaPullEntryConfig {
                     stream = self.stream
                 ))
             })?;
+        }
+        if let Some(cols) = &self.record_columns {
+            if cols.is_empty() {
+                return Err(ConfigError::Parse(format!(
+                    "kafka_pull[{stream}].record_columns не должен быть пустым списком",
+                    stream = self.stream
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for col in cols {
+                if col.trim().is_empty() || !seen.insert(col.as_str()) {
+                    return Err(ConfigError::Parse(format!(
+                        "kafka_pull[{stream}].record_columns: имена колонок должны быть непустыми и без дублей",
+                        stream = self.stream
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1217,6 +1396,10 @@ struct StartupConfig {
     kafka_pull: Vec<KafkaPullEntryConfig>,
     p2p: Option<P2pSectionConfig>,
     otel: Option<rouse_telemetry::OtelConfig>,
+    batching: BatchingConfig,
+    memory_store: MemoryStoreConfig,
+    schema_registries: BTreeMap<String, KafkaSchemaRegistryConfigDto>,
+    route_storage: BTreeMap<String, StorageBackend>,
 }
 
 impl From<&AgentConfig> for StartupConfig {
@@ -1230,6 +1413,14 @@ impl From<&AgentConfig> for StartupConfig {
             kafka_pull: config.kafka_pull.clone(),
             p2p: config.p2p.clone(),
             otel: config.otel.clone(),
+            batching: config.batching.clone(),
+            memory_store: config.memory_store.clone(),
+            schema_registries: config.schema_registries.clone(),
+            route_storage: config
+                .routes
+                .iter()
+                .map(|(stream, route)| (stream.clone(), route.storage))
+                .collect(),
         }
     }
 }
@@ -1285,6 +1476,32 @@ impl StartupConfig {
         if self.otel != next.otel {
             return Err(ConfigError::StartupOnlyChanged { field: "otel" });
         }
+        if self.batching != next.batching {
+            return Err(ConfigError::StartupOnlyChanged { field: "batching" });
+        }
+        if self.memory_store != next.memory_store {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "memory_store",
+            });
+        }
+        if self.schema_registries != next.schema_registries {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "schema_registries",
+            });
+        }
+        for (stream, old_storage) in &self.route_storage {
+            if next
+                .route_storage
+                .get(stream)
+                .is_some_and(|new_storage| new_storage != old_storage)
+            {
+                // `field` имеет тип `&'static str`, поэтому имя потока передаётся в общем поле группы.
+                let _ = stream;
+                return Err(ConfigError::StartupOnlyChanged {
+                    field: "routes.storage",
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -1304,8 +1521,81 @@ fn default_max_outbox_bytes() -> u64 {
 }
 
 impl AgentConfig {
+    /// Проверяет секции `batching`, `memory_store`, `schema_registries`, ссылки `push_schema`
+    /// и поля `kafka_pull` до компиляции/применения конфигурации.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.batching.validate()?;
+        self.memory_store.validate()?;
+        for (name, dto) in &self.schema_registries {
+            if name.trim().is_empty() {
+                return Err(ConfigError::Parse(
+                    "имя профиля в schema_registries не должно быть пустым".to_owned(),
+                ));
+            }
+            #[cfg(all(feature = "arrow", feature = "schemas"))]
+            dto.to_runtime()
+                .map_err(|err| ConfigError::Parse(format!("schema_registries.{name}: {err}")))?;
+            #[cfg(not(all(feature = "arrow", feature = "schemas")))]
+            let _ = dto;
+        }
+        for (stream, route) in &self.routes {
+            if let Some(ov) = &route.batching {
+                for (field, value) in [
+                    ("max_rows", ov.max_rows),
+                    ("max_bytes", ov.max_bytes),
+                    ("max_wait_ms", ov.max_wait_ms),
+                ] {
+                    if value == Some(0) {
+                        return Err(ConfigError::Parse(format!(
+                            "routes.{stream}.batching.{field} должен быть > 0 (или не задан)"
+                        )));
+                    }
+                }
+                if ov.max_bytes.unwrap_or(self.batching.max_bytes)
+                    > self.batching.max_buffered_bytes
+                {
+                    return Err(ConfigError::Parse(format!(
+                        "routes.{stream}.batching.max_bytes не должен превышать batching.max_buffered_bytes"
+                    )));
+                }
+            }
+            if let Some(ps) = &route.push_schema {
+                for (field, value) in [
+                    ("registry", ps.registry.as_deref()),
+                    ("subject", ps.subject.as_deref()),
+                    ("raw_source_path", ps.raw_source_path.as_deref()),
+                ] {
+                    if value.is_some_and(|v| v.trim().is_empty()) {
+                        return Err(ConfigError::Parse(format!(
+                            "routes.{stream}.push_schema.{field} не должен быть пустым"
+                        )));
+                    }
+                }
+                if let Some(registry) = &ps.registry
+                    && !self.schema_registries.contains_key(registry)
+                {
+                    return Err(ConfigError::Parse(format!(
+                        "routes.{stream}.push_schema.registry ссылается на неизвестный профиль {registry:?}"
+                    )));
+                }
+                if !route.schema_validation {
+                    // Без URL/endpoint: реестр профиля идентифицируется только именем маршрута.
+                    tracing::warn!(
+                        stream = %stream,
+                        "задан push_schema при schema_validation=false: проверка схемой и нормализация отключены, push_schema не применяется до schema_validation = true"
+                    );
+                }
+            }
+        }
+        for entry in &self.kafka_pull {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
     /// Компилирует локальный конфиг в неизменяемый [`RuntimeSnapshot`] с BLAKE3-хешем.
     pub fn compile(mut self, created_at_unix_ms: u64) -> Result<RuntimeSnapshot, ConfigError> {
+        self.validate()?;
         let generation = Generation(self.generation);
         for route in self.routes.values_mut() {
             for pool in route.pools.values_mut() {
@@ -1378,6 +1668,7 @@ impl LocalConfigSource {
             startup.check_unchanged(&StartupConfig::from(&parsed))?;
         }
         parsed.ingress.validate(parsed.listen_http)?;
+        parsed.validate()?;
         Ok(parsed)
     }
 
@@ -1644,6 +1935,9 @@ weight = 10
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            batching: BatchingConfig::default(),
+            memory_store: MemoryStoreConfig::default(),
+            schema_registries: BTreeMap::new(),
         })
         .unwrap();
         let parsed_yaml = src.parse_and_compile(&yaml, ConfigFormat::Yaml).unwrap();
@@ -2145,6 +2439,9 @@ otel:
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            batching: BatchingConfig::default(),
+            memory_store: MemoryStoreConfig::default(),
+            schema_registries: BTreeMap::new(),
         })
         .unwrap();
         let from_yaml = src
@@ -2181,5 +2478,71 @@ otel:
                 other => panic!("ожидался ConfigError::Parse, получено {other:?}"),
             }
         }
+    }
+    #[test]
+    fn new_sections_deserialize_with_defaults_and_validate() {
+        let yaml = valid_toml(1);
+        let parsed: AgentConfig = toml::from_str(&yaml).unwrap();
+        assert!(parsed.batching.enabled);
+        assert_eq!(parsed.batching.max_rows, 100_000);
+        assert_eq!(parsed.batching.max_bytes, 33_554_432);
+        assert_eq!(parsed.batching.max_wait_ms, 50);
+        assert_eq!(parsed.batching.max_buffered_bytes, 268_435_456);
+        assert_eq!(parsed.batching.max_open_groups, 128);
+        assert_eq!(parsed.memory_store.max_bytes, 536_870_912);
+        assert_eq!(parsed.memory_store.max_entries, 262_144);
+        assert!(parsed.schema_registries.is_empty());
+        parsed.validate().unwrap();
+
+        let bad = format!("{yaml}\n[batching]\nmax_buffered_bytes = 1024\nmax_bytes = 2048\n");
+        let cfg: AgentConfig = toml::from_str(&bad).unwrap();
+        assert!(cfg.validate().is_err());
+        let bad_mem = format!("{yaml}\n[memory_store]\nmax_bytes = 0\n");
+        let cfg: AgentConfig = toml::from_str(&bad_mem).unwrap();
+        assert!(cfg.validate().is_err());
+        let disabled_valid = format!("{yaml}\n[batching]\nenabled = false\n");
+        let cfg: AgentConfig = toml::from_str(&disabled_valid).unwrap();
+        assert!(!cfg.batching.enabled);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn new_startup_only_fields_rejected_on_reload_and_push_schema_reloadable() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        src.apply_text(&valid_toml(1), ConfigFormat::Toml).unwrap();
+
+        for extra in [
+            "[batching]\nmax_rows = 500",
+            "[memory_store]\nmax_entries = 1024",
+            "[routes.\"db.events\"]\nstorage = \"memory\"",
+        ] {
+            let text = format!("{}\n{extra}\n", valid_toml(2));
+            // `[routes."db.events"]` уже существует в TOML — заменяем вставкой поля внутрь секции.
+            let text = if extra.starts_with("[routes.") {
+                valid_toml(2).replace(
+                    "[routes.\"db.events\"]",
+                    "[routes.\"db.events\"]\nstorage = \"memory\"",
+                )
+            } else {
+                text
+            };
+            assert!(
+                matches!(
+                    src.apply_text(&text, ConfigFormat::Toml),
+                    Err(ConfigError::StartupOnlyChanged { .. })
+                ),
+                "ожидался StartupOnlyChanged для {extra}"
+            );
+        }
+
+        let push_schema_cfg = valid_toml(2).replace(
+            "default_pool = \"default\"",
+            "default_pool = \"default\"\npush_schema = { subject = \"db.events-value\" }",
+        );
+        let snap = src
+            .apply_text(&push_schema_cfg, ConfigFormat::Toml)
+            .unwrap();
+        assert!(snap.routes.streams["db.events"].push_schema.is_some());
     }
 }

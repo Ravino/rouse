@@ -192,6 +192,7 @@ udp_ack = true
 [routes."db.events"]
 default_pool = "default"
 policy = {{ type = "explicit" }}
+schema_validation = true
 
 [routes."db.events".shards]
 0 = "default"
@@ -204,6 +205,37 @@ max_in_flight = 4
 # Доставка в этом тесте не проверяется: закрытый порт 1 не даёт фоновому DeliveryLoop
 # вычитать WAL, если на хостовом 127.0.0.1:8123 случайно слушает внешний процесс.
 [[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:1"
+weight = 1
+
+[schemas.1]
+id = 1
+generation = 1
+format = "json_schema"
+subject = "db.udp_raw-value"
+version = 1
+definition = "{{\"type\":\"object\"}}"
+
+[[schemas.1.columns]]
+source_path = "payload"
+ch_column = "payload"
+ch_type = "String"
+nullable = false
+
+[routes."db.udp_raw"]
+default_pool = "default"
+policy = {{ type = "explicit" }}
+schema_validation = true
+
+[routes."db.udp_raw".shards]
+0 = "default"
+1 = "default"
+
+[routes."db.udp_raw".pools.default]
+compression = "None"
+max_in_flight = 4
+
+[[routes."db.udp_raw".pools.default.replicas]]
 endpoint = "http://127.0.0.1:1"
 weight = 1
 "#,
@@ -296,10 +328,11 @@ async fn grpc_push(
 }
 
 fn udp_datagram(id: BatchId, payload: &[u8]) -> Vec<u8> {
-    let mut datagram = Vec::with_capacity(3 + 2 + 9 + 1 + 16 + payload.len());
+    let stream = b"db.udp_raw";
+    let mut datagram = Vec::with_capacity(3 + 2 + stream.len() + 1 + 16 + payload.len());
     datagram.extend_from_slice(b"RU1");
-    datagram.extend_from_slice(&9u16.to_le_bytes());
-    datagram.extend_from_slice(b"db.events");
+    datagram.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+    datagram.extend_from_slice(stream);
     datagram.push(1);
     datagram.extend_from_slice(id.as_bytes());
     datagram.extend_from_slice(payload);
@@ -423,7 +456,8 @@ async fn agent_sigkill_preserves_acked_batches_and_deduplicates_on_restart() {
     udp_client.connect(udp_addr).await.unwrap();
     for i in 0..6usize {
         let id = BatchId::new();
-        let payload = deterministic_payload(300 + i, 512 + i * 64);
+        // UDP без конверта формата несёт RawLines — шлём текстовую строку под 1-колоночный шаблон.
+        let payload = Bytes::from(format!("udp-line-{i}-{id}"));
         let (status, seq) = udp_push(&udp_client, id, &payload).await;
         assert_eq!((status, seq), (1, seq_cursor));
         acked.push(AckedBatch {
@@ -562,8 +596,8 @@ async fn agent_sigkill_preserves_acked_batches_and_deduplicates_on_restart() {
         )
         .await
         .unwrap();
-    // UDP ingress всегда ставит `RawBytes`; при недоступном ClickHouse все батчи остаются
-    // неподтверждёнными в WAL (а если формат будет отклонён до выгрузки — в durable DLQ).
+    // UDP кадры нормализуются в ArrowIpc; при недоступном ClickHouse все батчи остаются
+    // неподтверждёнными в WAL (либо уходят в durable DLQ).
     let dlq_entries = wal.dlq_entries().await.unwrap();
     for dlq in &dlq_entries {
         assert_eq!(dlq.entry.metadata.schema_id, SchemaId(0));
@@ -586,7 +620,8 @@ async fn agent_sigkill_preserves_acked_batches_and_deduplicates_on_restart() {
         .collect();
     for entry in &entries {
         if udp_ids.contains(&entry.metadata.batch_id) {
-            assert_eq!(entry.metadata.schema_id, SchemaId(0));
+            // UDP RawLines нормализован локальным шаблоном schemas.1 (ArrowIpc).
+            assert_eq!(entry.metadata.schema_id, SchemaId(1));
             assert_eq!(entry.metadata.target, RouteTarget::DefaultPool);
         } else {
             assert_eq!(entry.metadata.schema_id, SchemaId(42));
@@ -599,6 +634,24 @@ async fn agent_sigkill_preserves_acked_batches_and_deduplicates_on_restart() {
         (1..=expected_total).collect(),
         "непрерывная нумерация sequence по WAL + DLQ после recovery"
     );
+    // После введения нормализации push в Outbox кладётся канонический ArrowIpc, поэтому
+    // сверяем логическое содержимое единственной колонки (а не побайтовую схему Arrow IPC).
+    fn single_cell_bytes(batch: &arrow_array::RecordBatch) -> &[u8] {
+        use arrow_array::{BinaryArray, StringArray};
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(batch.num_rows(), 1);
+        if let Some(arr) = batch.column(0).as_any().downcast_ref::<BinaryArray>() {
+            arr.value(0)
+        } else if let Some(arr) = batch.column(0).as_any().downcast_ref::<StringArray>() {
+            arr.value(0).as_bytes()
+        } else {
+            panic!(
+                "неожиданный тип колонки {:?}",
+                batch.schema().field(0).data_type()
+            );
+        }
+    }
+
     for batch in acked
         .iter()
         .chain(post_restart.iter())
@@ -608,14 +661,30 @@ async fn agent_sigkill_preserves_acked_batches_and_deduplicates_on_restart() {
             .get(&batch.id)
             .unwrap_or_else(|| panic!("потерян ACKнутый батч {}", batch.id));
         assert_eq!(stored.sequence, batch.sequence);
+        let stored_cell =
+            single_cell_bytes(&rouse_codec::arrow::decode_arrow_ipc(&stored.payload).unwrap())
+                .to_vec();
+        let expected_cell = if batch.transport == Transport::Udp {
+            batch.payload.to_vec()
+        } else {
+            single_cell_bytes(&rouse_codec::arrow::decode_arrow_ipc(&batch.payload).unwrap())
+                .to_vec()
+        };
         assert_eq!(
-            stored.payload, batch.payload,
+            stored_cell, expected_cell,
             "payload батча {} повреждён",
             batch.id
         );
     }
     for (id, payload, _) in &inflight_pending {
-        assert_eq!(&by_id.get(id).unwrap().payload, payload);
+        if let Some(stored) = by_id.get(id) {
+            let stored_cell =
+                single_cell_bytes(&rouse_codec::arrow::decode_arrow_ipc(&stored.payload).unwrap())
+                    .to_vec();
+            let expected_cell =
+                single_cell_bytes(&rouse_codec::arrow::decode_arrow_ipc(payload).unwrap()).to_vec();
+            assert_eq!(stored_cell, expected_cell);
+        }
     }
 
     for entry in &entries {

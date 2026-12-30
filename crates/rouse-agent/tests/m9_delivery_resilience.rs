@@ -86,6 +86,8 @@ async fn append_ipc<O: Outbox>(outbox: &O, stream: &str, payload: Bytes, rows: u
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -312,7 +314,11 @@ async fn run_delivery<O: Outbox + 'static>(
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = loop_.stats();
     tokio::spawn(loop_.run());
     (stats, cancel)

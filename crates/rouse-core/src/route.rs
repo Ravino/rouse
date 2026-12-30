@@ -98,10 +98,149 @@ pub struct StreamRoute {
     /// опускается для обратной совместимости canonical JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_pending_batches: Option<usize>,
+    /// Бэкенд Outbox для потока (`disk` по умолчанию или `memory`, **startup-only**).
+    ///
+    /// `Disk` опускается при сериализации для сохранения canonical JSON и `bundle_hash`.
+    #[serde(default, skip_serializing_if = "StorageBackend::is_disk")]
+    pub storage: StorageBackend,
+    /// Опциональные настройки нормализации push-схем и SR для потока (reloadable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_schema: Option<PushSchemaRouteConfig>,
+    /// Проверка схемой и нормализация push в `ArrowIpc` (`false` по умолчанию — сырой passthrough).
+    ///
+    /// `false` опускается при сериализации, сохраняя canonical JSON и `bundle_hash`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub schema_validation: bool,
+    /// Переопределения порогов post-WAL склейки для этого маршрута (reloadable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batching: Option<RouteBatchingOverride>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Переопределения порогов post-WAL склейки для одного маршрута (reloadable).
+/// `None` у поля означает «взять значение из глобального `[batching]`».
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RouteBatchingOverride {
+    /// `Some(false)` отключает склейку только для этого маршрута (`Direct` одиночная доставка).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Порог числа строк группы (`Some(v)` с `v > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u64>,
+    /// Порог суммарного размера входных кадров группы в байтах (`Some(v)` с `v > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Максимальное время ожидания кадра в группе в миллисекундах (`Some(v)` с `v > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_ms: Option<u64>,
+}
+
+impl RouteBatchingOverride {
+    fn validate(&self, stream: &str) -> Result<(), RouteError> {
+        for (field, value) in [
+            ("batching.max_rows", self.max_rows),
+            ("batching.max_bytes", self.max_bytes),
+            ("batching.max_wait_ms", self.max_wait_ms),
+        ] {
+            if value == Some(0) {
+                return Err(RouteError::InvalidField {
+                    stream: stream.to_owned(),
+                    field,
+                    reason: "должно быть > 0 (или не задано)",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Бэкенд локального Outbox, в который пишутся батчи маршрута.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    /// Дисковый `WalOutbox` (поведение по умолчанию).
+    #[default]
+    Disk,
+    /// В памяти `InMemoryOutbox` (`Durability::Relaxed`, ограниченные лимиты RAM).
+    Memory,
+}
+
+impl StorageBackend {
+    /// Возвращает `true`, если выбран дисковый бэкенд (используется `skip_serializing_if`).
+    pub fn is_disk(&self) -> bool {
+        matches!(self, Self::Disk)
+    }
+}
+
+/// Режим Confluent wire framing для push-запросов маршрута.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushWireFormat {
+    /// Сырой формат без Confluent-заголовка.
+    Off,
+    /// Автоопределение `0x00 + u32 BE` с fallback на сырой формат.
+    Auto,
+    /// Обязательный Confluent-заголовок в каждом теле.
+    Required,
+}
+
+/// Настройки схемы и маппинга для нормализации push-запросов маршрута.
+///
+/// Все поля опциональны и не сериализуются при `None`, сохраняя canonical JSON старых бандлов.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PushSchemaRouteConfig {
+    /// Имя профиля из `AgentConfig.schema_registries`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    /// Явный ID локальной схемы-шаблона маппинга колонок из `schemas` снапшота.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_schema_id: Option<u64>,
+    /// ID схемы по умолчанию при отсутствии `X-Rouse-Schema-Id` и Confluent-заголовка.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_schema_id: Option<u64>,
+    /// Переопределение режима Confluent wire framing для маршрута.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_format: Option<PushWireFormat>,
+    /// Явный subject для поиска шаблона маппинга колонок.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Исходное поле (`ch_column` или `source_path`) для одноколоночного `raw` формата.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_source_path: Option<String>,
+}
+
+impl PushSchemaRouteConfig {
+    fn validate(&self, stream: &str) -> Result<(), RouteError> {
+        for (field, value) in [
+            ("registry", self.registry.as_deref()),
+            ("subject", self.subject.as_deref()),
+            ("raw_source_path", self.raw_source_path.as_deref()),
+        ] {
+            if let Some(value) = value
+                && value.trim().is_empty()
+            {
+                return Err(RouteError::InvalidField {
+                    stream: stream.to_owned(),
+                    field,
+                    reason: "строка не должна быть пустой или состоять из пробелов",
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StreamRoute {
     fn validate(&self, name: &str) -> Result<(), RouteError> {
+        if let Some(push_schema) = &self.push_schema {
+            push_schema.validate(name)?;
+        }
+        if let Some(batching) = &self.batching {
+            batching.validate(name)?;
+        }
         if !self.pools.contains_key(&self.default_pool) {
             return Err(RouteError::UnknownPool {
                 stream: name.to_owned(),
@@ -807,12 +946,16 @@ mod tests {
         streams.insert(
             "db.events".to_owned(),
             StreamRoute {
+                storage: crate::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "default".to_owned(),
                 policy: ShardPolicy::Explicit,
                 shards,
                 pools,
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             },
         );
         RouteSnapshot {
@@ -1410,5 +1553,170 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
         assert_eq!(positive, snap);
         assert_ne!(hash_of(positive), legacy_hash);
+    }
+
+    #[test]
+    fn storage_and_push_schema_keep_legacy_canonical_json_and_hash() {
+        let mut snap = sample_route();
+        let legacy_json = serde_json::to_string(&snap).unwrap();
+        assert!(!legacy_json.contains("storage"));
+        assert!(!legacy_json.contains("push_schema"));
+
+        let mut from_legacy: RouteSnapshot = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(from_legacy, snap);
+        assert_eq!(
+            from_legacy.streams["db.events"].storage,
+            StorageBackend::Disk
+        );
+        assert_eq!(from_legacy.streams["db.events"].push_schema, None);
+
+        let hash_of = |routes: RouteSnapshot| {
+            crate::RuntimeSnapshot {
+                generation: routes.generation,
+                bundle_hash: crate::BundleHash::ZERO,
+                routes,
+                schemas: crate::SchemaSnapshot {
+                    generation: Generation::INITIAL,
+                    schemas: BTreeMap::new(),
+                },
+                transforms: Vec::new(),
+                created_at_unix_ms: 1_800_000_000_000,
+            }
+            .compute_bundle_hash()
+            .unwrap()
+        };
+        let legacy_hash = hash_of(snap.clone());
+        assert_eq!(hash_of(from_legacy.clone()), legacy_hash);
+
+        // Явные дефолтные значения не меняют сериализованное представление.
+        from_legacy.streams.get_mut("db.events").unwrap().storage = StorageBackend::Disk;
+        from_legacy
+            .streams
+            .get_mut("db.events")
+            .unwrap()
+            .push_schema = None;
+        assert_eq!(serde_json::to_string(&from_legacy).unwrap(), legacy_json);
+
+        let route = snap.streams.get_mut("db.events").unwrap();
+        route.storage = StorageBackend::Memory;
+        route.push_schema = Some(PushSchemaRouteConfig {
+            registry: Some("main".to_owned()),
+            subject: Some("db.events-value".to_owned()),
+            ..PushSchemaRouteConfig::default()
+        });
+        snap.validate().unwrap();
+        let non_default_json = serde_json::to_string(&snap).unwrap();
+        assert!(non_default_json.contains("\"storage\":\"memory\""));
+        assert!(non_default_json.contains("\"push_schema\""));
+        assert_ne!(hash_of(snap.clone()), legacy_hash);
+
+        // Пустые строки в push_schema отклоняются валидацией маршрута.
+        snap.streams.get_mut("db.events").unwrap().push_schema = Some(PushSchemaRouteConfig {
+            subject: Some("   ".to_owned()),
+            ..PushSchemaRouteConfig::default()
+        });
+        assert!(matches!(
+            snap.validate(),
+            Err(RouteError::InvalidField { .. })
+        ));
+    }
+
+    #[test]
+    fn batching_override_and_schema_validation_keep_legacy_json_hash_and_validate_positive() {
+        let mut snap = sample_route();
+        let legacy_json = serde_json::to_string(&snap).unwrap();
+        assert!(!legacy_json.contains("batching"));
+        assert!(!legacy_json.contains("schema_validation"));
+
+        let from_legacy: RouteSnapshot = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(from_legacy, snap);
+        let route_ref = &from_legacy.streams["db.events"];
+        assert!(!route_ref.schema_validation);
+        assert_eq!(route_ref.batching, None);
+
+        let hash_of = |routes: RouteSnapshot| {
+            crate::RuntimeSnapshot {
+                generation: routes.generation,
+                bundle_hash: crate::BundleHash::ZERO,
+                routes,
+                schemas: crate::SchemaSnapshot {
+                    generation: Generation::INITIAL,
+                    schemas: BTreeMap::new(),
+                },
+                transforms: Vec::new(),
+                created_at_unix_ms: 1_800_000_000_000,
+            }
+            .compute_bundle_hash()
+            .unwrap()
+        };
+        let legacy_hash = hash_of(snap.clone());
+        assert_eq!(hash_of(from_legacy), legacy_hash);
+
+        // Явные дефолты сериализуются байт-в-байт как прежний JSON.
+        let explicit_default = snap.streams.get_mut("db.events").unwrap();
+        explicit_default.schema_validation = false;
+        explicit_default.batching = None;
+        assert_eq!(serde_json::to_string(&snap).unwrap(), legacy_json);
+        assert_eq!(hash_of(snap.clone()), legacy_hash);
+
+        // Валидный override (`enabled = Some(false)` валидно; пороги только > 0).
+        {
+            let route = snap.streams.get_mut("db.events").unwrap();
+            route.batching = Some(RouteBatchingOverride {
+                enabled: Some(false),
+                max_rows: Some(500),
+                max_bytes: Some(1 << 20),
+                max_wait_ms: Some(25),
+            });
+        }
+        snap.validate().unwrap();
+        let custom_json = serde_json::to_string(&snap).unwrap();
+        assert!(custom_json.contains("\"batching\""));
+        assert!(custom_json.contains("\"enabled\":false"));
+        assert!(!custom_json.contains("schema_validation"));
+        assert_ne!(hash_of(snap.clone()), legacy_hash);
+        let roundtrip: RouteSnapshot = serde_json::from_str(&custom_json).unwrap();
+        assert_eq!(roundtrip, snap);
+
+        for field in ["max_rows", "max_bytes", "max_wait_ms"] {
+            let mut ov = RouteBatchingOverride {
+                enabled: Some(false),
+                ..RouteBatchingOverride::default()
+            };
+            match field {
+                "max_rows" => ov.max_rows = Some(0),
+                "max_bytes" => ov.max_bytes = Some(0),
+                "max_wait_ms" => ov.max_wait_ms = Some(0),
+                _ => unreachable!(),
+            }
+            snap.streams.get_mut("db.events").unwrap().batching = Some(ov);
+            assert!(
+                matches!(
+                    snap.validate(),
+                    Err(RouteError::InvalidField { field: f, .. }) if f == format!("batching.{field}")
+                ),
+                "нулевой порог {field} обязан отклоняться"
+            );
+        }
+
+        // `enabled = Some(false)` без порогов валиден и явно присутствует в JSON.
+        snap.streams.get_mut("db.events").unwrap().batching = Some(RouteBatchingOverride {
+            enabled: Some(false),
+            ..RouteBatchingOverride::default()
+        });
+        snap.validate().unwrap();
+        assert!(
+            serde_json::to_string(&snap)
+                .unwrap()
+                .contains("\"batching\":{\"enabled\":false}")
+        );
+
+        snap.streams.get_mut("db.events").unwrap().schema_validation = true;
+        assert!(
+            serde_json::to_string(&snap)
+                .unwrap()
+                .contains("\"schema_validation\":true")
+        );
+        snap.validate().unwrap();
     }
 }

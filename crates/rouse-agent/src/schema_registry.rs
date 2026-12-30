@@ -20,7 +20,7 @@ use crate::telemetry::{
     SchemaRegistryCache, SchemaRegistryOperation, SchemaRegistryResult, SchemaRegistryStats,
 };
 
-use super::config::KafkaSchemaRegistryConfig;
+use crate::sr_config::KafkaSchemaRegistryConfig;
 
 const DEFAULT_MAX_REFERENCE_DEPTH: usize = 8;
 const DEFAULT_MAX_REFERENCES: usize = 64;
@@ -1231,6 +1231,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    #[cfg(feature = "kafka")]
     use crate::telemetry::{KafkaMetrics, MetricsCollector, WireDecodeErrorReason};
 
     #[derive(Debug, Clone)]
@@ -1375,7 +1376,7 @@ mod tests {
         })
         .await;
         let mut cfg = test_config(&base);
-        cfg.basic_auth = Some(super::super::config::KafkaSchemaRegistryBasicAuth {
+        cfg.basic_auth = Some(crate::sr_config::KafkaSchemaRegistryBasicAuth {
             username: "user".into(),
             password: "s3-secret".into(),
         });
@@ -1387,7 +1388,7 @@ mod tests {
         server.abort();
 
         let mut remote = test_config("http://192.0.2.10:8081");
-        remote.basic_auth = Some(super::super::config::KafkaSchemaRegistryBasicAuth {
+        remote.basic_auth = Some(crate::sr_config::KafkaSchemaRegistryBasicAuth {
             username: "u".into(),
             password: "p".into(),
         });
@@ -1771,6 +1772,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(feature = "kafka")]
     #[test]
     fn metrics_render_fixed_labels_and_custom_ca_is_validated() {
         let pull_stats = Arc::new(crate::KafkaPullStats::default());

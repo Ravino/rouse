@@ -1100,6 +1100,8 @@ async fn delivery_loop_auto_egress_edge_kill_restart_and_direct_fallback_live_ch
                 table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
+                columns: Vec::new(),
+                body_kind: rouse_store::BodyKind::default(),
             })
             .await
             .unwrap();
@@ -1144,7 +1146,11 @@ async fn delivery_loop_auto_egress_edge_kill_restart_and_direct_fallback_live_ch
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = loop_.stats();
     let loop_handle = tokio::spawn(loop_.run());
 

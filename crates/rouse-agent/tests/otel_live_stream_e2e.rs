@@ -63,12 +63,16 @@ fn test_snapshot(edge_url: &str) -> RuntimeSnapshot {
     streams.insert(
         "db.events".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: "default".to_owned(),
             policy: ShardPolicy::Explicit,
             shards,
             pools,
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         },
     );
     let mut snap = RuntimeSnapshot {
@@ -271,6 +275,9 @@ async fn live_routestream_agent_edge_process_full_trace_hierarchy() {
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
     let agent_cfg = AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: http_addr,
         outbox_dir: dir.path().join("wal"),

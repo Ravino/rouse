@@ -72,6 +72,8 @@ fn golden_entry() -> NewOutboxEntry {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     }
 }
 

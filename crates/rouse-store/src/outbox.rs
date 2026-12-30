@@ -28,6 +28,17 @@ pub struct TableQuota {
     pub max_pending_batches: Option<usize>,
 }
 
+/// Вид сырого тела кадра для доставки и склейки (не путать с `PayloadFormat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum BodyKind {
+    /// Стандартная интерпретация по `metadata.format` (ArrowIpc/Native/старый RawBytes/...).
+    #[default]
+    Standard = 0,
+    /// Кортежи ClickHouse `VALUES` (`(...),(...)`), payload хранится как `PayloadFormat::RawBytes`.
+    ValuesTuples = 1,
+}
+
 /// Параметры записи нового батча в Outbox.
 #[derive(Debug, Clone)]
 pub struct NewOutboxEntry {
@@ -35,6 +46,10 @@ pub struct NewOutboxEntry {
     pub metadata: BatchMetadata,
     /// Нормализованный колоночный payload (первоначально Arrow IPC).
     pub payload: Bytes,
+    /// Упорядоченный список колонок тела (`Vec::new()` — порядок колонок таблицы CH).
+    pub columns: Vec<String>,
+    /// Вид тела кадра для доставки и склейки.
+    pub body_kind: BodyKind,
     /// Требуемый режим долговечности.
     pub durability: Durability,
     /// Квоты потока на момент приёма (только для in-memory admission, в WAL не сериализуются).
@@ -66,6 +81,10 @@ pub struct OutboxEntry {
     pub payload: Bytes,
     /// Номер записи.
     pub sequence: u64,
+    /// Упорядоченный список колонок тела (`Vec::new()` — порядок колонок таблицы CH).
+    pub columns: Vec<String>,
+    /// Вид тела кадра для доставки и склейки.
+    pub body_kind: BodyKind,
     /// Восстановленный из WAL frame v2 trace-контекст (для кадров v1 — `None`).
     #[cfg(feature = "otel")]
     pub trace_context: Option<rouse_core::TraceContext>,
@@ -214,6 +233,33 @@ pub trait Outbox: Send + Sync {
         &self,
         batch_id: BatchId,
     ) -> impl Future<Output = Result<(), OutboxError>> + Send;
+
+    /// Пакетно подтверждает доставленные батчи. Семантика доставки та же, что у повторных
+    /// `mark_delivered`, но реализация Outbox может зафиксировать пачку атомарно одной записью
+    /// журнала и одним `fdatasync`.
+    /// Пустой список — мгновенный `Ok(())`.
+    fn mark_delivered_many(
+        &self,
+        batch_ids: &[BatchId],
+    ) -> impl Future<Output = Result<(), OutboxError>> + Send {
+        async move {
+            for &batch_id in batch_ids {
+                self.mark_delivered(batch_id).await?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Возвращает подтверждение уже известного батча по `batch_id`, если он присутствует в Outbox.
+    ///
+    /// Используется при обработке `OutboxError::DuplicateBatch` для идемпотентного ACK.
+    /// Реализация по умолчанию возвращает `None`.
+    fn lookup_batch(&self, batch_id: BatchId) -> impl Future<Output = Option<OutboxAck>> + Send {
+        async move {
+            let _ = batch_id;
+            None
+        }
+    }
 
     /// Переводит батч с постоянной ошибкой в durable DLQ и поднимает сигнал тревоги.
     fn mark_dlq(

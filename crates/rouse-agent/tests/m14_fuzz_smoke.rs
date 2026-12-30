@@ -126,7 +126,66 @@ async fn udp_envelope_fuzz_preserves_ingress_liveness() {
     drop(udp_socket);
     let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(SnapshotStore::default());
+    let mut initial_schemas = std::collections::BTreeMap::new();
+    initial_schemas.insert(
+        rouse_core::SchemaId(1),
+        rouse_core::SchemaDefinition {
+            id: rouse_core::SchemaId(1),
+            generation: Generation(1),
+            format: rouse_core::SchemaFormat::JsonSchema,
+            subject: "db.events-value".to_owned(),
+            version: 1,
+            definition: r#"{"type":"object"}"#.to_owned(),
+            columns: vec![rouse_core::ColumnMapping {
+                source_path: "payload".to_owned(),
+                ch_column: "payload".to_owned(),
+                ch_type: "String".to_owned(),
+                nullable: false,
+            }],
+        },
+    );
+    let store = Arc::new(SnapshotStore::new(rouse_core::RuntimeSnapshot {
+        generation: Generation(1),
+        bundle_hash: BundleHash::ZERO,
+        routes: rouse_core::RouteSnapshot {
+            generation: Generation(1),
+            streams: [(
+                "db.events".to_owned(),
+                rouse_core::StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
+                    default_pool: "default".to_owned(),
+                    policy: rouse_core::ShardPolicy::Explicit,
+                    shards: Default::default(),
+                    pools: [(
+                        "default".to_owned(),
+                        rouse_core::PoolConfig {
+                            replicas: vec![rouse_core::ReplicaConfig {
+                                endpoint: "http://127.0.0.1:1".to_owned(),
+                                weight: 1,
+                            }],
+                            compression: rouse_core::Compression::None,
+                            max_in_flight: 4,
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    max_outbox_bytes: None,
+                    max_pending_batches: None,
+                    schema_validation: true,
+                    batching: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+        schemas: rouse_core::SchemaSnapshot {
+            generation: Generation(1),
+            schemas: initial_schemas,
+        },
+        transforms: Vec::new(),
+        created_at_unix_ms: 0,
+    }));
     let wal = WalOutbox::open(WalConfig::new(dir.path(), 64 << 20))
         .await
         .unwrap();
@@ -135,6 +194,9 @@ async fn udp_envelope_fuzz_preserves_ingress_liveness() {
     let servers = IngressServers::start(
         http_listener,
         &AgentConfig {
+            batching: rouse_agent::BatchingConfig::default(),
+            memory_store: rouse_agent::MemoryStoreConfig::default(),
+            schema_registries: ::std::collections::BTreeMap::new(),
             generation: 1,
             listen_http: "127.0.0.1:0".parse().unwrap(),
             outbox_dir: dir.path().to_owned(),

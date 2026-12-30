@@ -78,12 +78,16 @@ fn test_snapshot() -> RuntimeSnapshot {
         },
     );
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "default".to_owned(),
         policy: ShardPolicy::Explicit,
         shards: BTreeMap::new(),
         pools,
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert("db.events".to_owned(), route);
@@ -203,6 +207,9 @@ impl Harness {
         .await
         .unwrap();
         let config = AgentConfig {
+            batching: rouse_agent::BatchingConfig::default(),
+            memory_store: rouse_agent::MemoryStoreConfig::default(),
+            schema_registries: ::std::collections::BTreeMap::new(),
             generation: 1,
             listen_http: http_addr,
             outbox_dir: dir.path().to_owned(),

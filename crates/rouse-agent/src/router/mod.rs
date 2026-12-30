@@ -431,6 +431,11 @@ impl Router {
         })
     }
 
+    /// Возвращает актуальный активный снапшот маршрутов и схем (`Arc` без блокировок).
+    pub fn snapshot(&self) -> std::sync::Arc<rouse_core::RuntimeSnapshot> {
+        self.store.load_full()
+    }
+
     /// Разрешает маршрут батча по закреплённому `pinned_route` из WAL или по снэпшоту
     /// исходного поколения (для legacy-записей без `pinned_route`).
     pub fn resolve_batch(
@@ -789,6 +794,8 @@ mod tests {
         pools: &[(&str, &str)],
     ) -> StreamRoute {
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: default_pool.to_owned(),
             policy: ShardPolicy::Explicit,
             shards: shards.iter().map(|(n, p)| (*n, (*p).to_owned())).collect(),
@@ -810,6 +817,8 @@ mod tests {
                 .collect(),
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         }
     }
 
@@ -1080,6 +1089,8 @@ mod tests {
         let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
             "db.t",
             StreamRoute {
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "p".into(),
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
@@ -1102,6 +1113,8 @@ mod tests {
                 )]),
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             },
         )])));
         let flaky = Arc::new(SwitchableEgress {
@@ -1245,6 +1258,8 @@ mod tests {
         }
         let count_weight_changes = |hysteresis: WeightHysteresis| async move {
             let route = StreamRoute {
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "p".into(),
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
@@ -1267,6 +1282,8 @@ mod tests {
                 )]),
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             };
             let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
                 "db.t", route,

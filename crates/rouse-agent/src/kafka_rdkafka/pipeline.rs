@@ -1,6 +1,9 @@
 //! Конвейер Kafka -> Arrow IPC -> WAL + ingest-DLQ -> ручной commit offset.
 
+mod memory_offsets;
+
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,36 +13,49 @@ use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use lru::LruCache;
-use rouse_codec::arrow::encode_arrow_ipc;
+use rouse_codec::arrow::{Schema, encode_arrow_ipc, field_ch_type};
+use rouse_codec::ch_type::CH_TYPE_METADATA_KEY;
 use rouse_codec::confluent::{
     CONFLUENT_HEADER_LEN, ConfluentWireError, parse_confluent_header,
     parse_protobuf_message_indexes,
 };
 use rouse_codec::{
-    AvroCompiledSchema, CodecError, Decoder, JsonCompiledSchema, ProtobufCompiledSchema,
-    compile_registry_proto, resolve_registry_message_name,
+    AvroCompiledSchema, Decoder, JsonCompiledSchema, ProtobufCompiledSchema,
+    compile_registry_proto, decode_raw_lines_arrow, resolve_registry_message_name,
 };
 use rouse_core::{
     BatchId, BatchMetadata, BundleHash, Compression, Generation, PayloadFormat, RouteTarget,
-    RuntimeSnapshot, SchemaDefinition, SchemaFormat, SchemaId, SnapshotStore,
+    RuntimeSnapshot, SchemaDefinition, SchemaFormat, SchemaId, SnapshotStore, StorageBackend,
 };
-use rouse_store::{DlqReason, Durability, NewOutboxEntry, Outbox, WalOutbox};
+use rouse_store::{DlqReason, Durability, InMemoryOutbox, NewOutboxEntry, Outbox, WalOutbox};
 use rouse_telemetry::OtelSpan;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::IngressConfig;
-use crate::ingress::{IngestError, IngressCore, IngressMetrics, parse_route_target};
+use crate::config::{IngressConfig, KafkaPullFormatConfig};
+use crate::ingress::{IngestError, IngressCore, IngressMetrics, OutboxRouter, parse_route_target};
 use crate::kafka::{
     KafkaAssignment, KafkaCommitOffset, KafkaOffset, KafkaPartition, KafkaRecord, KafkaRevocation,
     KafkaSource, KafkaSourceError, KafkaSourceEvent, RebalanceEvent, RevocationOutcome,
 };
 use crate::telemetry::{SchemaRegistryCache, SchemaRegistryStats, WireDecodeErrorReason};
 
+use self::memory_offsets::{
+    MEMORY_OFFSET_COMMIT_INTERVAL, MemoryCommitTracker, MemoryListenerRegistration,
+    attach_memory_listener,
+};
 use super::actor::is_terminal_commit_error;
-use super::config::{KafkaSchemaRegistryConfig, KafkaSchemaWireFormat, KafkaSubjectNameStrategy};
 use super::dedup::{KafkaOffsetIndex, OffsetKey};
-use super::schema_registry::{RegistrySchema, SchemaRegistry, SchemaRegistryError};
 use super::trace::{self, KafkaCommitLinks};
+#[cfg(test)]
+use crate::schema_registry::RegistrySchema;
+use crate::schema_registry::{SchemaRegistry, SchemaRegistryError};
+#[cfg(test)]
+use crate::sr_config::KafkaSubjectNameStrategy;
+use crate::sr_config::{KafkaSchemaRegistryConfig, KafkaSchemaWireFormat};
+use crate::sr_decoder::{
+    RemoteDecoder, avro_record_name, compile_remote_decoder, derive_subject, json_record_name,
+    select_mapping_template,
+};
 
 const SCHEMA_HEADER: &str = "x-rouse-schema-id";
 
@@ -58,6 +74,10 @@ pub struct KafkaPullConfig {
     pub durability: Durability,
     /// Пауза перед повтором при переполнении WAL или временной ошибке коммита.
     pub retry_backoff: Duration,
+    /// Опциональный override формата записей топика (`arrow_ipc` или `raw_lines`).
+    pub record_format: Option<KafkaPullFormatConfig>,
+    /// Опциональный явный список колонок для проекции записей топика.
+    pub record_columns: Option<Vec<String>>,
 }
 
 impl KafkaPullConfig {
@@ -74,6 +94,8 @@ impl KafkaPullConfig {
             group_id: group_id.into(),
             durability: Durability::GroupSync,
             retry_backoff: Duration::from_millis(200),
+            record_format: None,
+            record_columns: None,
         }
     }
 }
@@ -208,6 +230,10 @@ pub struct KafkaPullEngine<S> {
     /// Одноразовый хук после записи poison-записи в Outbox (точка бывшего зазора перед `mark_dlq`).
     #[cfg(test)]
     after_dlq_append_hook: std::sync::Mutex<Option<EngineTestHook>>,
+    /// Общий RAM-стор маршрутизатора (присутствует, если в конфиге есть memory-маршруты).
+    memory_outbox: Option<Arc<InMemoryOutbox>>,
+    /// Однократный кэш признака `storage = "memory"` для потока этого движка (startup-only поле).
+    memory_route: std::sync::OnceLock<bool>,
 }
 
 impl<S: KafkaSource> KafkaPullEngine<S> {
@@ -218,7 +244,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
     /// [`Self::from_snapshot`].
     pub fn new(
         source: Arc<S>,
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         snapshot_store: Arc<SnapshotStore>,
         mut ingress_config: IngressConfig,
         decoders: HashMap<SchemaId, Arc<dyn KafkaRecordDecoder>>,
@@ -228,8 +254,10 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
         // Режим долговечности Kafka pull един для обычных батчей и DLQ: иначе `IngressConfig`
         // молча перекрывал бы `KafkaPullConfig::durability` для валидных записей.
         ingress_config.durability = config.durability;
+        let outbox_router = outbox.into();
+        let memory_outbox = outbox_router.memory().cloned();
         let ingress = IngressCore::new(
-            outbox.clone(),
+            outbox_router.clone(),
             Arc::clone(&snapshot_store),
             ingress_config,
             Arc::new(IngressMetrics::default()),
@@ -246,7 +274,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     .collect(),
                 remote: Arc::new(RemoteDecoderCache::new(1_024, None)),
             }),
-            outbox,
+            outbox: outbox_router.disk_wal().clone(),
             config,
             cancel,
             stats: Arc::new(KafkaPullStats::default()),
@@ -260,6 +288,8 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             after_decode_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             after_dlq_append_hook: std::sync::Mutex::new(None),
+            memory_outbox,
+            memory_route: std::sync::OnceLock::new(),
         }
     }
 
@@ -270,7 +300,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
     /// и без потери уже прочитанных сообщений.
     pub fn from_snapshot(
         source: Arc<S>,
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         snapshot_store: Arc<SnapshotStore>,
         ingress_config: IngressConfig,
         config: KafkaPullConfig,
@@ -294,7 +324,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
     /// при смене `schemas_content_hash`, а raw HTTP-кэш клиента сохраняется.
     pub fn from_snapshot_with_registry(
         source: Arc<S>,
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         snapshot_store: Arc<SnapshotStore>,
         ingress_config: IngressConfig,
         config: KafkaPullConfig,
@@ -345,26 +375,83 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
 
     /// Запускает цикл обработки событий до отмены `cancel` или остановки источника.
     pub async fn run(&self) -> Result<(), KafkaSourceError> {
+        match self.run_loop().await {
+            // При graceful shutdown внутренняя операция (commit/flush/next_event) может
+            // соревноваться с отменой и вернуть `Stopped` — снаружи это штатная остановка.
+            Err(KafkaSourceError::Stopped) if self.cancel.is_cancelled() => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn run_loop(&self) -> Result<(), KafkaSourceError> {
         let (stream, target) = parse_route_target(&self.config.stream, self.config.explicit_shard)
             .map_err(|err| {
                 KafkaSourceError::Broker(format!("некорректный маршрут Kafka: {err}"))
             })?;
+        // Для memory-маршрута offsets коммитятся только после доставки кадров в ClickHouse
+        // (или переноса их DLQ в дисковый WAL) по периодическому тику — без `Notify` и без
+        // записи в дисковый `kafka_dedup.log`.
+        let memory_setup: Option<(
+            Arc<InMemoryOutbox>,
+            MemoryCommitTracker,
+            MemoryListenerRegistration,
+        )> = if self.is_memory_route() {
+            self.memory_outbox.clone().map(|mem| {
+                let tracker = MemoryCommitTracker::new();
+                let reg = attach_memory_listener(&mem, &tracker);
+                (mem, tracker, reg)
+            })
+        } else {
+            None
+        };
+        let mut commit_interval = tokio::time::interval(MEMORY_OFFSET_COMMIT_INTERVAL);
+        commit_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut assignment: Option<KafkaAssignment> = None;
         loop {
             let event = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => return Ok(()),
+                _ = self.cancel.cancelled() => break Ok(()),
+                _ = commit_interval.tick(), if memory_setup.is_some() => {
+                    if let (Some(current), Some((_, tracker, _))) =
+                        (assignment.as_ref(), memory_setup.as_ref())
+                    {
+                        self.memory_commit_tick(current, tracker).await?;
+                    }
+                    continue;
+                }
                 ev = self.source.next_event() => ev?,
             };
             let Some(event) = event else {
-                return Ok(());
+                break Ok(());
             };
             match event {
                 KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(next)) => {
+                    if let Some((_, tracker, _)) = memory_setup.as_ref() {
+                        tracker.retain_partitions(&next.partitions);
+                    }
                     assignment = Some(next);
                 }
                 KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(revocation)) => {
-                    self.handle_revocation(revocation).await;
+                    if let Some((_, tracker, _)) = memory_setup.as_ref() {
+                        // Не коммитим offsets после Revoked: незакоммиченные кадры перечитаются
+                        // новым владельцем с последнего закоммиченного на брокере offset.
+                        tracker.revoke_partitions(&revocation.assignment.partitions);
+                        // При частичном Revoked снимаем только отозванные партиции из assignment:
+                        // оставшиеся продолжают участвовать в выборе кандидатов коммита до Assigned.
+                        let revoked = &revocation.assignment.partitions;
+                        let remaining_empty = if let Some(current) = assignment.as_mut() {
+                            current.partitions.retain(|part| !revoked.contains(part));
+                            current.partitions.is_empty()
+                        } else {
+                            false
+                        };
+                        if remaining_empty {
+                            assignment = None;
+                        }
+                        revocation.complete(RevocationOutcome::Aborted);
+                    } else {
+                        self.handle_revocation(revocation).await;
+                    }
                 }
                 KafkaSourceEvent::Records(records) => {
                     let Some(current) = assignment.as_ref() else {
@@ -374,11 +461,111 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                         );
                         continue;
                     };
-                    self.process_records(current, &stream, &target, &records)
-                        .await?;
+                    self.process_records(
+                        current,
+                        &stream,
+                        &target,
+                        &records,
+                        memory_setup.as_ref().map(|(_, tracker, _)| tracker),
+                    )
+                    .await?;
                 }
             }
         }
+    }
+
+    /// Признак маршрута `storage = "memory"` с общим RAM-стором (кэшируется: `storage` startup-only).
+    fn is_memory_route(&self) -> bool {
+        *self.memory_route.get_or_init(|| {
+            if self.memory_outbox.is_none() {
+                return false;
+            }
+            let Ok((base, _)) = parse_route_target(&self.config.stream, self.config.explicit_shard)
+            else {
+                return false;
+            };
+            let snapshot = self.snapshot_store.load();
+            snapshot
+                .routes
+                .streams
+                .get(&base)
+                .is_some_and(|route| route.storage == StorageBackend::Memory)
+        })
+    }
+
+    /// Периодический тик memory-режима: коммит разрешённого водяного знака offsets.
+    ///
+    /// RAM-DLQ сюда не переносится: его выгружает единый процессный drainer (`run_memory_dlq_drainer`),
+    /// а после durable записи на диск и `remove_dlq` слушатель `DlqPersisted` сам снимает offsets у
+    /// всех владельцев через fan-out — никакой блокировки цикла на дисковом DLQ append и двух drainer'ов.
+    async fn memory_commit_tick(
+        &self,
+        assignment: &KafkaAssignment,
+        tracker: &MemoryCommitTracker,
+    ) -> Result<(), KafkaSourceError> {
+        let commits = tracker.commit_candidates(&assignment.partitions);
+        if commits.is_empty() {
+            return Ok(());
+        }
+        self.commit_memory_offsets(assignment, &commits, tracker)
+            .await
+    }
+
+    async fn commit_memory_offsets(
+        &self,
+        assignment: &KafkaAssignment,
+        commits: &[KafkaCommitOffset],
+        tracker: &MemoryCommitTracker,
+    ) -> Result<(), KafkaSourceError> {
+        // Ограниченный бюджет попыток на один тик: цикл событий быстро возвращается к `next_event()`
+        // и обработке `Revoked`, а следующий тик (500 мс) повторит коммит незакоммиченного остатка.
+        const MAX_COMMIT_TICK_ATTEMPTS: u32 = 3;
+        for attempt in 0..MAX_COMMIT_TICK_ATTEMPTS {
+            if self.cancel.is_cancelled() {
+                return Ok(());
+            }
+            match self.source.commit_offsets(assignment, commits).await {
+                Ok(()) => {
+                    tracker.mark_committed(commits);
+                    return Ok(());
+                }
+                Err(KafkaSourceError::Stopped) if self.cancel.is_cancelled() => return Ok(()),
+                Err(KafkaSourceError::Stopped) => return Err(KafkaSourceError::Stopped),
+                Err(err) if is_terminal_commit_error(&err) => {
+                    if let KafkaSourceError::StaleGeneration { active, candidate } = err {
+                        self.stats
+                            .stale_generation_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            active,
+                            candidate,
+                            "memory commit offsets отклонён по fencing после rebalance"
+                        );
+                    } else {
+                        tracing::info!(
+                            %err,
+                            "memory commit прерван отзывом партиций: возвращаемся к циклу событий"
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracing::warn!(%err, attempt, "временная ошибка коммита offsets memory-маршрута Kafka");
+                    if attempt + 1 < MAX_COMMIT_TICK_ATTEMPTS {
+                        let delay = self
+                            .config
+                            .retry_backoff
+                            .min(Duration::from_millis(50))
+                            .max(Duration::from_millis(5));
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn handle_revocation(&self, revocation: KafkaRevocation) {
@@ -393,6 +580,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
         stream: &str,
         target: &RouteTarget,
         records: &[KafkaRecord],
+        memory_tracker: Option<&MemoryCommitTracker>,
     ) -> Result<(), KafkaSourceError> {
         if records.is_empty() {
             return Ok(());
@@ -474,14 +662,40 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             process_span: &process_span,
         };
         for (key, group) in groups {
-            self.flush_group(assignment, &batch_ctx, key.schema_id, &group)
+            let outcome = self
+                .flush_group(
+                    assignment,
+                    &batch_ctx,
+                    key.schema_id,
+                    &group,
+                    memory_tracker,
+                )
                 .await?;
+            if let Some(tracker) = memory_tracker
+                && matches!(outcome, GroupPersist::DiskDurable)
+            {
+                // Группа целиком ушла в дисковый WAL/DLQ (минуя RAM): offsets уже durable.
+                let offsets: Vec<(KafkaPartition, i64)> = group
+                    .iter()
+                    .map(|item| (item.record.partition.clone(), item.record.offset.0))
+                    .collect();
+                tracker.register_resolved(&offsets);
+            }
         }
         for (record, schema_id, reason) in poison {
             self.write_poison(record, schema_id, reason).await?;
+            if let Some(tracker) = memory_tracker {
+                // Poison уже durable записан в дисковый `self.outbox` DLQ — offset разрешён сразу.
+                tracker.register_resolved(&[(record.partition.clone(), record.offset.0)]);
+            }
         }
-        self.commit_records(assignment, records, &commit_links)
-            .await
+        if memory_tracker.is_some() {
+            // Коммит только на 500-мс тике и только за доставленные в CH / durable DLQ offsets.
+            Ok(())
+        } else {
+            self.commit_records(assignment, records, &commit_links)
+                .await
+        }
     }
 
     /// Декодирует одну порцию записей по согласованной паре реестра декодеров и снапшота.
@@ -509,60 +723,90 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                 process_span,
                 commit_links,
             );
-            let wire = match resolve_record_schema(record, mode, header_name, self.config.schema_id)
-            {
-                Ok(wire) => wire,
-                Err((schema_id, wire_err)) => {
-                    decode_span.set_error("invalid_wire_format");
-                    if let Some(reason) = wire_err.metric_reason()
-                        && let Some(stats) = &self.sr_stats
-                    {
-                        stats.record_wire_decode_error(reason);
+            let (decoded, decoded_schema_id): (
+                Result<(RecordBatch, DecoderGroupKey), RemoteDecodeError>,
+                Option<SchemaId>,
+            ) = if let Some(format) = self.config.record_format {
+                let schema_id = match record_schema_id(record, header_name, self.config.schema_id) {
+                    Ok(id) => id,
+                    Err(message) => {
+                        decode_span.set_error("invalid_wire_format");
+                        poison.push((record, None, message));
+                        continue;
                     }
-                    poison.push((record, schema_id, wire_err.to_string()));
-                    continue;
-                }
-            };
-            let key = DecoderGroupKey {
-                schema_id: wire.schema_id,
-                mapping_id: wire.schema_id,
-                message_key: String::new(),
-            };
-            let decoded = if let Some(remainder) = wire.framed_remainder {
-                if let Some(local) = decoders.decoders.get(&wire.schema_id) {
-                    decode_local_framed(
-                        local,
-                        remainder,
-                        &record.partition.topic,
-                        self.sr_config.as_ref(),
-                    )
-                    .map(|(batch, message_key)| (batch, key.with_message_key(message_key)))
-                } else {
-                    self.resolve_remote_decoder(
-                        decoders,
+                };
+                let result = match format {
+                    KafkaPullFormatConfig::ArrowIpc => decode_arrow_override(
+                        &record.payload,
+                        schema_id,
+                        self.config.record_columns.as_deref(),
+                    ),
+                    KafkaPullFormatConfig::RawLines => decode_raw_lines_override(
+                        &record.payload,
+                        schema_id,
                         snapshot,
-                        record,
-                        wire.schema_id,
-                        Some(remainder),
-                    )
-                    .await
-                    .and_then(|(decoder, key)| {
-                        decode_remote_framed(&decoder, remainder).map(|batch| (batch, key))
-                    })
-                }
-            } else if let Some(local) = decoders.decoders.get(&wire.schema_id) {
-                local
-                    .decode_record(&record.payload)
-                    .map(|batch| (batch, key))
-                    .map_err(|err| {
-                        RemoteDecodeError::Poison(format!("ошибка схемы/декодирования: {err}"))
-                    })
+                        self.config.record_columns.as_deref(),
+                    ),
+                };
+                (result, Some(schema_id))
             } else {
-                self.resolve_remote_decoder(decoders, snapshot, record, wire.schema_id, None)
-                    .await
-                    .and_then(|(decoder, key)| {
-                        decode_remote_unframed(&decoder, &record.payload).map(|batch| (batch, key))
-                    })
+                let wire =
+                    match resolve_record_schema(record, mode, header_name, self.config.schema_id) {
+                        Ok(wire) => wire,
+                        Err((schema_id, wire_err)) => {
+                            decode_span.set_error("invalid_wire_format");
+                            if let Some(reason) = wire_err.metric_reason()
+                                && let Some(stats) = &self.sr_stats
+                            {
+                                stats.record_wire_decode_error(reason);
+                            }
+                            poison.push((record, schema_id, wire_err.to_string()));
+                            continue;
+                        }
+                    };
+                let key = DecoderGroupKey {
+                    schema_id: wire.schema_id,
+                    mapping_id: wire.schema_id,
+                    message_key: String::new(),
+                };
+                let decoded = if let Some(remainder) = wire.framed_remainder {
+                    if let Some(local) = decoders.decoders.get(&wire.schema_id) {
+                        decode_local_framed(
+                            local,
+                            remainder,
+                            &record.partition.topic,
+                            self.sr_config.as_ref(),
+                        )
+                        .map(|(batch, message_key)| (batch, key.with_message_key(message_key)))
+                    } else {
+                        self.resolve_remote_decoder(
+                            decoders,
+                            snapshot,
+                            record,
+                            wire.schema_id,
+                            Some(remainder),
+                        )
+                        .await
+                        .and_then(|(decoder, key)| {
+                            decode_remote_framed(&decoder, remainder).map(|batch| (batch, key))
+                        })
+                    }
+                } else if let Some(local) = decoders.decoders.get(&wire.schema_id) {
+                    local
+                        .decode_record(&record.payload)
+                        .map(|batch| (batch, key))
+                        .map_err(|err| {
+                            RemoteDecodeError::Poison(format!("ошибка схемы/декодирования: {err}"))
+                        })
+                } else {
+                    self.resolve_remote_decoder(decoders, snapshot, record, wire.schema_id, None)
+                        .await
+                        .and_then(|(decoder, key)| {
+                            decode_remote_unframed(&decoder, &record.payload)
+                                .map(|batch| (batch, key))
+                        })
+                };
+                (decoded, Some(wire.schema_id))
             };
             match decoded {
                 Ok((batch, key)) => groups
@@ -580,7 +824,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     {
                         stats.record_wire_decode_error(reason_kind);
                     }
-                    poison.push((record, Some(wire.schema_id), reason));
+                    poison.push((record, decoded_schema_id, reason));
                 }
             }
         }
@@ -649,33 +893,38 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
         ctx: &BatchContext<'_>,
         schema_id: SchemaId,
         group: &[DecodedRecord<'_>],
-    ) -> Result<(), KafkaSourceError> {
+        memory_tracker: Option<&MemoryCommitTracker>,
+    ) -> Result<GroupPersist, KafkaSourceError> {
         let BatchContext {
             stream,
             target,
             snapshot,
             process_span,
         } = *ctx;
-        self.ensure_offset_index().await?;
-        // При повторном чтении после рестарта/сброса группы, rebalance или переносе партиции
-        // от другого движка границы микробатчей могут сместиться: обновляем индекс под flock
-        // и исключаем записи, чьи offsets уже durably записаны в WAL.
-        let mut keys: HashMap<&KafkaPartition, OffsetKey> = HashMap::new();
-        let candidates: Vec<(usize, OffsetKey, i64)> = group
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let key = keys
-                    .entry(&item.record.partition)
-                    .or_insert_with(|| OffsetKey {
-                        group_id: self.config.group_id.clone(),
-                        partition: item.record.partition.clone(),
-                    });
-                (idx, key.clone(), item.record.offset.0)
-            })
-            .collect();
-        let slot = Arc::clone(&self.offsets);
-        let pending_indices =
+        let memory_mode = self.is_memory_route();
+        // Для memory-маршрута дисковый `kafka_dedup.log` не открывается, не читается и не пишется:
+        // единственный источник истины об offsets — коммит на брокере после CH/durable DLQ.
+        if !memory_mode {
+            self.ensure_offset_index().await?;
+        }
+        let pending_indices: Vec<usize> = if memory_mode {
+            (0..group.len()).collect()
+        } else {
+            let mut keys: HashMap<&KafkaPartition, OffsetKey> = HashMap::new();
+            let candidates: Vec<(usize, OffsetKey, i64)> = group
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let key = keys
+                        .entry(&item.record.partition)
+                        .or_insert_with(|| OffsetKey {
+                            group_id: self.config.group_id.clone(),
+                            partition: item.record.partition.clone(),
+                        });
+                    (idx, key.clone(), item.record.offset.0)
+                })
+                .collect();
+            let slot = Arc::clone(&self.offsets);
             tokio::task::spawn_blocking(move || -> Result<Vec<usize>, KafkaSourceError> {
                 let mut guard = slot
                     .lock()
@@ -693,7 +942,8 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     .collect())
             })
             .await
-            .map_err(|err| Self::journal_err(err.to_string()))??;
+            .map_err(|err| Self::journal_err(err.to_string()))??
+        };
         let skipped = group.len() - pending_indices.len();
         if skipped > 0 {
             self.stats
@@ -701,7 +951,7 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                 .fetch_add(skipped as u64, Ordering::Relaxed);
         }
         if pending_indices.is_empty() {
-            return Ok(());
+            return Ok(GroupPersist::DiskDurable);
         }
         let pending: Vec<DecodedRecord<'_>> = pending_indices
             .into_iter()
@@ -751,6 +1001,21 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             .into_iter()
             .collect();
 
+        // Регистрируем offsets в трекере ДО append в RAM: иначе быстрый DeliveryLoop мог бы
+        // доставить кадр (`mark_delivered` -> listener) до регистрации, и событие потерялось бы,
+        // а предварительная регистрация после доставки заклинивала watermark навсегда.
+        let group_offsets: Vec<(KafkaPartition, i64)> = if memory_mode {
+            group
+                .iter()
+                .map(|item| (item.record.partition.clone(), item.record.offset.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if memory_mode && let Some(tracker) = memory_tracker {
+            tracker.register_batch(batch_id, &group_offsets);
+        }
+
         loop {
             if self.cancel.is_cancelled() {
                 return Err(KafkaSourceError::Stopped);
@@ -766,14 +1031,25 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                 .await
             {
                 Ok(ack) => {
-                    if ack.deduplicated {
-                        // Повторная вставка не пишет кадр и не делает fdatasync: если исходная
-                        // запись была Relaxed, перед commit гарантируем fsync активного сегмента.
-                        self.flush_wal_with_retry().await?;
+                    if !memory_mode {
+                        if ack.deduplicated {
+                            // Повторная вставка не пишет кадр и не делает fdatasync: если исходная
+                            // запись была Relaxed, перед commit гарантируем fsync активного сегмента.
+                            self.flush_wal_with_retry().await?;
+                        }
+                        self.mark_group_durable(group).await?;
                     }
-                    self.mark_group_durable(group).await?;
                     self.stats.batches_total.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
+                    if memory_mode {
+                        // `DuplicateBatch` возвращается ТОЛЬКО из `by_batch_id` (Pending): на момент
+                        // append оригинал ещё Pending, значит его последующий Delivered/DlqPersisted
+                        // произойдёт ПОСЛЕ нашей предварительной register_batch до append и придёт
+                        // через listener (DlqPersisted — только после durable записи на диск).
+                        // Ручной register_resolved здесь запрещён: для RAM-DLQ он снимал бы offsets
+                        // раньше записи DLQ на диск.
+                        return Ok(GroupPersist::MemoryBatch);
+                    }
+                    return Ok(GroupPersist::DiskDurable);
                 }
                 Err(IngestError::Backpressure { .. }) => {
                     self.stats
@@ -788,17 +1064,37 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     }
                 }
                 Err(IngestError::Invalid(message)) => {
-                    return self
-                        .write_batch_dlq(
-                            metadata,
-                            payload,
-                            "ingest_rejected",
-                            message,
-                            process_span.context(),
-                        )
-                        .await;
+                    self.write_batch_dlq(
+                        metadata,
+                        payload,
+                        "ingest_rejected",
+                        message,
+                        process_span.context(),
+                    )
+                    .await?;
+                    // Группа целиком в дисковом DLQ (минуя RAM): её offsets уже durable.
+                    return Ok(GroupPersist::DiskDurable);
                 }
-                Err(IngestError::Unavailable) => return Err(KafkaSourceError::Stopped),
+                Err(IngestError::Unavailable) => {
+                    // Транзиентный `Unavailable` (например микрогонка `DuplicateBatch`/`lookup_batch`
+                    // или временная недоступность стора) НИКОГДА не должен превращаться в `Stopped`
+                    // и фатальный `kafka_exit` всего агента. Идём по штатному retry/backoff пути
+                    // (offset не коммитится до доставки группы). При cancel цикл выше выходит в
+                    // `Err(Stopped)`, который `run()` на отмене отдаёт как `Ok(())`.
+                    tracing::warn!(
+                        "ingress временно недоступен (Unavailable) при записи Kafka-батча — повтор с backoff"
+                    );
+                    self.stats
+                        .backpressure_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    if !partitions.is_empty() {
+                        let _ = self.source.pause(assignment, &partitions).await;
+                    }
+                    self.sleep_retry().await;
+                    if !partitions.is_empty() {
+                        let _ = self.source.resume(assignment, &partitions).await;
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(%err, "временная ошибка записи Kafka-батча в WAL");
                     self.sleep_retry().await;
@@ -975,6 +1271,8 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                         table_quota: rouse_store::TableQuota::default(),
                         #[cfg(feature = "otel")]
                         trace_context: trace_context.clone(),
+                        columns: Vec::new(),
+                        body_kind: rouse_store::BodyKind::default(),
                     },
                     reason.clone(),
                 )
@@ -1106,6 +1404,13 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
             _ = tokio::time::sleep(self.config.retry_backoff) => {}
         }
     }
+}
+
+enum GroupPersist {
+    /// Батч записан в `InMemoryOutbox` (или найден в нём как `DuplicateBatch`) — ждёт CH.
+    MemoryBatch,
+    /// Данные уже на диске (обычный WAL, дисковый DLQ или существующий индекс offsets).
+    DiskDurable,
 }
 
 #[derive(Clone, Copy)]
@@ -1247,47 +1552,6 @@ impl PipelineDecoder {
                 }
                 Ok((batch, full_name))
             }
-        }
-    }
-}
-
-/// Скомпилированная remote-схема, полученная из Schema Registry.
-#[derive(Clone)]
-enum RemoteDecoder {
-    Json(Arc<JsonCompiledSchema>),
-    Avro(Arc<AvroCompiledSchema>),
-    Protobuf(Arc<ProtobufCompiledSchema>, String),
-}
-
-impl RemoteDecoder {
-    fn message_key(&self) -> &str {
-        match self {
-            Self::Json(_) | Self::Avro(_) => "",
-            Self::Protobuf(_, full_name) => full_name,
-        }
-    }
-
-    fn decode_framed(&self, remainder: &[u8]) -> Result<RecordBatch, CodecError> {
-        match self {
-            Self::Json(schema) => schema.decode_arrow(remainder),
-            Self::Avro(schema) => schema.decode_datum_arrow(remainder),
-            Self::Protobuf(schema, _) => schema
-                .decode_confluent_remainder_arrow(remainder)
-                .map(|(batch, _)| batch),
-        }
-    }
-
-    fn decode_unframed(&self, payload: &[u8]) -> Result<RecordBatch, CodecError> {
-        match self {
-            Self::Json(schema) => schema.decode_arrow(payload),
-            Self::Avro(schema) => {
-                if payload.starts_with(b"Obj\x01") {
-                    schema.decode_arrow(payload)
-                } else {
-                    schema.decode_datum_arrow(payload)
-                }
-            }
-            Self::Protobuf(schema, _) => schema.decode_arrow(payload),
         }
     }
 }
@@ -1615,110 +1879,6 @@ fn decode_remote_unframed(
         .map_err(|err| RemoteDecodeError::Poison(format!("ошибка схемы/декодирования: {err}")))
 }
 
-fn avro_record_name(definition: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(definition).ok()?;
-    let name = value.get("name")?.as_str()?;
-    if let Some(namespace) = value.get("namespace").and_then(|ns| ns.as_str())
-        && !namespace.is_empty()
-        && !name.contains('.')
-    {
-        return Some(format!("{namespace}.{name}"));
-    }
-    Some(name.to_owned())
-}
-
-fn json_record_name(definition: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(definition).ok()?;
-    let title = value.get("title")?.as_str()?.trim();
-    (!title.is_empty()).then(|| title.to_owned())
-}
-
-fn derive_subject(
-    topic: &str,
-    sr_cfg: &KafkaSchemaRegistryConfig,
-    record_name: Option<&str>,
-) -> Result<String, String> {
-    match sr_cfg.subject_name_strategy {
-        KafkaSubjectNameStrategy::TopicName => Ok(format!("{topic}-value")),
-        KafkaSubjectNameStrategy::RecordName => record_name
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                "no_mapping: стратегия record_name требует полное имя Avro/Protobuf record или title JSON Schema"
-                    .to_owned()
-            }),
-        KafkaSubjectNameStrategy::TopicRecordName => {
-            let name = record_name.ok_or_else(|| {
-                "no_mapping: стратегия topic_record_name требует полное имя Avro/Protobuf record или title JSON Schema"
-                    .to_owned()
-            })?;
-            Ok(format!("{topic}-{name}"))
-        }
-    }
-}
-
-fn select_mapping_template<'a>(
-    snapshot: &'a RuntimeSnapshot,
-    record: &KafkaRecord,
-    remote: &RegistrySchema,
-    sr_cfg: &KafkaSchemaRegistryConfig,
-    message_key: Option<&str>,
-) -> Result<&'a SchemaDefinition, String> {
-    if let Some(local) = snapshot.schemas.schemas.get(&remote.id) {
-        if local.format != remote.format {
-            return Err(format!(
-                "invalid_mapping: формат схемы {} не совпадает с локальной схемой",
-                remote.id.0
-            ));
-        }
-        if let Some(subject) = &remote.subject
-            && !local.subject.is_empty()
-            && local.subject != subject.as_ref()
-        {
-            return Err(format!(
-                "no_mapping: subject {subject} не совпадает с локальной схемой {}",
-                local.subject
-            ));
-        }
-        return Ok(local);
-    }
-    let derived_subject = derive_subject(&record.partition.topic, sr_cfg, message_key)?;
-    snapshot
-        .schemas
-        .schemas
-        .values()
-        .filter(|def| def.format == remote.format && def.subject == derived_subject)
-        .max_by_key(|def| def.version)
-        .ok_or_else(|| {
-            format!(
-                "no_mapping: нет локального шаблона mapping для subject {derived_subject:?} и формата {:?}",
-                remote.format
-            )
-        })
-}
-
-fn compile_remote_decoder(
-    definition: SchemaDefinition,
-    references: Vec<(String, String)>,
-    indexes: Option<Vec<u32>>,
-) -> Result<RemoteDecoder, CodecError> {
-    match definition.format {
-        SchemaFormat::JsonSchema => JsonCompiledSchema::from_definition(&definition)
-            .map(|schema| RemoteDecoder::Json(Arc::new(schema))),
-        SchemaFormat::Avro => AvroCompiledSchema::from_definition(&definition)
-            .map(|schema| RemoteDecoder::Avro(Arc::new(schema))),
-        SchemaFormat::Protobuf => {
-            let file_set =
-                compile_registry_proto(definition.id, &definition.definition, &references)?;
-            ProtobufCompiledSchema::from_confluent_file_set(
-                &definition,
-                file_set,
-                indexes.as_deref(),
-            )
-            .map(|(schema, full_name)| RemoteDecoder::Protobuf(Arc::new(schema), full_name))
-        }
-    }
-}
-
 /// Вычисляет BLAKE3-хеш полей схем, влияющих на декодирование и маппинг колонок.
 ///
 /// Служебные `generation` в хеш не входят: при route-only или transform-only reload снапшота
@@ -1799,6 +1959,148 @@ fn compile_pipeline_decoders(
     Ok(decoders)
 }
 
+/// Нормализует `rouse:ch_type` метаданные полей Arrow IPC без внешней схемы реестра:
+/// если ключа нет — выводит `field_ch_type`, при невозможности вывода возвращает `unsupported_ch_type` poison.
+fn ensure_ch_type_metadata(batch: RecordBatch) -> Result<RecordBatch, String> {
+    let schema = batch.schema();
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let mut metadata = field.metadata().clone();
+        if !metadata.contains_key(CH_TYPE_METADATA_KEY) {
+            let ch_type = field_ch_type(field.as_ref())
+                .map_err(|err| format!("unsupported_ch_type: поле {}: {err}", field.name()))?;
+            metadata.insert(CH_TYPE_METADATA_KEY.to_owned(), ch_type.to_string());
+        }
+        fields.push(field.as_ref().clone().with_metadata(metadata));
+    }
+    let normalized =
+        std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    RecordBatch::try_new(normalized, batch.columns().to_vec())
+        .map_err(|err| format!("arrow_ipc: несовместимая схема RecordBatch: {err}"))
+}
+
+/// Проекция Arrow `RecordBatch` на явный список колонок `record_columns` (в указанном порядке).
+fn project_record_batch(batch: &RecordBatch, columns: &[String]) -> Result<RecordBatch, String> {
+    if columns.is_empty() {
+        return Err("record_columns: список колонок пуст".to_owned());
+    }
+    let schema = batch.schema();
+    let mut fields = Vec::with_capacity(columns.len());
+    let mut arrays = Vec::with_capacity(columns.len());
+    for name in columns {
+        let idx = schema
+            .index_of(name)
+            .map_err(|_| format!("record_columns: колонка {name:?} не найдена в Arrow батче"))?;
+        fields.push(schema.field(idx).clone());
+        arrays.push(batch.column(idx).clone());
+    }
+    let projected =
+        std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    RecordBatch::try_new(projected, arrays)
+        .map_err(|err| format!("record_columns: ошибка проекции Arrow: {err}"))
+}
+
+/// Отпечаток схемы батча для ключа группы `concat_batches`: разные Arrow-схемы в одном топике
+/// никогда не попадают в одну группу до outbox.
+fn arrow_schema_fingerprint(batch: &RecordBatch) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for field in batch.schema().fields() {
+        field.name().hash(&mut hasher);
+        format!("{:?}", field.data_type()).hash(&mut hasher);
+        field
+            .metadata()
+            .get(CH_TYPE_METADATA_KEY)
+            .map(String::as_str)
+            .hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+fn decode_arrow_override(
+    payload: &[u8],
+    schema_id: SchemaId,
+    columns: Option<&[String]>,
+) -> Result<(RecordBatch, DecoderGroupKey), RemoteDecodeError> {
+    let batch = rouse_codec::arrow::decode_arrow_ipc(payload).map_err(|err| {
+        RemoteDecodeError::Poison(format!("arrow_ipc: ошибка декодирования: {err}"))
+    })?;
+    let batch = ensure_ch_type_metadata(batch).map_err(RemoteDecodeError::Poison)?;
+    let batch = match columns {
+        Some(cols) => project_record_batch(&batch, cols).map_err(RemoteDecodeError::Poison)?,
+        None => batch,
+    };
+    let fingerprint = arrow_schema_fingerprint(&batch);
+    Ok((
+        batch,
+        DecoderGroupKey {
+            schema_id,
+            mapping_id: SchemaId(0),
+            message_key: format!("arrow_ipc:{fingerprint}"),
+        },
+    ))
+}
+
+/// Явный порядок колонок raw-строки по `ch_column` (или `source_path`) из mapping-шаблона.
+fn ordered_raw_mapping(
+    definition: &SchemaDefinition,
+    columns: &[String],
+) -> Result<SchemaDefinition, String> {
+    if columns.is_empty() {
+        return Err("record_columns: список колонок raw_lines пуст".to_owned());
+    }
+    let mut selected = Vec::with_capacity(columns.len());
+    for name in columns {
+        let col = definition
+            .columns
+            .iter()
+            .find(|c| &c.ch_column == name)
+            .or_else(|| definition.columns.iter().find(|c| &c.source_path == name))
+            .ok_or_else(|| {
+                format!(
+                    "record_columns: колонка {name:?} отсутствует в mapping схемы {}",
+                    definition.id.0
+                )
+            })?;
+        selected.push(col.clone());
+    }
+    let mut out = definition.clone();
+    out.columns = selected;
+    Ok(out)
+}
+
+fn decode_raw_lines_override(
+    payload: &[u8],
+    schema_id: SchemaId,
+    snapshot: &RuntimeSnapshot,
+    columns: Option<&[String]>,
+) -> Result<(RecordBatch, DecoderGroupKey), RemoteDecodeError> {
+    let definition = snapshot.schemas.schemas.get(&schema_id).ok_or_else(|| {
+        RemoteDecodeError::Poison(format!(
+            "raw_lines: схема {} не найдена в активном снапшоте",
+            schema_id.0
+        ))
+    })?;
+    let ordered = match columns {
+        Some(cols) => ordered_raw_mapping(definition, cols).map_err(RemoteDecodeError::Poison)?,
+        None => definition.clone(),
+    };
+    let source_paths: Vec<String> = ordered
+        .columns
+        .iter()
+        .map(|col| col.source_path.clone())
+        .collect();
+    let batch = decode_raw_lines_arrow(&ordered, &source_paths, ',', payload)
+        .map_err(|err| RemoteDecodeError::Poison(format!("raw_lines: {err}")))?;
+    Ok((
+        batch,
+        DecoderGroupKey {
+            schema_id,
+            mapping_id: schema_id,
+            message_key: String::new(),
+        },
+    ))
+}
+
 fn record_schema_id(
     record: &KafkaRecord,
     header_name: &str,
@@ -1853,6 +2155,8 @@ mod tests {
         paused: Mutex<usize>,
         resumed: Mutex<usize>,
         commit_error: Mutex<Option<KafkaSourceError>>,
+        commit_failures_left: std::sync::atomic::AtomicUsize,
+        commit_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl MockSource {
@@ -1863,6 +2167,8 @@ mod tests {
                 paused: Mutex::new(0),
                 resumed: Mutex::new(0),
                 commit_error: Mutex::new(None),
+                commit_failures_left: std::sync::atomic::AtomicUsize::new(0),
+                commit_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -1898,8 +2204,21 @@ mod tests {
             offsets: &[KafkaCommitOffset],
         ) -> Result<(), KafkaSourceError> {
             assignment.check_generation(1)?;
+            self.commit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(err) = self.commit_error.lock().unwrap().take() {
                 return Err(err);
+            }
+            if self
+                .commit_failures_left
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+            {
+                self.commit_failures_left
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(KafkaSourceError::Commit(
+                    "injected temporary broker commit failure".to_owned(),
+                ));
             }
             self.committed.lock().unwrap().extend_from_slice(offsets);
             Ok(())
@@ -1920,12 +2239,16 @@ mod tests {
             },
         );
         let route = StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: "default".to_owned(),
             policy: ShardPolicy::Explicit,
             shards: BTreeMap::new(),
             pools,
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         };
         let mut streams = BTreeMap::new();
         streams.insert("db.events".to_owned(), route);
@@ -2249,6 +2572,8 @@ mod tests {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -2535,10 +2860,11 @@ mod tests {
         let source1 = Arc::new(MockSource::new(rx1));
         let cancel1 = CancellationToken::new();
         let pull_cfg = KafkaPullConfig::new("db.events", "cg-multi-schema", SchemaId(1));
+        let wal1 = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
         let engine1 = Arc::new(
             KafkaPullEngine::from_snapshot(
                 Arc::clone(&source1),
-                WalOutbox::open(test_wal_config(dir.path())).await.unwrap(),
+                wal1.clone(),
                 test_store(),
                 IngressConfig::default(),
                 pull_cfg.clone(),
@@ -2567,6 +2893,8 @@ mod tests {
         drop(tx1);
         assert!(handle1.await.unwrap().is_ok());
         drop(engine1);
+        wal1.shutdown().await.unwrap();
+        drop(wal1);
 
         // Повтор после рестарта: offsets 0..=3 приходят с другим чередованием схем + новый offset 4.
         let wal2 = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
@@ -3244,7 +3572,7 @@ mod tests {
 
     mod sr_test_support {
         use super::*;
-        use crate::kafka_rdkafka::{RegistryErrorKind, RegistryLookupKind};
+        use crate::schema_registry::{RegistryErrorKind, RegistryLookupKind};
         use std::collections::VecDeque;
 
         #[derive(Default)]
@@ -3712,7 +4040,7 @@ mod tests {
         );
         let registry = Arc::new(MockRegistry::default());
         registry.push_error(SchemaRegistryError::Fatal {
-            kind: crate::kafka_rdkafka::RegistryErrorKind::Unauthorized,
+            kind: crate::schema_registry::RegistryErrorKind::Unauthorized,
             detail: "401 Unauthorized".to_owned(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
@@ -4049,7 +4377,7 @@ mod tests {
         let registry = Arc::new(MockRegistry::default());
         let mut root =
             test_registry_schema(11, SchemaFormat::Protobuf, "events-value", None, root_proto);
-        root.references = Arc::from(vec![crate::kafka_rdkafka::RegistrySchemaReference {
+        root.references = Arc::from(vec![crate::schema_registry::RegistrySchemaReference {
             name: "common/id.proto".to_owned(),
             subject: "common-id".to_owned(),
             version: 1,
@@ -4104,7 +4432,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_invalid_schema_and_reference_errors_become_poison_dlq() {
-        use crate::kafka_rdkafka::RegistrySchemaReference;
+        use crate::schema_registry::RegistrySchemaReference;
 
         let dir = tempfile::tempdir().unwrap();
         let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
@@ -4554,5 +4882,872 @@ mod tests {
             );
             wal.shutdown().await.unwrap();
         }
+    }
+
+    fn memory_test_store() -> Arc<SnapshotStore> {
+        let base = test_store();
+        let mut snap = (*base.load_full()).clone();
+        let mut mem_route = snap.routes.streams.get("db.events").unwrap().clone();
+        mem_route.storage = rouse_core::StorageBackend::Memory;
+        snap.routes.streams.insert("db.mem".to_owned(), mem_route);
+        snap.bundle_hash = snap.compute_bundle_hash().unwrap();
+        let store = SnapshotStore::default();
+        store.activate(None, snap).unwrap();
+        Arc::new(store)
+    }
+
+    fn part_zero() -> KafkaPartition {
+        record(0, b"").partition
+    }
+
+    fn assigned_zero() -> KafkaSourceEvent {
+        KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(KafkaAssignment {
+            generation: 1,
+            partitions: vec![part_zero()],
+        }))
+    }
+
+    async fn wait_pending_count(mem: &Arc<rouse_store::InMemoryOutbox>, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while mem.checkpoint().await.unwrap().pending_count != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pending_count не достиг ожидаемого значения");
+    }
+
+    #[tokio::test]
+    async fn memory_route_commits_only_delivered_prefix_without_disk_dedup_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            router,
+            Arc::clone(&store),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.mem", "cg-mem-prefix", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record_with_schema(0, 1, br#"{"id":10,"name":"a"}"#),
+            record_with_schema(1, 2, br#"{"id":20,"value":5}"#),
+        ]))
+        .unwrap();
+
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_pending_count(&mem, 2).await;
+
+        // Ни один кадр не ушёл в дисковый WAL и журнал дедупликации не открывался.
+        assert!(
+            wal.read(OutboxCursor::default(), ReadLimits::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!dir.path().join("kafka_dedup.log").exists());
+        assert!(!dir.path().join("kafka_dedup.lock").exists());
+        assert!(source.committed.lock().unwrap().is_empty());
+
+        let pending = mem
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap();
+        let a_id = pending
+            .iter()
+            .find(|e| e.metadata.schema_id == SchemaId(1))
+            .unwrap()
+            .metadata
+            .batch_id;
+        let b_id = pending
+            .iter()
+            .find(|e| e.metadata.schema_id == SchemaId(2))
+            .unwrap()
+            .metadata
+            .batch_id;
+
+        // Сначала доставлен batch со смещением 1 (за дырой на смещении 0) — коммитить нельзя.
+        mem.mark_delivered(b_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            source.committed.lock().unwrap().is_empty(),
+            "дырка на offset 0 не должна перепрыгиваться"
+        );
+
+        // Теперь доставлен и первый батч: следующий тик коммитит next_offset = 2.
+        mem.mark_delivered(a_id).await.unwrap();
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| c.next_offset)
+                == Some(KafkaOffset(2))
+        })
+        .await;
+
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_route_poison_and_ram_dlq_commit_only_after_disk_dlq() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let drainer_cancel = cancel.clone();
+        let drainer_mem = Arc::clone(&mem);
+        let drainer_wal = wal.clone();
+        let drainer_handle = tokio::spawn(crate::delivery::run_memory_dlq_drainer(
+            drainer_mem,
+            drainer_wal,
+            drainer_cancel,
+        ));
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            router,
+            Arc::clone(&store),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.mem", "cg-mem-dlq", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"ok"}"#),
+            record(1, b"broken-json"),
+        ]))
+        .unwrap();
+
+        let handle = tokio::spawn(async move { engine.run().await });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while wal.dlq_entries().await.unwrap().is_empty()
+                || mem.checkpoint().await.unwrap().pending_count != 1
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("poison не записан на диск или RAM-батч не появился");
+
+        // Несмотря на durable poison на offset 1, незавершённый RAM offset 0 не пускает коммит.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(source.committed.lock().unwrap().is_empty());
+
+        // Permanent CH ошибка переводит RAM-батч в RAM-DLQ, но offset не коммитится до записи на диск.
+        let batch_id = mem
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap()[0]
+            .metadata
+            .batch_id;
+        mem.mark_dlq(
+            batch_id,
+            DlqReason::clickhouse_permanent(Some(400), Some(16), "bad column".to_owned()),
+        )
+        .await
+        .unwrap();
+
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| c.next_offset)
+                == Some(KafkaOffset(2))
+        })
+        .await;
+        let disk_dlq = wal.dlq_entries().await.unwrap();
+        assert_eq!(
+            disk_dlq.len(),
+            2,
+            "poison и перенесённый RAM-DLQ лежат на диске"
+        );
+        assert!(disk_dlq.iter().all(|e| !e.entry.payload.is_empty()));
+        assert!(
+            mem.dlq_entries().unwrap().is_empty(),
+            "RAM-DLQ опустошён переносом"
+        );
+
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        drainer_handle.await.unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_route_revoked_aborts_without_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            router,
+            Arc::clone(&store),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.mem", "cg-mem-revoke", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"a"}"#),
+            record(1, br#"{"id":2,"name":"b"}"#),
+        ]))
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_pending_count(&mem, 1).await;
+
+        let (revocation, waiter) = KafkaRevocation::new(KafkaAssignment {
+            generation: 1,
+            partitions: vec![part_zero()],
+        });
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(
+            revocation,
+        )))
+        .unwrap();
+        assert_eq!(waiter.wait().await.unwrap(), RevocationOutcome::Aborted);
+
+        // Даже если старый RAM-батч позже доедет до CH, после Revoked offsets не коммитятся.
+        let batch_id = mem
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap()[0]
+            .metadata
+            .batch_id;
+        mem.mark_delivered(batch_id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(source.committed.lock().unwrap().is_empty());
+
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_duplicate_batch_of_pending_original_never_loses_or_early_commits_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            router,
+            Arc::clone(&store),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.mem", "cg-mem-dup", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"a"}"#),
+            record(1, br#"{"id":2,"name":"b"}"#),
+        ]))
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_pending_count(&mem, 1).await;
+
+        // DeliveryLoop в тесте не запущен: RAM-батч Pending. Повторная порция тех же offsets
+        // даёт тот же batch_id -> DuplicateBatch + deduplicated=true при Pending оригинале.
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"a"}"#),
+            record(1, br#"{"id":2,"name":"b"}"#),
+        ]))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(
+            source.committed.lock().unwrap().is_empty(),
+            "DuplicateBatch незавершённого кадра не должен коммитить offsets раньше CH ACK"
+        );
+
+        // Подтверждаем оригинальный RAM-батч: listener обязан разрешить offsets (не зависнуть).
+        let batch_id = mem
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap()[0]
+            .metadata
+            .batch_id;
+        mem.mark_delivered(batch_id).await.unwrap();
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| (c.partition.partition, c.next_offset))
+                == Some((0, KafkaOffset(2)))
+        })
+        .await;
+
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    fn mk_ram_test_entry() -> NewOutboxEntry {
+        NewOutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: BatchId::new(),
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.mem".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::ArrowIpc,
+                compression: Compression::None,
+                row_count: 1,
+                uncompressed_bytes: 1,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from_static(b"x"),
+            durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_duplicate_from_ram_dlq_resolves_offsets_only_after_disk_dlq_persist() {
+        let outbox = Arc::new(rouse_store::InMemoryOutbox::with_limits(1 << 20, 100, 100));
+        let tracker = MemoryCommitTracker::new();
+        let _reg = attach_memory_listener(&outbox, &tracker);
+        let p = part_zero();
+        let part_filter = [p.clone()];
+
+        // Предварительная регистрация (как в flush_group ДО append), затем оригинал в RAM и дубль.
+        let e = mk_ram_test_entry();
+        let batch_id = e.metadata.batch_id;
+        tracker.register_batch(batch_id, &[(p.clone(), 5), (p.clone(), 6)]);
+        outbox.append(e).await.unwrap();
+        let mut dup = mk_ram_test_entry();
+        dup.metadata.batch_id = batch_id;
+        let err = outbox.append(dup).await.unwrap_err();
+        assert!(matches!(err, rouse_store::OutboxError::DuplicateBatch(_)));
+
+        // Оригинал ушёл в RAM-DLQ ДО записи на диск: is_pending_batch=false, но offsets НЕ разрешены.
+        outbox
+            .mark_dlq(
+                batch_id,
+                DlqReason::clickhouse_permanent(Some(400), None, "permanent".into()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !outbox.is_pending_batch(batch_id),
+            "из активного Pending удалён"
+        );
+        assert!(
+            outbox.lookup_batch(batch_id).await.is_some(),
+            "ack ещё виден в кэше"
+        );
+        assert_eq!(
+            tracker.pending_offset_count(),
+            2,
+            "RAM-DLQ ещё не на диске — offsets висят"
+        );
+        assert_eq!(
+            tracker
+                .commit_candidates(&part_filter)
+                .first()
+                .map(|c| c.next_offset),
+            Some(KafkaOffset(5)),
+            "кандидат коммита не перескакивает через неразрешённые offsets 5 и 6"
+        );
+
+        // Только durable перенос drainer'ом и remove_dlq (`DlqPersisted`) разрешает offsets.
+        outbox.remove_dlq(&[batch_id]).unwrap();
+        assert_eq!(tracker.pending_offset_count(), 0);
+        assert_eq!(
+            tracker
+                .commit_candidates(&part_filter)
+                .first()
+                .map(|c| c.next_offset),
+            Some(KafkaOffset(7)),
+            "после DlqPersisted offsets 5 и 6 вошли в коммит-префикс"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_delivered_inflight_duplicate_resolves_by_listener_and_post_delivery_is_new_append()
+     {
+        let outbox = Arc::new(rouse_store::InMemoryOutbox::with_limits(1 << 20, 100, 100));
+        let tracker = MemoryCommitTracker::new();
+        let _reg = attach_memory_listener(&outbox, &tracker);
+        let p = part_zero();
+        let part_filter = [p.clone()];
+
+        // Случай дубля ПОСЛЕ регистрации: DuplicateBatch вернулся, пока оригинал Pending, затем
+        // оригинал доставлен — событие Delivered после регистрации снимает offsets без ручного resolve.
+        let e = mk_ram_test_entry();
+        let batch_id = e.metadata.batch_id;
+        tracker.register_batch(batch_id, &[(p.clone(), 0), (p.clone(), 1)]);
+        outbox.append(e).await.unwrap();
+        let mut dup = mk_ram_test_entry();
+        dup.metadata.batch_id = batch_id;
+        assert!(matches!(
+            outbox.append(dup).await.unwrap_err(),
+            rouse_store::OutboxError::DuplicateBatch(_)
+        ));
+        outbox.mark_delivered(batch_id).await.unwrap();
+        assert_eq!(tracker.pending_offset_count(), 0);
+        assert_eq!(
+            tracker
+                .commit_candidates(&part_filter)
+                .first()
+                .map(|c| c.next_offset),
+            Some(KafkaOffset(2))
+        );
+
+        // Уже Delivered ДО текущего append кадр НЕ даёт DuplicateBatch (by_batch_id только Pending):
+        // повторный append идёт как новый RAM-кадр со своим Delivered и закрывает свои offsets сам.
+        let e2 = mk_ram_test_entry();
+        let id2 = e2.metadata.batch_id;
+        outbox.append(e2).await.unwrap();
+        outbox.mark_delivered(id2).await.unwrap();
+        assert!(
+            outbox.lookup_batch(id2).await.is_some(),
+            "в кэше ack только для lookup, не для append"
+        );
+        tracker.register_batch(id2, &[(p.clone(), 2)]);
+        let mut again = mk_ram_test_entry();
+        again.metadata.batch_id = id2;
+        let re_append = outbox
+            .append(again)
+            .await
+            .expect("повтор после Delivered — новый append, не DuplicateBatch");
+        assert_ne!(re_append.sequence, 0);
+        assert_eq!(tracker.pending_offset_count(), 1);
+        outbox.mark_delivered(id2).await.unwrap();
+        assert_eq!(
+            tracker.pending_offset_count(),
+            0,
+            "новый Delivered закрывает повторную запись"
+        );
+        assert_eq!(
+            tracker
+                .commit_candidates(&part_filter)
+                .first()
+                .map(|c| c.next_offset),
+            Some(KafkaOffset(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_unavailable_ingest_retries_without_engine_exit_until_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let mut pull_cfg = KafkaPullConfig::new("db.mem", "cg-unavail", SchemaId(1));
+        pull_cfg.retry_backoff = Duration::from_millis(5);
+        let engine = Arc::new(
+            KafkaPullEngine::from_snapshot(
+                Arc::clone(&source),
+                router,
+                Arc::clone(&store),
+                IngressConfig::default(),
+                pull_cfg,
+                cancel.clone(),
+            )
+            .unwrap(),
+        );
+        let engine_run = Arc::clone(&engine);
+        let handle = tokio::spawn(async move { engine_run.run().await });
+
+        // `InMemoryOutbox::stop` заставляет append возвращать `OutboxError::Stopped`, который
+        // `IngressCore` маппит в `IngestError::Unavailable` — тот самый фатальный раньше сценарий.
+        mem.stop();
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"a"}"#),
+            record(1, br#"{"id":2,"name":"b"}"#),
+        ]))
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !handle.is_finished(),
+            "IngestError::Unavailable при отменённом=false не должен завершать движок (kafka_exit)"
+        );
+        assert!(
+            engine.stats().backpressure_total() > 0,
+            "Unavailable ушёл в retry/backpressure путь с backoff"
+        );
+        assert!(
+            source.committed.lock().unwrap().is_empty(),
+            "offset незаписанной группы не коммитится"
+        );
+
+        cancel.cancel();
+        drop(tx);
+        assert!(
+            handle.await.unwrap().is_ok(),
+            "при реальной отмене graceful shutdown прежний (Ok)"
+        );
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_commit_tick_has_bounded_attempt_budget_without_blocking_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        source
+            .commit_failures_left
+            .store(1000, std::sync::atomic::Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let mut pull_cfg = KafkaPullConfig::new("db.mem", "cg-budget", SchemaId(1));
+        // Большой retry_backoff: старый бесконечный цикл завис бы здесь на 30 с за одну попытку.
+        pull_cfg.retry_backoff = Duration::from_secs(30);
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            wal.clone(),
+            memory_test_store(),
+            IngressConfig::default(),
+            pull_cfg,
+            cancel,
+        )
+        .unwrap();
+        let tracker = MemoryCommitTracker::new();
+        let p = part_zero();
+        tracker.register_batch(BatchId::new(), &[(p.clone(), 0)]);
+        let assignment = KafkaAssignment {
+            generation: 1,
+            partitions: vec![p],
+        };
+
+        // Водяной знак не разрешён (pending offset 0 не снят) — candidates пусты, поэтому
+        // проверяем напрямую commit_memory_offsets с непустыми candidates.
+        let commits = vec![crate::kafka::KafkaCommitOffset {
+            partition: part_zero(),
+            next_offset: KafkaOffset(1),
+        }];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.commit_memory_offsets(&assignment, &commits, &tracker),
+        )
+        .await
+        .expect("тик коммита обязан выйти после бюджета попыток, а не висеть")
+        .unwrap();
+        assert_eq!(
+            source
+                .commit_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "ровно 3 ограниченные попытки за один тик коммита"
+        );
+        assert!(source.committed.lock().unwrap().is_empty());
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_partial_revoked_keeps_remaining_partitions_committable() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = memory_test_store();
+        let mem = Arc::new(rouse_store::InMemoryOutbox::with_limits(
+            64 << 20,
+            10_000,
+            1024,
+        ));
+        let router = OutboxRouter::new(wal.clone(), Some(Arc::clone(&mem)), Arc::clone(&store));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            router,
+            Arc::clone(&store),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.mem", "cg-partial-revoke", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+
+        let p0 = part_zero();
+        let p1 = crate::kafka::KafkaPartition {
+            topic: "events".to_owned(),
+            partition: 1,
+        };
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
+            KafkaAssignment {
+                generation: 1,
+                partitions: vec![p0.clone(), p1.clone()],
+            },
+        )))
+        .unwrap();
+        let mut r0 = record(0, br#"{"id":1,"name":"a"}"#);
+        r0.partition = p0.clone();
+        let mut r1 = record(0, br#"{"id":2,"name":"b"}"#);
+        r1.partition = p1.clone();
+        tx.send(KafkaSourceEvent::Records(vec![r0, r1])).unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_pending_count(&mem, 1).await;
+
+        // Отзываем ТОЛЬКО партицию 0 — партиция 1 остаётся назначенной и должна коммититься
+        // без нового Assigned (старый `assignment = None` блокировал бы это навсегда).
+        let (revocation, waiter) = KafkaRevocation::new(KafkaAssignment {
+            generation: 1,
+            partitions: vec![p0.clone()],
+        });
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(
+            revocation,
+        )))
+        .unwrap();
+        assert_eq!(waiter.wait().await.unwrap(), RevocationOutcome::Aborted);
+
+        // Отмечаем RAM-батч доставленным: p1 разрешён (остался в assignment), p0 отозван.
+        let batch_id = mem
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap()[0]
+            .metadata
+            .batch_id;
+        mem.mark_delivered(batch_id).await.unwrap();
+
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.partition == p1 && c.next_offset == KafkaOffset(1))
+        })
+        .await;
+        assert!(
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.partition != p0),
+            "offsets отозванной партиции 0 коммититься не должны"
+        );
+
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn arrow_ipc_record_format_separates_schemas_and_normalizes_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = test_store();
+        let snap = store.load_full();
+        let def1 = snap.schemas.schemas.get(&SchemaId(1)).unwrap().clone();
+        let def2 = snap.schemas.schemas.get(&SchemaId(2)).unwrap().clone();
+        let paths1 = vec!["id".to_owned(), "name".to_owned()];
+        let paths2 = vec!["id".to_owned(), "value".to_owned()];
+        let ipc1a = rouse_codec::arrow::encode_arrow_ipc(
+            &rouse_codec::decode_raw_lines_arrow(&def1, &paths1, ',', b"1,alpha\n").unwrap(),
+        )
+        .unwrap();
+        let ipc1b = rouse_codec::arrow::encode_arrow_ipc(
+            &rouse_codec::decode_raw_lines_arrow(&def1, &paths1, ',', b"2,beta\n").unwrap(),
+        )
+        .unwrap();
+        let ipc2 = rouse_codec::arrow::encode_arrow_ipc(
+            &rouse_codec::decode_raw_lines_arrow(&def2, &paths2, ',', b"7,99\n").unwrap(),
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let mut cfg = KafkaPullConfig::new("db.events", "cg-arrow-ipc", SchemaId(1));
+        cfg.record_format = Some(KafkaPullFormatConfig::ArrowIpc);
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            wal.clone(),
+            Arc::clone(&store),
+            IngressConfig::default(),
+            cfg,
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record_with_schema(0, 1, &ipc1a),
+            record_with_schema(1, 1, &ipc1b),
+            record_with_schema(2, 2, &ipc2),
+        ]))
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| c.next_offset)
+                == Some(KafkaOffset(3))
+        })
+        .await;
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+
+        let entries = wal
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "разные Arrow-схемы не попали в одну группу"
+        );
+        let mut batches: Vec<RecordBatch> = entries
+            .iter()
+            .map(|e| decode_arrow_ipc(&e.payload).unwrap())
+            .collect();
+        batches.sort_by_key(|b| b.num_rows());
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[1].num_rows(), 2);
+        for batch in &batches {
+            for field in batch.schema().fields() {
+                assert!(rouse_codec::arrow::field_ch_type(field.as_ref()).is_ok());
+            }
+        }
+        // Проекция `record_columns` для Arrow IPC — одна выбранная колонка в указанном порядке.
+        let projected = super::project_record_batch(&batches[1], &["name".to_owned()]).unwrap();
+        assert_eq!(projected.num_columns(), 1);
+        assert_eq!(projected.schema().field(0).name(), "name");
+
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_lines_record_format_decodes_with_reordered_columns_and_poison_dlq() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let store = test_store();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let mut cfg = KafkaPullConfig::new("db.events", "cg-raw-lines", SchemaId(1));
+        cfg.record_format = Some(KafkaPullFormatConfig::RawLines);
+        cfg.record_columns = Some(vec!["name".to_owned(), "id".to_owned()]);
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            wal.clone(),
+            Arc::clone(&store),
+            IngressConfig::default(),
+            cfg,
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tx.send(assigned_zero()).unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, b"alice,10\n"),
+            record(1, b"bob,20\n"),
+            record(2, b"onlyonefield\n"),
+        ]))
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| c.next_offset)
+                == Some(KafkaOffset(3))
+        })
+        .await;
+        cancel.cancel();
+        drop(tx);
+        handle.await.unwrap().unwrap();
+
+        let entries = wal
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let batch = decode_arrow_ipc(&entries[0].payload).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.schema().field(0).name(), "name");
+        assert_eq!(batch.schema().field(1).name(), "id");
+        use arrow_array::Array as _;
+        let ids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        assert_eq!(ids.value(0), 10);
+        assert_eq!(ids.value(1), 20);
+        let dlq = wal.dlq_entries().await.unwrap();
+        assert_eq!(dlq.len(), 1);
+        assert_eq!(dlq[0].reason.category, "poison_record");
+        assert_eq!(&dlq[0].entry.payload[..], b"onlyonefield\n");
+
+        wal.shutdown().await.unwrap();
     }
 }

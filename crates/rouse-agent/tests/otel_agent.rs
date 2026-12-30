@@ -104,6 +104,9 @@ impl TestIngress {
         .unwrap();
 
         let config = AgentConfig {
+            batching: rouse_agent::BatchingConfig::default(),
+            memory_store: rouse_agent::MemoryStoreConfig::default(),
+            schema_registries: ::std::collections::BTreeMap::new(),
             generation: 7,
             listen_http: http_addr,
             outbox_dir: dir.path().to_owned(),
@@ -180,12 +183,16 @@ fn test_snapshot() -> RuntimeSnapshot {
     streams.insert(
         "db.events".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: "default".to_owned(),
             policy: ShardPolicy::Explicit,
             shards,
             pools,
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         },
     );
     let mut snap = RuntimeSnapshot {
@@ -251,7 +258,7 @@ fn push_batch_request(batch_id: BatchId, stream: &str, payload: &[u8]) -> PushBa
             stream: stream.to_owned(),
             logical_shard: 0,
             has_explicit_shard: false,
-            format: WireFormat::RawBytes as i32,
+            format: WireFormat::RowBinary as i32,
             compression: WireCompression::None as i32,
             compression_level: 0,
             row_count: 1,
@@ -963,6 +970,8 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
         durability: Durability::Relaxed,
         table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(root_ctx.clone()),
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();
@@ -1109,6 +1118,8 @@ async fn direct_ch_insert_unsampled_omits_log_comment_and_exports_no_spans() {
         durability: Durability::Relaxed,
         table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(unsampled.clone()),
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();

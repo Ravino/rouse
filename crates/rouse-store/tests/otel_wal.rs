@@ -77,6 +77,8 @@ fn wal_entry(trace_context: Option<TraceContext>) -> NewOutboxEntry {
         durability: Durability::GroupSync,
         table_quota: rouse_store::TableQuota::default(),
         trace_context,
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     }
 }
 

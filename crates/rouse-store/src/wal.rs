@@ -355,6 +355,8 @@ impl WalOutbox {
         }
         let (metadata_buf, version) = encode_metadata_block(
             &entry.metadata,
+            entry.body_kind,
+            &entry.columns,
             #[cfg(feature = "otel")]
             entry.trace_context.as_ref(),
             #[cfg(not(feature = "otel"))]
@@ -428,16 +430,16 @@ impl WalOutbox {
             if let Some(ctx) = span.context().or(parent) {
                 entry.trace_context = Some(ctx);
             }
-            let meta_len = entry
-                .metadata
-                .encoded_len()
-                .map_err(|e| OutboxError::Codec(e.to_string()))?;
-            let trace_len = entry.trace_context.as_ref().map_or(0, |ctx| {
-                frame::TRACE_BLOCK_FIXED_LEN + ctx.tracestate().map_or(0, str::len)
-            });
+            let meta_len = frame::metadata_block_len(
+                &entry.metadata,
+                entry.body_kind,
+                &entry.columns,
+                entry.trace_context.as_ref(),
+            )
+            .map_err(|e| OutboxError::Codec(e.to_string()))?;
             span.set_u64(
                 "rouse.frame_bytes",
-                (frame::FIXED_HEADER_LEN + meta_len + trace_len + frame::CRC_LEN) as u64
+                (frame::FIXED_HEADER_LEN + meta_len + frame::CRC_LEN) as u64
                     + entry.payload.len() as u64,
             );
             let result = span.instrument(self.append_inner(entry, dlq)).await;
@@ -512,6 +514,25 @@ impl Outbox for WalOutbox {
         reply_rx.await.map_err(|_| OutboxError::Stopped)?
     }
 
+    async fn mark_delivered_many(&self, batch_ids: &[BatchId]) -> Result<(), OutboxError> {
+        if batch_ids.is_empty() {
+            return Ok(());
+        }
+        if self.inner.actor_stopped.load(Ordering::Acquire) {
+            return Err(OutboxError::Stopped);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(Command::MarkDeliveredMany {
+            batch_ids: batch_ids.to_vec(),
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| OutboxError::Stopped)?
+    }
+
+    async fn lookup_batch(&self, batch_id: BatchId) -> Option<OutboxAck> {
+        WalOutbox::lookup_batch(self, batch_id).await
+    }
+
     async fn mark_dlq(&self, batch_id: BatchId, reason: DlqReason) -> Result<(), OutboxError> {
         if self.inner.actor_stopped.load(Ordering::Acquire) {
             return Err(OutboxError::Stopped);
@@ -551,6 +572,8 @@ pub fn new_wal_entry(
     NewOutboxEntry {
         metadata,
         payload,
+        columns: Vec::new(),
+        body_kind: crate::outbox::BodyKind::default(),
         durability,
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
@@ -558,6 +581,8 @@ pub fn new_wal_entry(
     }
 }
 
+#[cfg(test)]
+mod delivered_many_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

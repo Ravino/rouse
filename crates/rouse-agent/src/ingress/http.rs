@@ -20,8 +20,9 @@ use rouse_core::{
 
 use rouse_telemetry::{OtelSpanKind, otel_span};
 
+use super::normalize::{PushInputFormat, with_error_code};
 use super::{
-    IngestError, IngressCore, ingest_error_type, parse_route_target, record_decode_format,
+    IngestError, IngressCore, ingest_error_type, parse_target_and_columns, record_decode_format,
     record_receive_batch, start_decode_span,
 };
 
@@ -168,10 +169,10 @@ async fn handle_request(
     }
 
     let decode = start_decode_span(&receive);
-    let metadata = match parse_headers(&req) {
-        Ok(meta) => {
-            record_decode_format(&decode, &meta);
-            meta
+    let parsed = match parse_headers(&req) {
+        Ok(parsed) => {
+            record_decode_format(&decode, &parsed.metadata);
+            parsed
         }
         Err(resp) => {
             decode.set_error("invalid_headers");
@@ -245,25 +246,29 @@ async fn handle_request(
             None => break,
         }
     }
-    if let Some(content_type) = req.headers().get(CONTENT_TYPE)
-        && !content_type.is_empty()
-        && content_type != "application/octet-stream"
-        && !content_type
-            .to_str()
-            .unwrap_or("")
-            .starts_with("application/octet-stream;")
-    {
-        receive.set_error("unsupported_media");
-        return text_response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected Content-Type: application/octet-stream",
-        );
-    }
-
     let payload = body.freeze();
-    record_receive_batch(&receive, &metadata, payload.len());
+    let normalized = match core
+        .normalize_push(parsed.input, parsed.columns, parsed.metadata, payload)
+        .await
+    {
+        Ok(normalized) => normalized,
+        Err(err) => {
+            receive.set_error(ingest_error_type(&err));
+            return ingest_error_response(&core, err);
+        }
+    };
+    // Слот конкурентности удерживается до конца записи; бюджет байт тела нужен только до нормализации.
+    drop(body_permits);
+    record_receive_batch(&receive, &normalized.metadata, normalized.payload.len());
     let outcome = core
-        .submit_with_slot_and_trace(slot, metadata, payload, Some(&receive))
+        .submit_with_slot_and_trace(
+            slot,
+            normalized.metadata,
+            normalized.payload,
+            Some(&receive),
+            normalized.columns,
+            normalized.body_kind,
+        )
         .await;
     if let Err(err) = &outcome {
         receive.set_error(ingest_error_type(err));
@@ -289,42 +294,113 @@ async fn handle_request(
                     text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
                 })
         }
-        Err(IngestError::Invalid(msg)) => text_response(StatusCode::BAD_REQUEST, &msg),
-        Err(IngestError::UnsupportedMedia(msg)) => {
+        Err(err) => ingest_error_response(&core, err),
+    }
+}
+
+fn ingest_error_response(core: &IngressCore, err: IngestError) -> Response<Full<Bytes>> {
+    match err {
+        IngestError::Invalid(msg) => text_response(
+            StatusCode::BAD_REQUEST,
+            &with_error_code(&msg, "invalid_request"),
+        ),
+        IngestError::Unprocessable(msg) => text_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &with_error_code(&msg, "unprocessable_schema"),
+        ),
+        IngestError::UnsupportedMedia(msg) => {
             text_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, &msg)
         }
-        Err(IngestError::Backpressure { retry_after }) => {
+        IngestError::Backpressure { retry_after } => {
             backpressure_response(retry_after.as_secs().max(1))
         }
-        Err(IngestError::Unavailable) => {
-            text_response(StatusCode::SERVICE_UNAVAILABLE, "WAL unavailable")
-        }
-        Err(IngestError::Internal(msg)) => {
+        IngestError::Unavailable => unavailable_response(core.retry_after_secs()),
+        IngestError::Internal(msg) => {
             tracing::warn!(error = %msg, "внутренняя ошибка HTTP ingress");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "internal WAL error")
         }
     }
 }
 
+struct ParsedHeaders {
+    metadata: BatchMetadata,
+    input: PushInputFormat,
+    columns: Option<Vec<String>>,
+}
+
 fn parse_headers(
     req: &Request<hyper::body::Incoming>,
-) -> Result<BatchMetadata, Response<Full<Bytes>>> {
+) -> Result<ParsedHeaders, Response<Full<Bytes>>> {
     let headers = req.headers();
     let raw_table = header_str(headers, "x-rouse-table")
         .or_else(|| header_str(headers, "x-rouse-stream"))
-        .ok_or_else(|| bad_request("missing X-Rouse-Table header"))?;
+        .ok_or_else(|| bad_request("invalid_target: missing X-Rouse-Table header"))?;
     let explicit_shard = match header_str(headers, "x-rouse-shard") {
         Some(value) => Some(
             value
                 .parse::<u32>()
-                .map_err(|_| bad_request("invalid X-Rouse-Shard header"))?,
+                .map_err(|_| bad_request("invalid_shard: invalid X-Rouse-Shard header"))?,
         ),
         None => None,
     };
-    let (stream, target) = parse_route_target(raw_table, explicit_shard).map_err(|e| match e {
-        IngestError::Invalid(msg) => bad_request(&msg),
-        _ => bad_request("invalid route"),
+    let (stream, target, columns) = parse_target_and_columns(
+        raw_table,
+        explicit_shard,
+        header_str(headers, "x-rouse-columns"),
+    )
+    .map_err(|e| match e {
+        IngestError::Invalid(msg) => bad_request(&with_error_code(&msg, "invalid_target")),
+        other => bad_request(&with_error_code(&other.to_string(), "invalid_target")),
     })?;
+
+    let content_type = header_str(headers, "content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let format_hdr = header_str(headers, "x-rouse-format").filter(|s| !s.is_empty());
+    let content_type_known = matches!(
+        content_type.as_str(),
+        "" | "application/octet-stream"
+            | "application/json"
+            | "application/avro"
+            | "application/protobuf"
+    );
+    if format_hdr.is_none() && !content_type_known {
+        return Err(text_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media: expected application/octet-stream, application/json, application/avro or application/protobuf",
+        ));
+    }
+    let (input, format) = match format_hdr {
+        Some("native") => (PushInputFormat::Native, PayloadFormat::Native),
+        Some("row_binary") | Some("rowbinary") => {
+            (PushInputFormat::RowBinary, PayloadFormat::RowBinary)
+        }
+        Some("json_each_row") | Some("json") | Some("json_schema") => {
+            (PushInputFormat::JsonEachRow, PayloadFormat::JsonEachRow)
+        }
+        Some("raw") | Some("raw_bytes") | Some("raw_lines") => {
+            (PushInputFormat::RawLines, PayloadFormat::RawBytes)
+        }
+        Some("values") => (PushInputFormat::Values, PayloadFormat::RawBytes),
+        Some("arrow_ipc") | Some("arrow") => (PushInputFormat::ArrowIpc, PayloadFormat::ArrowIpc),
+        Some("avro") => (PushInputFormat::Avro, PayloadFormat::RawBytes),
+        Some("protobuf") | Some("proto") => (PushInputFormat::Protobuf, PayloadFormat::RawBytes),
+        Some(other) => {
+            return Err(bad_request(&format!(
+                "invalid_format: unsupported X-Rouse-Format: {other}"
+            )));
+        }
+        None => match content_type.as_str() {
+            "application/json" => (PushInputFormat::JsonEachRow, PayloadFormat::JsonEachRow),
+            "application/avro" => (PushInputFormat::Avro, PayloadFormat::RawBytes),
+            "application/protobuf" => (PushInputFormat::Protobuf, PayloadFormat::RawBytes),
+            _ => (PushInputFormat::RawLines, PayloadFormat::RawBytes),
+        },
+    };
 
     let batch_id = match header_str(headers, "x-rouse-batch-id") {
         Some(raw) if !raw.is_empty() => {
@@ -353,32 +429,28 @@ fn parse_headers(
             .map_err(|_| bad_request("invalid X-Rouse-Schema-Id header"))?,
         _ => SchemaId(0),
     };
-    let format = match header_str(headers, "x-rouse-format") {
-        Some("native") => PayloadFormat::Native,
-        Some("row_binary") | Some("rowbinary") => PayloadFormat::RowBinary,
-        Some("json_each_row") | Some("json") => PayloadFormat::JsonEachRow,
-        Some("raw") | Some("raw_bytes") | None | Some("") => PayloadFormat::RawBytes,
-        Some("arrow_ipc") | Some("arrow") => PayloadFormat::ArrowIpc,
-        Some(other) => return Err(bad_request(&format!("unsupported X-Rouse-Format: {other}"))),
-    };
     let row_count = header_str(headers, "x-rouse-row-count")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
 
-    Ok(BatchMetadata {
-        batch_id,
-        bundle_hash: BundleHash::ZERO,
-        schema_id,
-        schema_generation: Generation::INITIAL,
-        route_generation: Generation::INITIAL,
-        stream,
-        target,
-        format,
-        compression: Compression::None,
-        row_count,
-        uncompressed_bytes: 0,
-        created_at_unix_ms: now_unix_ms(),
-        pinned_route: None,
+    Ok(ParsedHeaders {
+        metadata: BatchMetadata {
+            batch_id,
+            bundle_hash: BundleHash::ZERO,
+            schema_id,
+            schema_generation: Generation::INITIAL,
+            route_generation: Generation::INITIAL,
+            stream,
+            target,
+            format,
+            compression: Compression::None,
+            row_count,
+            uncompressed_bytes: 0,
+            created_at_unix_ms: now_unix_ms(),
+            pinned_route: None,
+        },
+        input,
+        columns,
     })
 }
 
@@ -412,6 +484,17 @@ fn backpressure_response(secs: u64) -> Response<Full<Bytes>> {
             b"WAL capacity exhausted, retry later\n",
         )))
         .unwrap_or_else(|_| text_response(StatusCode::TOO_MANY_REQUESTS, "backpressure"))
+}
+
+fn unavailable_response(secs: u64) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("retry-after", secs.to_string())
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from_static(
+            b"unavailable: service temporarily unavailable, retry later\n",
+        )))
+        .unwrap_or_else(|_| text_response(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))
 }
 
 fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {

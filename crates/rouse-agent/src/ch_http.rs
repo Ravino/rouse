@@ -172,27 +172,34 @@ impl ClickHouseHttpEgress {
                 batch.target
             )));
         }
-        let table = format_table_name(&batch.metadata.stream)?;
-        let format = match batch.metadata.format {
-            PayloadFormat::Native => "Native",
-            PayloadFormat::RowBinary => "RowBinary",
-            PayloadFormat::ArrowIpc => {
-                return Err(EgressError::Config(
-                    "ArrowIpc должен быть закодирован в Native/RowBinary до вызова Egress".into(),
-                ));
-            }
-            other => {
-                return Err(EgressError::Config(format!(
-                    "неподдерживаемый формат payload {other:?}"
-                )));
-            }
-        };
         // ClickHouse принимает insert_deduplication_token только в AST SETTINGS запроса INSERT,
         // URL-параметр с таким именем игнорируется сервером (проверено на CH 25.8).
-        let escaped_token = batch.dedup_token.replace('\\', "\\\\").replace('\'', "\\'");
-        let query = format!(
-            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
-        );
+        // Явный `insert_format` означает, что `payload` уже содержит готовые сырые байты формата.
+        let format = match batch.insert_format {
+            Some(format) => format.sql_name(),
+            None => match batch.metadata.format {
+                PayloadFormat::Native => "Native",
+                PayloadFormat::RowBinary => "RowBinary",
+                PayloadFormat::JsonEachRow => "JSONEachRow",
+                PayloadFormat::ArrowIpc => {
+                    return Err(EgressError::Config(
+                        "ArrowIpc должен быть закодирован в Native/RowBinary до вызова Egress"
+                            .into(),
+                    ));
+                }
+                other => {
+                    return Err(EgressError::Config(format!(
+                        "неподдерживаемый формат payload {other:?}"
+                    )));
+                }
+            },
+        };
+        let query = insert_sql(
+            &batch.metadata.stream,
+            &batch.dedup_token,
+            format,
+            batch.columns.as_deref(),
+        )?;
 
         let (body, content_encoding) = match batch.metadata.compression {
             Compression::None => (batch.payload.clone(), None),
@@ -366,6 +373,49 @@ fn format_table_name(stream: &str) -> Result<String, EgressError> {
     Ok(quoted.join("."))
 }
 
+/// Форматирует явный список колонок ClickHouse в бэктиках (`` ` `` внутри имени удваивается).
+/// Имена передаются как единые идентификаторы без разбиения по `.`; запятая, `\0`, пустое имя
+/// и пробелы по краям отклоняются. Двойные кавычки не используются: в ClickHouse `"..."` — строка.
+pub(crate) fn format_column_list(columns: &[String]) -> Result<String, EgressError> {
+    if columns.is_empty() {
+        return Err(EgressError::Config(
+            "список колонок INSERT не должен быть пустым".into(),
+        ));
+    }
+    crate::ingress::validate_column_names(columns).map_err(EgressError::Config)?;
+    let mut out = String::with_capacity(columns.len() * 8);
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('`');
+        out.push_str(&col.replace('`', "``"));
+        out.push('`');
+    }
+    Ok(out)
+}
+
+fn insert_sql(
+    stream: &str,
+    dedup_token: &str,
+    format: &str,
+    columns: Option<&[String]>,
+) -> Result<String, EgressError> {
+    let table = format_table_name(stream)?;
+    let escaped_token = dedup_token.replace('\\', "\\\\").replace('\'', "\\'");
+    match columns {
+        Some(cols) if !cols.is_empty() => {
+            let col_list = format_column_list(cols)?;
+            Ok(format!(
+                "INSERT INTO {table} ({col_list}) SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
+            ))
+        }
+        _ => Ok(format!(
+            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
+        )),
+    }
+}
+
 async fn read_bounded_body(response: reqwest::Response, max_bytes: usize) -> String {
     use futures_util::StreamExt;
 
@@ -456,6 +506,11 @@ pub fn classify_clickhouse_error(
         || message.contains("Memory limit exceeded")
         || message.contains("Too many parts");
 
+    // Code 252 бывает двух принципиально разных видов:
+    // - `Too many partitions for single INSERT block` — детерминированный отказ блока (>100 партиций),
+    //   CH не записал ни одного part'а; оставляем Backpressure как транспортный класс, а решение
+    //   о fallback (merged) или DLQ (одиночный) принимает `delivery` по точной подстроке сообщения;
+    // - `Too many parts (...)` — временная нагрузка на мержи, обычный Backpressure retry.
     if backpressure_code || backpressure_msg {
         return EgressError::Backpressure {
             retry_after: Duration::from_millis(250),
@@ -516,6 +571,47 @@ mod tests {
         assert!(format_table_name("db.t; DROP TABLE x").is_err());
         assert!(format_table_name("db.").is_err());
         assert!(format_table_name("a.b.c").is_err());
+    }
+
+    #[test]
+    fn column_list_and_insert_sql_are_backtick_safe() {
+        let cols = vec!["A".to_owned(), "C".to_owned(), "V".to_owned()];
+        assert_eq!(format_column_list(&cols).unwrap(), "`A`,`C`,`V`");
+        assert_eq!(
+            format_column_list(&["a`b".to_owned(), "db.col".to_owned()]).unwrap(),
+            "`a``b`,`db.col`"
+        );
+        for bad in [
+            vec![],
+            vec!["".to_owned()],
+            vec![" a".to_owned()],
+            vec!["a ".to_owned()],
+            vec!["a\0b".to_owned()],
+            vec!["a,b".to_owned()],
+        ] {
+            assert!(format_column_list(&bad).is_err(), "ожидался отказ: {bad:?}");
+        }
+
+        let legacy = insert_sql("db.events", "abcd", "Native", None).unwrap();
+        assert_eq!(
+            legacy,
+            "INSERT INTO `db`.`events` SETTINGS insert_deduplication_token = 'abcd' FORMAT Native"
+        );
+        let with_cols = insert_sql("db.events", "abcd", "RowBinary", Some(&cols)).unwrap();
+        assert_eq!(
+            with_cols,
+            "INSERT INTO `db`.`events` (`A`,`C`,`V`) SETTINGS insert_deduplication_token = 'abcd' FORMAT RowBinary"
+        );
+
+        let inject = vec!["a`); DROP TABLE x--".to_owned()];
+        let sql = insert_sql("db.events", "abcd", "Native", Some(&inject)).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO `db`.`events` (`a``); DROP TABLE x--`) SETTINGS insert_deduplication_token = 'abcd' FORMAT Native"
+        );
+        // Внутри квотированного идентификатора нет неэкранированного закрывающего бэктика:
+        // после имени колонки идёт ровно `)` от SQL-обёртки, а не закрытие `DROP TABLE`.
+        assert!(sql.contains("(`a``); DROP TABLE x--`) SETTINGS"));
     }
 
     #[test]
@@ -592,6 +688,30 @@ mod tests {
             parse_code_from_message("Code: 60. DB::Exception: x"),
             Some(60)
         );
+    }
+
+    #[test]
+    fn code_252_partitions_distinguished_from_too_many_parts() {
+        let partitions_msg = "Code: 252. DB::Exception: Too many partitions for single INSERT block (more than 100). The limit is controlled by 'max_partitions_per_insert_block' setting.".to_owned();
+        let err = classify_clickhouse_error(400, Some(252), partitions_msg);
+        assert!(err.is_too_many_partitions_block());
+        assert!(
+            err.is_retryable(),
+            "транспортный класс остаётся Backpressure"
+        );
+
+        let parts_msg = "Code: 252. DB::Exception: Too many parts (301). Merges are processing significantly slower than inserts".to_owned();
+        let err = classify_clickhouse_error(400, Some(252), parts_msg);
+        assert!(!err.is_too_many_partitions_block());
+        assert!(matches!(err, EgressError::Backpressure { .. }));
+
+        // Сообщение `Too many parts` внутри `backpressure_msg` не перехватывает partitions-вариант.
+        let err = classify_clickhouse_error(
+            500,
+            Some(252),
+            "Code: 252. DB::Exception: Too many partitions for single INSERT block".to_owned(),
+        );
+        assert!(err.is_too_many_partitions_block());
     }
 
     #[tokio::test]

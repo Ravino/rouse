@@ -138,6 +138,9 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let config = rouse_agent::AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: addr,
         outbox_dir: dir.path().join("wal"),
@@ -197,6 +200,8 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();
@@ -208,6 +213,8 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();
@@ -228,6 +235,10 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         loop_cancel.clone(),
     )
     .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    })
     .with_telemetry(telemetry.clone());
 
     let delivery_task = tokio::spawn(loop_.run());

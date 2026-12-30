@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use rouse_agent::ch_http::{ClickHouseHttpConfig, ClickHouseHttpEgress};
 use rouse_agent::delivery::{DeliveryConfig, DeliveryLoop};
-use rouse_agent::{Egress, EgressBatch, EgressError, EgressTarget};
+use rouse_agent::{BatchingConfig, Egress, EgressBatch, EgressError, EgressTarget};
 use rouse_codec::arrow::encode_arrow_ipc;
 use rouse_codec::ch_type::CH_TYPE_METADATA_KEY;
 use rouse_core::{
@@ -97,6 +97,8 @@ async fn wal_recovery_and_graceful_shutdown_without_registry() {
         table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();
@@ -115,7 +117,8 @@ async fn wal_recovery_and_graceful_shutdown_without_registry() {
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(no_coalesce());
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -156,7 +159,8 @@ async fn wal_recovery_and_graceful_shutdown_without_registry() {
         },
         cancel2.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(no_coalesce());
     let stats2 = loop2.stats();
     let handle2 = tokio::spawn(loop2.run());
     for _ in 0..100 {
@@ -218,6 +222,8 @@ async fn wal_transient_outage_exhausting_attempts_recovers_without_restart() {
         table_quota: rouse_store::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: rouse_store::BodyKind::default(),
     })
     .await
     .unwrap();
@@ -240,7 +246,8 @@ async fn wal_transient_outage_exhausting_attempts_recovers_without_restart() {
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(no_coalesce());
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
     for _ in 0..400 {
@@ -273,6 +280,13 @@ async fn wal_transient_outage_exhausting_attempts_recovers_without_restart() {
         );
     }
     wal.shutdown().await.unwrap();
+}
+
+fn no_coalesce() -> BatchingConfig {
+    BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    }
 }
 
 fn docker_available() -> bool {
@@ -469,6 +483,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
                 table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
+                columns: Vec::new(),
+                body_kind: rouse_store::BodyKind::default(),
             })
             .await
             .unwrap();
@@ -485,7 +501,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
             },
             cancel.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_coalesce(no_coalesce());
         let stats = loop_.stats();
         let handle = tokio::spawn(loop_.run());
         for _ in 0..500 {
@@ -569,6 +586,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -582,7 +601,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(no_coalesce());
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
     for _ in 0..200 {

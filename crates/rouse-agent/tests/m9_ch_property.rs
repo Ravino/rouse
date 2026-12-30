@@ -603,6 +603,8 @@ async fn live_clickhouse_roundtrip_from_reopened_wal_without_registry() {
                     table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
+                    columns: Vec::new(),
+                    body_kind: rouse_store::BodyKind::default(),
                 })
                 .await
                 .unwrap();
@@ -777,6 +779,8 @@ async fn empty_native_batch_repro() {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();

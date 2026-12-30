@@ -19,8 +19,9 @@ use crate::config::UdpIngressConfig;
 
 use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
 
+use super::normalize::PushInputFormat;
 use super::{
-    IngestError, IngressCore, ingest_error_type, parse_route_target, record_decode_format,
+    IngestError, IngressCore, ingest_error_type, parse_target_and_columns, record_decode_format,
     record_receive_batch, start_decode_span,
 };
 
@@ -147,9 +148,38 @@ async fn handle_datagram(
     receive: OtelSpan,
 ) {
     let batch_id = parsed.metadata.batch_id;
-    let outcome = core
-        .submit_with_trace(parsed.metadata, parsed.payload, Some(&receive))
-        .await;
+    let outcome = match core
+        .normalize_push(
+            PushInputFormat::RawLines,
+            parsed.columns,
+            parsed.metadata,
+            parsed.payload,
+        )
+        .await
+    {
+        Ok(normalized) => {
+            core.submit_with_trace(
+                normalized.metadata,
+                normalized.payload,
+                Some(&receive),
+                normalized.columns,
+                normalized.body_kind,
+            )
+            .await
+        }
+        Err(err) => {
+            // Ошибка нормализации — до WAL: success ACK не отправляем никогда.
+            if matches!(
+                err,
+                IngestError::Invalid(_)
+                    | IngestError::UnsupportedMedia(_)
+                    | IngestError::Unprocessable(_)
+            ) {
+                stats.invalid_total.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err)
+        }
+    };
     if let Err(err) = &outcome {
         receive.set_error(ingest_error_type(err));
     }
@@ -164,7 +194,11 @@ async fn handle_datagram(
             status: 3,
             sequence: 0,
         },
-        Err(IngestError::Invalid(_) | IngestError::UnsupportedMedia(_)) => UdpAck {
+        Err(
+            IngestError::Invalid(_)
+            | IngestError::UnsupportedMedia(_)
+            | IngestError::Unprocessable(_),
+        ) => UdpAck {
             batch_id,
             status: 4,
             sequence: 0,
@@ -183,6 +217,7 @@ async fn handle_datagram(
 struct ParsedDatagram {
     metadata: BatchMetadata,
     payload: Bytes,
+    columns: Option<Vec<String>>,
 }
 
 struct UdpAck {
@@ -204,7 +239,7 @@ fn parse_datagram(data: &[u8], default_stream: &str) -> Result<ParsedDatagram, (
     if data.is_empty() {
         return Err(());
     }
-    let (stream, target, batch_id, payload) = if data.starts_with(ENVELOPE_MAGIC) {
+    let (stream, target, columns, batch_id, payload) = if data.starts_with(ENVELOPE_MAGIC) {
         if data.len() < 6 {
             return Err(());
         }
@@ -223,16 +258,25 @@ fn parse_datagram(data: &[u8], default_stream: &str) -> Result<ParsedDatagram, (
         } else {
             BatchId::new()
         };
-        let (stream, target) = parse_route_target(stream_str, None).map_err(|_| ())?;
+        let (stream, target, columns) =
+            parse_target_and_columns(stream_str, None, None).map_err(|_| ())?;
         (
             stream,
             target,
+            columns,
             batch_id,
             Bytes::copy_from_slice(&data[pos..]),
         )
     } else {
-        let (stream, target) = parse_route_target(default_stream, None).map_err(|_| ())?;
-        (stream, target, BatchId::new(), Bytes::copy_from_slice(data))
+        let (stream, target, columns) =
+            parse_target_and_columns(default_stream, None, None).map_err(|_| ())?;
+        (
+            stream,
+            target,
+            columns,
+            BatchId::new(),
+            Bytes::copy_from_slice(data),
+        )
     };
 
     if payload.is_empty() {
@@ -257,6 +301,7 @@ fn parse_datagram(data: &[u8], default_stream: &str) -> Result<ParsedDatagram, (
             pinned_route: None,
         },
         payload,
+        columns,
     })
 }
 
@@ -278,6 +323,23 @@ mod tests {
         assert_eq!(parsed.metadata.batch_id, id);
         assert_eq!(parsed.metadata.stream, "db.t");
         assert_eq!(parsed.metadata.target, rouse_core::RouteTarget::Shard(2));
+        assert_eq!(parsed.columns, None);
+        let mut with_cols = Vec::new();
+        with_cols.extend_from_slice(ENVELOPE_MAGIC);
+        with_cols.extend_from_slice(&(11u16).to_le_bytes());
+        with_cols.extend_from_slice(b"db.t(A,B)@3");
+        with_cols.push(0);
+        with_cols.extend_from_slice(b"1,2\n");
+        let parsed_cols = parse_datagram(&with_cols, "db.default").unwrap();
+        assert_eq!(parsed_cols.metadata.stream, "db.t");
+        assert_eq!(
+            parsed_cols.metadata.target,
+            rouse_core::RouteTarget::Shard(3)
+        );
+        assert_eq!(
+            parsed_cols.columns,
+            Some(vec!["A".to_owned(), "B".to_owned()])
+        );
         assert_eq!(parsed.payload, Bytes::from_static(b"payload"));
         assert!(parse_datagram(&[], "db.default").is_err());
         assert!(parse_datagram(b"RU1\x05\x00ab", "db.default").is_err());

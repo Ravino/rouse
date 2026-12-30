@@ -12,8 +12,9 @@ use hyper_util::rt::TokioIo;
 use rouse_agent::ingress::{IngressMetrics, IngressServers};
 use rouse_agent::{AgentConfig, IngressConfig, UdpIngressConfig};
 use rouse_core::{
-    BatchId, BundleHash, Compression, Generation, PoolConfig, ReplicaConfig, RouteTarget,
-    RuntimeSnapshot, SchemaId, SchemaSnapshot, ShardPolicy, SnapshotStore, StreamRoute,
+    BatchId, BundleHash, ColumnMapping, Compression, Generation, PayloadFormat, PoolConfig,
+    PushSchemaRouteConfig, ReplicaConfig, RouteTarget, RuntimeSnapshot, SchemaDefinition,
+    SchemaFormat, SchemaId, SchemaSnapshot, ShardPolicy, SnapshotStore, StreamRoute,
 };
 use rouse_proto::v1::ingest_client::IngestClient;
 use rouse_proto::v1::{
@@ -41,15 +42,37 @@ fn test_snapshot() -> RuntimeSnapshot {
     let mut shards = BTreeMap::new();
     shards.insert(2, "default".to_owned());
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "default".to_owned(),
         policy: ShardPolicy::Explicit,
         shards,
         pools,
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: true,
+        batching: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert("db.events".to_owned(), route);
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        SchemaId(42),
+        SchemaDefinition {
+            id: SchemaId(42),
+            generation: Generation(3),
+            format: SchemaFormat::JsonSchema,
+            subject: "db.events-value".to_owned(),
+            version: 1,
+            definition: r#"{"type":"object"}"#.to_owned(),
+            columns: vec![ColumnMapping {
+                source_path: "value".to_owned(),
+                ch_column: "value".to_owned(),
+                ch_type: "String".to_owned(),
+                nullable: false,
+            }],
+        },
+    );
     let mut snap = RuntimeSnapshot {
         generation: Generation(7),
         bundle_hash: BundleHash::ZERO,
@@ -59,7 +82,7 @@ fn test_snapshot() -> RuntimeSnapshot {
         },
         schemas: SchemaSnapshot {
             generation: Generation(3),
-            schemas: BTreeMap::new(),
+            schemas,
         },
         transforms: Vec::new(),
         created_at_unix_ms: 1_800_000_000_000,
@@ -110,6 +133,9 @@ impl TestHarness {
         .unwrap();
 
         let config = AgentConfig {
+            batching: rouse_agent::BatchingConfig::default(),
+            memory_store: rouse_agent::MemoryStoreConfig::default(),
+            schema_registries: ::std::collections::BTreeMap::new(),
             generation: 7,
             listen_http: http_addr,
             outbox_dir: dir.path().to_owned(),
@@ -283,7 +309,15 @@ async fn http_ingest_acks_after_wal_recovers_and_deduplicates() {
     assert_eq!(entries[0].metadata.target, RouteTarget::Shard(2));
     assert_eq!(entries[0].metadata.schema_id, SchemaId(42));
     assert_eq!(entries[0].metadata.bundle_hash, test_snapshot().bundle_hash);
-    assert_eq!(entries[0].payload, Bytes::from_static(b"hello-wal"));
+    assert_eq!(entries[0].metadata.format, PayloadFormat::ArrowIpc);
+    assert_eq!(entries[0].metadata.row_count, 1);
+    let decoded = rouse_codec::arrow::decode_arrow_ipc(&entries[0].payload).unwrap();
+    let strings = decoded
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()
+        .unwrap();
+    assert_eq!(strings.value(0), "hello-wal");
     wal.shutdown().await.unwrap();
     harness.shutdown().await;
 }
@@ -294,7 +328,7 @@ async fn http_ingest_returns_429_with_retry_after_on_wal_overflow() {
     let (s1, _, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.events")],
+        &[("x-rouse-table", "db.events"), ("x-rouse-format", "native")],
         &[b'a'; 1200],
     )
     .await;
@@ -302,7 +336,7 @@ async fn http_ingest_returns_429_with_retry_after_on_wal_overflow() {
     let (s2, hdrs, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.events")],
+        &[("x-rouse-table", "db.events"), ("x-rouse-format", "native")],
         &[b'b'; 1200],
     )
     .await;
@@ -318,6 +352,11 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     limited.routes.streams.insert(
         "db.limited".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: Some(PushSchemaRouteConfig {
+                mapping_schema_id: Some(42),
+                ..PushSchemaRouteConfig::default()
+            }),
             max_outbox_bytes: Some(1024),
             max_pending_batches: Some(2),
             ..base_route.clone()
@@ -326,6 +365,11 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     limited.routes.streams.insert(
         "db.neighbor".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: Some(PushSchemaRouteConfig {
+                mapping_schema_id: Some(42),
+                ..PushSchemaRouteConfig::default()
+            }),
             max_outbox_bytes: Some(0),
             max_pending_batches: None,
             ..base_route
@@ -338,7 +382,10 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     let (s1, _, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.limited")],
+        &[
+            ("x-rouse-table", "db.limited"),
+            ("x-rouse-format", "native"),
+        ],
         &[b'a'; 600],
     )
     .await;
@@ -348,7 +395,10 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     let (s2, hdrs, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.limited")],
+        &[
+            ("x-rouse-table", "db.limited"),
+            ("x-rouse-format", "native"),
+        ],
         &[b'b'; 600],
     )
     .await;
@@ -359,7 +409,10 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     let (s3, _, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.neighbor")],
+        &[
+            ("x-rouse-table", "db.neighbor"),
+            ("x-rouse-format", "native"),
+        ],
         &[b'c'; 600],
     )
     .await;
@@ -383,7 +436,10 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     let (s4, _, _) = http_post(
         harness.http_addr,
         "/v1/batches",
-        &[("x-rouse-table", "db.limited")],
+        &[
+            ("x-rouse-table", "db.limited"),
+            ("x-rouse-format", "native"),
+        ],
         &[b'd'; 600],
     )
     .await;
@@ -402,13 +458,33 @@ async fn http_ingest_enforces_per_table_quota_and_hot_reload() {
     harness.shutdown().await;
 }
 
+fn sample_arrow_payload() -> Vec<u8> {
+    let arrow_batch = arrow_array::RecordBatch::try_new(
+        std::sync::Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "value",
+            arrow_schema::DataType::Utf8,
+            false,
+        )])),
+        vec![std::sync::Arc::new(arrow_array::StringArray::from(vec![
+            "x".repeat(1800).as_str(),
+        ])) as arrow_array::ArrayRef],
+    )
+    .unwrap();
+    rouse_codec::arrow::encode_arrow_ipc(&arrow_batch)
+        .unwrap()
+        .to_vec()
+}
+
 #[tokio::test]
 async fn grpc_ingest_acks_after_wal_recovers_and_reports_resource_exhausted() {
-    let mut harness = TestHarness::start(2500, None).await;
+    let arrow_payload = sample_arrow_payload();
+    let budget = arrow_payload.len() as u64 + 1600;
+    let mut harness = TestHarness::start(budget, None).await;
     let mut client = IngestClient::connect(format!("http://{}", harness.grpc_addr.unwrap()))
         .await
         .unwrap();
     let batch_id = BatchId::new();
+    let arrow_len = arrow_payload.len() as u64;
     let request = PushBatchRequest {
         metadata: Some(WireMetadata {
             batch_id: batch_id.as_bytes().to_vec(),
@@ -422,12 +498,12 @@ async fn grpc_ingest_acks_after_wal_recovers_and_reports_resource_exhausted() {
             format: WireFormat::ArrowIpc as i32,
             compression: WireCompression::None as i32,
             compression_level: 0,
-            row_count: 4,
-            uncompressed_bytes: 1500,
+            row_count: 1,
+            uncompressed_bytes: arrow_len,
             created_at_unix_ms: 0,
             dedup_token: String::new(),
         }),
-        payload: vec![7u8; 1500],
+        payload: arrow_payload,
         dedup_key: String::new(),
     };
     let resp = client
@@ -467,7 +543,10 @@ async fn grpc_ingest_acks_after_wal_recovers_and_reports_resource_exhausted() {
         .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].metadata.batch_id, batch_id);
-    assert_eq!(entries[0].payload.len(), 1500);
+    assert_eq!(entries[0].metadata.format, PayloadFormat::ArrowIpc);
+    assert_eq!(entries[0].metadata.row_count, 1);
+    let decoded = rouse_codec::arrow::decode_arrow_ipc(&entries[0].payload).unwrap();
+    assert_eq!(decoded.num_rows(), 1);
     wal.shutdown().await.unwrap();
     harness.shutdown().await;
 }
@@ -540,7 +619,14 @@ async fn udp_ingest_drops_oversized_and_acks_only_after_wal() {
         .unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].metadata.batch_id, batch_id);
-    assert_eq!(entries[0].payload, Bytes::from_static(b"udp-payload"));
+    assert_eq!(entries[0].metadata.format, PayloadFormat::ArrowIpc);
+    let decoded = rouse_codec::arrow::decode_arrow_ipc(&entries[0].payload).unwrap();
+    let strings = decoded
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()
+        .unwrap();
+    assert_eq!(strings.value(0), "udp-payload");
     wal.shutdown().await.unwrap();
     harness.shutdown().await;
 }
@@ -563,6 +649,9 @@ async fn http_ingest_enforces_concurrency_budget_before_reading_body() {
     .await
     .unwrap();
     let config = AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: http_addr,
         outbox_dir: dir.path().to_owned(),
@@ -712,6 +801,9 @@ async fn grpc_ingest_enforces_transport_concurrency_and_decoding_limits() {
     .await
     .unwrap();
     let config = AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: http_listener.local_addr().unwrap(),
         outbox_dir: dir.path().to_owned(),

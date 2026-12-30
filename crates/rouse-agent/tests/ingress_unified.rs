@@ -17,8 +17,9 @@ use rouse_agent::{
     AgentConfig, ConfigError, ConfigFormat, IngressConfig, LocalConfigSource, UdpIngressConfig,
 };
 use rouse_core::{
-    BatchId, BundleHash, Compression, Generation, PoolConfig, ReplicaConfig, SchemaSnapshot,
-    ShardPolicy, SnapshotStore, StreamRoute,
+    BatchId, BundleHash, ColumnMapping, Compression, Generation, PayloadFormat, PoolConfig,
+    ReplicaConfig, SchemaDefinition, SchemaFormat, SchemaId, SchemaSnapshot, ShardPolicy,
+    SnapshotStore, StreamRoute,
 };
 use rouse_proto::v1::ingest_client::IngestClient;
 use rouse_proto::v1::{
@@ -45,15 +46,37 @@ fn test_snapshot() -> rouse_core::RuntimeSnapshot {
         },
     );
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "default".to_owned(),
         policy: ShardPolicy::Explicit,
         shards: BTreeMap::new(),
         pools,
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: true,
+        batching: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert("db.events".to_owned(), route);
+    let mut schemas = BTreeMap::new();
+    schemas.insert(
+        SchemaId(1),
+        SchemaDefinition {
+            id: SchemaId(1),
+            generation: Generation(1),
+            format: SchemaFormat::JsonSchema,
+            subject: "db.events-value".to_owned(),
+            version: 1,
+            definition: r#"{"type":"object"}"#.to_owned(),
+            columns: vec![ColumnMapping {
+                source_path: "value".to_owned(),
+                ch_column: "value".to_owned(),
+                ch_type: "String".to_owned(),
+                nullable: false,
+            }],
+        },
+    );
     let mut snap = rouse_core::RuntimeSnapshot {
         generation: Generation(1),
         bundle_hash: BundleHash::ZERO,
@@ -63,7 +86,7 @@ fn test_snapshot() -> rouse_core::RuntimeSnapshot {
         },
         schemas: SchemaSnapshot {
             generation: Generation(1),
-            schemas: BTreeMap::new(),
+            schemas,
         },
         transforms: Vec::new(),
         created_at_unix_ms: 1_800_000_000_000,
@@ -85,6 +108,9 @@ fn agent_config(
     outbox_dir: std::path::PathBuf,
 ) -> AgentConfig {
     AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: http_addr,
         outbox_dir,
@@ -262,9 +288,22 @@ async fn unified_port_serves_http1_grpc_and_udp_ack_into_single_wal() {
         .await
         .unwrap();
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].payload, Bytes::from_static(b"http-payload"));
-    assert_eq!(entries[1].payload, Bytes::from_static(b"grpc-payload"));
-    assert_eq!(entries[2].payload, Bytes::from_static(b"udp-payload"));
+    for entry in &entries {
+        assert_eq!(entry.metadata.format, PayloadFormat::ArrowIpc);
+        assert_eq!(entry.metadata.row_count, 1);
+    }
+    let str_at = |i: usize| -> String {
+        let b = rouse_codec::arrow::decode_arrow_ipc(&entries[i].payload).unwrap();
+        b.column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap()
+            .value(0)
+            .to_owned()
+    };
+    assert_eq!(str_at(0), "http-payload");
+    assert_eq!(str_at(1), "grpc-payload");
+    assert_eq!(str_at(2), "udp-payload");
     assert_eq!(entries[2].metadata.batch_id, udp_batch_id);
 
     servers.shutdown().await;

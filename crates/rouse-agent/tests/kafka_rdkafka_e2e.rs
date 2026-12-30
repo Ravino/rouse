@@ -307,12 +307,16 @@ fn test_snapshot(schema_id: SchemaId, stream: &str) -> Arc<SnapshotStore> {
         },
     );
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "default".to_owned(),
         policy: ShardPolicy::Explicit,
         shards: BTreeMap::new(),
         pools,
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let mut streams = BTreeMap::new();
     streams.insert(stream.to_owned(), route);

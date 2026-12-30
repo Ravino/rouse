@@ -1,15 +1,24 @@
 # Rouse
 
 Rouse — самостоятельный open-source прокси/батчер записи в ClickHouse на Rust (версия `1.2.0`).
-Принимает батчи по HTTP, gRPC и UDP, читает потоки из Kafka, надёжно буферизует их в WAL на диске
-и доставляет пачками в ClickHouse напрямую или через reverse-proxy `rouse-edge`.
+Принимает записи по HTTP, gRPC и UDP, читает потоки из Kafka, буферизует их в дисковом WAL или в
+оперативной памяти (настраивается для каждой таблицы), склеивает мелкие кадры в крупные пачки и
+доставляет их в ClickHouse напрямую или через reverse-proxy `rouse-edge`.
 
 Ключевые свойства:
 - безопасность и предсказуемая конкурентность: `#![forbid(unsafe_code)]` во всех крейтах workspace,
   асинхронный рантайм Tokio и акторная модель хранилища без глобальных мьютексов;
-- долговечность и дедупликация: write-ahead log `RWL1` с групповой синхронизацией (`GroupSync`),
-  непрерывный чекпоинт, дедупликация `RDD1` и `insert_deduplication_token` в ClickHouse,
-  durable DLQ для повреждённых и неразбираемых записей;
+- настоящий батчинг вместо режима «1 кадр = 1 INSERT»: включённый по умолчанию post-WAL coalescer
+  объединяет клиентские пуши и порции Kafka pull одного маршрута в общий `INSERT` с порогами по
+  строкам, байтам и времени ожидания;
+- долговечность и дедупликация: для таблиц со `storage: "disk"` (по умолчанию) write-ahead log
+  `RWL1` с групповой синхронизацией (`GroupSync`), непрерывный чекпоинт, дедупликация `RDD1` и
+  `insert_deduplication_token` в ClickHouse, durable DLQ для неразбираемых записей; для эфемерных
+  таблиц доступно хранение `storage: "memory"` в RAM с режимом ACK `Durability::Relaxed` и
+  принудительным сбросом DLQ на диск;
+- каноническая нормализация push до записи в очередь (JSON, `raw_lines`, `row_binary`, Arrow IPC,
+  Avro/Protobuf/JSON Schema из Schema Registry) к единому Arrow IPC, явные списки колонок и цели
+  `db.table@N(cols)`;
 - строгая валидация входных данных и конфигурации (TOML/YAML, проверка `--lint` / `--check-config`).
 
 ## Возможности
@@ -21,9 +30,14 @@ Rouse — самостоятельный open-source прокси/батчер �
 - **Кодирование и схемы (`rouse-codec`):** декодирование Arrow IPC, JSON, Avro, Protobuf и JSON Schema
   (включая Confluent Schema Registry), VRL-трансформации, кодирование в ClickHouse Native и
   RowBinary (в том числе со сжатием Zstd/LZ4).
-- **Маршрутизация и балансировка:** независимые пулы реплик, явные шарды `db.table@N`,
-  взвешенный выбор реплик SWRR с адаптивной обратной связью EWMA и circuit breaker,
-  а также per-table квоты на очередь в WAL (`max_outbox_bytes`, `max_pending_batches`).
+- **Батчинг и буферизация:** post-WAL coalescer (`[batching]`, включён по умолчанию) склеивает
+  кадры одного потока/маршрута и набора колонок перед `INSERT` в ClickHouse; бэкенд очереди
+  выбирается per-table — дисковый WAL (`storage: "disk"`) или RAM (`storage: "memory"`,
+  лимиты `[memory_store]`, backpressure `429`/`RESOURCE_EXHAUSTED`, durable DLQ на диске).
+- **Маршрутизация и балансировка:** независимые пулы реплик, явные шарды `db.table@N` и цели
+  со списком колонок `db.table@N(c1,c2)`, взвешенный выбор реплик SWRR с адаптивной обратной
+  связью EWMA и circuit breaker, а также per-table квоты на очередь (`max_outbox_bytes`,
+  `max_pending_batches`).
 - **Транспорт до ClickHouse (`rouse-edge`):** bidirectional gRPC `RouseStream` и компактный
   бинарный протокол `tcp-meow` (`RSM1`) с кредитным окном и подтверждением после ответа ClickHouse;
   отмена запросов через `KILL QUERY ... ASYNC` при разрыве соединения; generic HTTP reverse-proxy.
@@ -296,6 +310,258 @@ max_in_flight = 8
 endpoint = "http://127.0.0.1:8123"
 weight = 100
 ```
+
+#### Склейка батчей, хранение в RAM и нормализация push
+
+Rouse склеивает кадры **после** записи в очередь (post-WAL coalescer в `DeliveryLoop`). У пушей
+две ортогональные настройки: `routes.<stream>.schema_validation: bool` (reloadable, по умолчанию
+`false`) и способ склейки. Поле `push_schema` задаёт лишь источник/параметры схемы и само проверку
+**не** включает: при заданном `push_schema` и `schema_validation: false` Rouse пишет `WARN` в лог
+(без URL и кредов) и игнорирует `push_schema` до включения `schema_validation: true`.
+
+- **`schema_validation: true`.** Прежняя строгая нормализация push по схеме (`push_schema` или
+  локальный шаблон) в канонический `ArrowIpc` **до** записи в очередь: ошибки формата/колонок
+  возвращаются синхронно (`400`/`422`/`503` + `Retry-After`), а не через «200 OK → DLQ». Дальше
+  работает общий Arrow-батчер (включая склейку с порциями Kafka pull формата `ArrowIpc` по ключу
+  схемы колонок и шарда). Для позиционных форматов порядок значений задаётся клиентским списком
+  колонок, для именных набор сверяется по имени; перестановка колонок при склейке приводится
+  автоматически.
+- **`schema_validation: false` (по умолчанию).** Данные принимаются сырыми, без валидации типов
+  на входе (их проверяет сам ClickHouse; проблемные кадры после per-entry fallback попадают в DLQ):
+  - `values` (`X-Rouse-Format: values` в HTTP, `x-rouse-format: values` в gRPC metadata): тело —
+    кортежи `(1,'a'),(2,'b')` без `INSERT ... VALUES`. При приёме срезаются внешние ASCII-пробелы
+    и максимум один хвостовой `;`, проверяется обрамление `(`…`)` (иначе синхронный `400`).
+    В очереди кадр хранится как `RawBytes` + `BodyKind::ValuesTuples` + `columns`. Склейка —
+    простая вставка `,` между чанками **без разбора** содержимого (запятые, `;` и скобки внутри
+    строковых литералов не трогаются). В ClickHouse уходит `INSERT INTO t (cols) SETTINGS
+    insert_deduplication_token=... FORMAT Values` с явным списком колонок в бэктиках.
+  - `row_binary` (raw passthrough): чистая байтовая конкатенация без разделителей →
+    `FORMAT RowBinary` с явным `(cols)` (порядок значений = переданному клиентом списку
+    `X-Rouse-Columns`/`(cols)`).
+  - `json` / `json_each_row` (raw passthrough): склейка через один `\n` (внешние `\r\n` у каждого
+    чанка срезаются) → `FORMAT JSONEachRow`. JSON-массив `[...]` отклоняется `400`, принимаются
+    NDJSON/объекты по строкам. Колонки клиента/маршрута попадают в явный `(cols)` SQL.
+  - Колонки в сырой склейке **не переупорядочиваются**: в группу попадают только чанки с точно тем
+    же списком колонок в точно том же порядке (`(b,a)` не склеится с `(a,b)` — это разные группы,
+    каждая уходит своим правильным `INSERT`). Ключ группы также включает шард (`@N`/`Shard(N)`
+    строго отдельно от `DefaultPool`), пул/маршрут и эффективные пороги. Порог `max_rows`
+    срабатывает только если число строк известно по `row_count` всех кадров группы (иначе флаш по
+    `max_bytes` или `max_wait_ms`). `native` остаётся одиночным passthrough, `arrow_ipc` — на
+    Arrow-склейке.
+  - При `schema_validation: false` форматы `avro`/`protobuf` отклоняются синхронно `422`
+    (`schema_validation_required`), а `raw`/`raw_lines` без явного `values` — `422`
+    (`unsupported_raw_body`). Поэтому сырые UDP-пакеты `RU1` (приходят как `RawLines`) получают
+    NACK — для них нужен `schema_validation: true` (со схемой) или передача `values` через
+    цель/HTTP.
+  - При ошибке ClickHouse исходные сырые кадры проверяются по одному со своими исходными
+    `batch_id`/`dedup_token`; повторно отклонённый кадр попадает в durable WAL DLQ с сохранёнными
+    `columns`/`body_kind`. Частичный коммит большого raw `INSERT` до ошибки ClickHouse и окно
+    дедуп-токенов при пересборке групп — ограничение at-least-once raw-режима (смягчается
+    `schema_validation: true` или `batching.enabled: false` на маршруте).
+
+Условие флаша группы — срабатывание **любого** из порогов `max_rows`, `max_bytes`,
+`max_wait_ms`; накопление идёт между проходами доставки с одним общим таймером. Защита от взрыва
+числа групп и памяти — глобальные `max_open_groups` и `max_buffered_bytes` (общий потолок цикла
+доставки). Секция `[batching]` — **startup-only**.
+
+Пороги можно переопределить для отдельного маршрута блоком `routes.<stream>.batching` с
+необязательными `enabled`, `max_rows`, `max_bytes`, `max_wait_ms` (`null`/отсутствие = наследовать
+глобальный `[batching]`). Это **reloadable** настройка: старые открытые группы флашатся по своим
+прежним порогам и дедлайну, новые кадры формируют группы с новыми порогами. Значения порогов должны
+быть `> 0`, а `max_bytes` маршрута — не больше глобального `max_buffered_bytes`. `enabled: true` на
+маршруте включает склейку для него даже при глобальном `[batching].enabled = false` (работает и
+после hot-reload). Поля `schema_validation` и `batching` сериализуются с `skip_serializing_if`
+(`false`/`None` опускаются), поэтому `bundle_hash` прежних бандлов не меняется.
+
+Ключ склейки включает базовую таблицу, `RouteTarget` (`Shard(N)` или `DefaultPool`), пул/маршрут,
+`route_generation`, формат и отпечаток схемы колонок:
+
+- Явный шард `@N` склеивается только с тем же шардом `N` и отправляется строго в него; в SQL
+  подставляется базовое имя таблицы без `@N`.
+- В Arrow-режиме (`schema_validation: true`) перестановка одних и тех же колонок склейке не
+  мешает (порядок приводится без копирования данных), а разные подмножества колонок (например,
+  1, 5 и 20 колонок из 20) не смешиваются и не добиваются
+  `NULL`. Каждое подмножество уходит отдельным `INSERT` с явным экранированным списком колонок:
+  ``INSERT INTO `db`.`t` (`a`,`c`) SETTINGS insert_deduplication_token = '...' FORMAT Native``
+  (имена колонок заключаются в бэктики, внутренний `` ` `` удваивается). Опущенные колонки заполняет
+  сам ClickHouse по своим `DEFAULT`.
+- Склеенная группа получает детерминированный `dedup_token` из исходных `batch_id` и колонок (на
+  retry он тот же; для группы из одного кадра сохраняется исходный токен). При постоянной ошибке
+  ClickHouse (`Permanent`/`Config`) группа не отправляется в DLQ целиком: каждый исходный кадр
+  повторяется отдельно со своим исходным `batch_id`/`dedup_token` и при повторной постоянной ошибке
+  попадает в дисковый durable DLQ индивидуально. При сбое самой операции `mark_dlq` повторяется
+  только `mark_dlq` (per-entry), без повторного `INSERT`.
+
+Пример YAML новых секций (ключи и значения по умолчанию совпадают с `config.rs` и `route.rs`):
+
+```yaml
+batching:                        # startup-only, секция включена по умолчанию
+  enabled: true
+  max_rows: 100000
+  max_bytes: 33554432            # 32 MiB
+  max_wait_ms: 50
+  max_buffered_bytes: 268435456  # 256 MiB, должно быть >= max_bytes
+  max_open_groups: 128
+
+memory_store:                    # startup-only, лимиты RAM для storage: memory
+  max_bytes: 536870912           # 512 MiB, > 0
+  max_entries: 262144            # > 0
+
+schema_registries:               # startup-only профили SR (для push и переиспользования)
+  main_sr:
+    url: "http://127.0.0.1:8081"
+    wire_format: auto            # off | auto | required — Confluent wire framing
+    # basic_auth: { username: "sr-reader", password: "<из-секрет-хранилища>" }
+    # ca_pem: "<PEM корневого CA>"
+
+routes:
+  "db.events":
+    storage: "disk"              # disk (по умолчанию, WalOutbox) | memory (startup-only)
+    # Для storage: "memory" дополнительно действуют per-table max_outbox_bytes / max_pending_batches.
+  "db.metrics_mem":
+    storage: "memory"            # InMemoryOutbox, ACK с Durability::Relaxed
+    schema_validation: true      # reloadable, default false; включает нормализацию по push_schema
+    batching:                    # reloadable override порогов (None = наследовать [batching])
+      enabled: true              # может включить склейку при глобальном [batching].enabled = false
+      max_rows: 50000
+      max_bytes: 16777216        # <= глобального batching.max_buffered_bytes
+      # max_wait_ms: 100
+    push_schema:                 # hot-reloadable (защищено route_generation в ключе склейки)
+      registry: "main_sr"        # имя профиля из schema_registries
+      mapping_schema_id: 42      # ID локального шаблона ColumnMapping из schemas
+      # default_schema_id: 43    # ID схемы при отсутствии X-Rouse-Schema-Id / Confluent-заголовка
+      wire_format: "auto"        # off | auto | required (режим Confluent-префикса 0x00+u32 BE)
+      # subject: "events-value"  # явный subject для поиска шаблона маппинга
+      # raw_source_path: "msg"   # ch_column/source_path для одноколоночного raw-формата
+
+kafka_pull:
+  - stream: "db.metrics_mem"
+    # ... bootstrap_servers, topics, group_id и остальные обязательные поля ...
+    record_format: "raw_lines"   # опционально: arrow_ipc | raw_lines (по умолчанию null — прежний режим)
+    record_columns: ["ts", "host", "value"]  # колонки для позиционного raw_lines
+```
+
+`[schema_registries]` использует тип `KafkaSchemaRegistryConfigDto` (обязательное поле только
+`url`; `basic_auth`, `ca_pem`, `connect_timeout_ms`, `request_timeout_ms`, `max_attempts`,
+`cache_max_entries`, `negative_cache_ttl_ms` и остальные поля — как у `kafka_pull.schema_registry`).
+Клиент SR для push работает при сборке с фичами `arrow` и `schemas` (фича `kafka` не требуется) и
+кэширует схемы (LRU, negative cache, single-flight). Изменение `[batching]`, `[memory_store]`,
+`[schema_registries]` и `routes.*.storage` на hot reload отклоняется с ошибкой `StartupOnlyChanged`.
+
+##### Цель `db.table@N(cols)` и передача колонок
+
+Единый парсер `parse_target_and_columns` поддерживает формы `db.t`, `db.t@3`, `db.t(A,B)`,
+`db.t@3(A,B)` и `db.t(A,B)@3`. Если список задан и в скобках, и в заголовке/metadata, они обязаны
+совпадать поэлементно. Номер шарда в цели не может противоречить явному шарду из заголовка или
+metadata, дубликаты и пустые имена колонок отклоняются — всё это ошибка `400` (`INVALID_ARGUMENT`
+в gRPC).
+
+Способ передачи колонок по протоколам:
+- суффикс цели `(col1,col2)` (в том числе в строке `stream` UDP-конверта `RU1` — сам формат
+  конверта `RU1` не изменился);
+- HTTP-заголовок `X-Rouse-Columns: a,c`;
+- gRPC metadata `x-rouse-columns` (формат тела также задаётся metadata `x-rouse-format`).
+
+Для позиционных форматов (`row_binary`, `raw_lines`, позиционный JSON-массив) порядок значений
+соответствует клиентскому списку колонок. Для именных форматов (`json`, Arrow IPC) набор колонок
+сверяется по имени с клиентским списком — несовпадение даёт синхронный `4xx`.
+
+##### Форматы пуша, заголовки и MIME
+
+| `X-Rouse-Format` (HTTP) / `x-rouse-format` (gRPC) | Псевдонимы / MIME при отсутствии заголовка | Нормализация и ограничения |
+|---|---|---|
+| `json`, `json_each_row`, `json_schema` | `Content-Type: application/json` | Декодируется в канонический Arrow IPC до записи в очередь |
+| `raw_lines`, `raw`, `raw_bytes` | пустой `Content-Type` или `application/octet-stream` | Простое разделение по `,` **без** CSV-кавычек RFC 4180; схема из локального шаблона или `push_schema` |
+| `row_binary`, `rowbinary` | — | Декодируется декодером `rouse-codec` по схеме маршрута |
+| `arrow_ipc`, `arrow` | — | Проверяется и приводится к каноническому Arrow IPC с метаданными `ch_type` маршрута |
+| `avro`, `protobuf` (`proto`), `json_schema` через SR | `application/avro`, `application/protobuf`, `application/json` | Схема из Schema Registry (`push_schema.registry`) + локальный маппинг колонок |
+| `native` | — | Только passthrough: не декодируется и не склеивается; с явным списком колонок возвращает ошибку |
+| `values` | — | Кортежи `(…),(…)` без `INSERT ... VALUES`; при `schema_validation: false` сырая склейка через `,` → `FORMAT Values` |
+
+Строки таблицы про декодирование в Arrow IPC относятся к режиму `schema_validation: true`; при
+`schema_validation: false` форматы `json`/`json_each_row` и `row_binary` идут сырым passthrough
+(см. выше), а `avro`/`protobuf` и `raw`/`raw_lines` отклоняются `422`.
+
+Схема маппинга колонок берётся из локального шаблона (`{stream}-value` в `schemas`,
+`push_schema.mapping_schema_id` или `subject` из `push_schema`) либо из Schema Registry при
+`push_schema.registry`. Для Confluent wire framing (`0x00 + u32 BE` schema ID) режим задаётся
+полем `push_schema.wire_format` (`off` | `auto` | `required`); приоритет выбора режима: явное
+`push_schema.wire_format` → режим `wire_format` профиля SR (при указанном `registry`) → `off`.
+ID схемы передаётся заголовком `X-Rouse-Schema-Id` (HTTP) либо Confluent-префиксом.
+
+Совместимость схемы проверяется локально — компиляцией `ColumnMapping`/`ch_type` и валидацией
+значений; вызовов SR `/compatibility` не выполняется. Коды ошибок push (до записи в outbox):
+- HTTP `400` — битый формат/синтаксис, некорректный Confluent-заголовок, список колонок или шард;
+  gRPC `INVALID_ARGUMENT` (в т.ч. `unprocessable_schema` для `Unprocessable`: в gRPC обе группы
+  ошибок схемы/данных имеют код `INVALID_ARGUMENT` с различением по префиксу сообщения);
+- HTTP `422` — `unknown_schema_id` (404 от SR), `no_mapping` / `invalid_mapping` (нет маппинга или
+  он невалиден), ошибка валидации схемы;
+- HTTP `503` с заголовком `Retry-After` — временный сбой Schema Registry (пуш можно безопасно
+  повторить); в gRPC — `UNAVAILABLE` с metadata `retry-after`.
+
+##### Гарантии и практические ограничения
+
+- **Скорость приёма на дисковых таблицах.** Благодаря coalescer число `INSERT` в ClickHouse мало,
+  но скорость приёма миллионов мелких пушей в `storage: "disk"` ограничена не числом запросов в
+  ClickHouse, а групповой синхронизацией WAL на диске (`GroupSync` / `fdatasync`) при приёме каждого
+  запроса. Это ожидаемая цена долговечного ACK; для эфемерных потоков и подов Kubernetes без
+  требования пережить рестарт пода предусмотрен `storage: "memory"`.
+- **Режим `storage: "memory"`.** Очередь `InMemoryOutbox` живёт в RAM, но post-WAL склейка и
+  доставка такие же, как у дисковых таблиц. ACK выполняется с `Durability::Relaxed`: при падении
+  процесса или перезапуске пода недоставленные данные из RAM теряются. При переполнении лимитов
+  RAM или per-table квот push получает backpressure: HTTP `429` с `Retry-After`, gRPC
+  `RESOURCE_EXHAUSTED` (для Kafka pull срабатывает встроенная пауза партиций) — процесс не падает
+  от OOM. Поведение остальных таблиц не меняется.
+- **DLQ для memory.** При постоянной ошибке ClickHouse или ошибке декодирования/poison в Kafka
+  батчи помещаются в RAM-DLQ, откуда фоновый перенос (опрос каждые 50 мс) сбрасывает их в
+  долговечный дисковый DLQ `WalOutbox`: запись удаляется из RAM и помечается разрешённой для
+  коммита Kafka offsets только после успешной синхронизации на диске.
+- **Kafka offsets и дедупликация на memory-маршрутах.** Дисковый `kafka_dedup.log` для таких
+  маршрутов не пишется и фильтр по нему не применяется. Offsets не коммитятся при записи в RAM:
+  внутренний тик раз в 500 мс коммитит только непрерывный префикс сообщений, уже доставленных в
+  ClickHouse (или durable записанных в дисковый DLQ); при rebalance `Revoked` коммит отозванных
+  партиций не выполняется. При жёстком перезапуске и при штатном shutdown (отдельного финального
+  коммита в конце цикла нет) недокоммиченный хвост перечитывается — возможны редкие дубли в окне
+  до последнего коммита (at-least-once), зато потерь из-за дедуп-журнала нет. Дубли можно закрыть
+  на стороне ClickHouse (`ReplicatedMergeTree` / дедупликация по ключу).
+- **Окно дедупликации coalescer при падении.** Остаётся классическое at-least-once окно между
+  коммитом `INSERT` в ClickHouse и подтверждением в outbox: после падения в этом узком окне новая
+  сборка группы может получить новый общий токен (для группы из одного кадра исходный токен
+  сохраняется). Сама пакетная отметка подтверждений (`mark_delivered_many`) пишет чанки до 4096
+  sequence одним кадром `FrameKind::DeliveredMany` (CRC32C общего формата заголовка), делает один
+  `fdatasync`, затем применяет в памяти и продвигает чекпоинт один раз (вместо `N` отдельных
+  `fdatasync` и перезаписей чекпоинта). При обрыве до `fdatasync` неподтверждённый хвост усекается
+  при recovery и кадры перечитываются, а непрерывный чекпоинт не перепрыгивает ни одного `Pending`.
+- **Дедупликация ClickHouse.** `insert_deduplication_token` работает в `ReplicatedMergeTree` и в
+  обычных `MergeTree` только при явно включённом `non_replicated_deduplication_window > 0`: по
+  умолчанию у нереплицируемых `MergeTree` окно равно `0` и сервер игнорирует токены (свойство
+  ClickHouse, не Rouse). Rouse сознательно **не** сортирует строки внутри батча по `ORDER BY`
+  таблицы (ClickHouse MergeTree сам сортирует каждый вставляемый part по полному `ORDER BY`) и
+  строго держит явный список `(cols)` при склейке: отсутствующие в поднаборе колонки ClickHouse
+  заполняет своими `DEFAULT`, Rouse их не добивает `NULL` (включая колонки ключа сортировки).
+- **Метрики батчера и RAM-очереди (Prometheus, без label `stream`):**
+  `rouse_batching_open_groups{storage="disk"|"memory"}` и
+  `rouse_batching_buffered_bytes{storage="disk"|"memory"}` — число открытых групп и байты в них;
+  `rouse_batching_flushes_total{reason="rows"|"bytes"|"deadline"|"pressure"|"shutdown"}` — флаши по
+  причинам (набор строк, размер, таймер, давление памяти, выключение);
+  `rouse_memory_outbox_pending_batches`, `rouse_memory_outbox_pending_bytes`,
+  `rouse_memory_outbox_dlq_batches` — размер RAM-очереди и RAM-DLQ.
+
+##### Миграция при обновлении / изменение дефолта `schema_validation=false`
+
+- В предыдущей сборке ветки пуши декодировались в Arrow всегда; теперь дефолт —
+  `schema_validation: false`. Существующим маршрутам, которые используют `push_schema` (Schema
+  Registry на пуше) или рассчитывают на нормализацию `JSONEachRow`/`RowBinary`/сырых строк в Arrow,
+  нужно **явно выставить `schema_validation: true`** на маршруте. Иначе `push_schema` игнорируется
+  (`WARN`), `avro`/`protobuf` получают `422` (`schema_validation_required`), а `raw`/`raw_lines`
+  и UDP `RawLines` — `422` (`unsupported_raw_body`) / NACK.
+- Клиентам, которые уже шлют готовые SQL-кортежи через запятую, прежний путь «склеить текст как
+  есть» теперь включается явно заголовком `X-Rouse-Format: values` (gRPC — `x-rouse-format:
+  values`). Схема для него не нужна, а работает он быстрее — без декодирования в Arrow.
+- Откат на старый бинарь: кадры с непустыми `columns`/`body_kind` пишутся в версиях кадра WAL v3/v4
+  (прежние кадры v1/v2 неизменны и читаются как раньше), а `dlq.log` расширен этими полями. Перед
+  downgrade сначала доставьте очередь новым бинарём до отсутствия необработанных v3/v4-записей в
+  WAL и `dlq.log` — старый бинарь их не прочитает.
 
 ### Control plane и P2P offload
 
@@ -635,6 +901,16 @@ let engine = KafkaPullEngine::from_snapshot(
 
 - **Kafka pull:** гарантия at-least-once — при жёстком падении процесса или ОС между записью в WAL
   и фиксацией `kafka_dedup.log` после рестарта со сдвигом границ батча возможен повтор строк.
+- **Таблицы `storage: "memory"`:** данные в RAM подтверждаются с `Durability::Relaxed` и теряются
+  при падении/рестарте до доставки; для Kafka pull на таких маршрутах commit offsets идёт тиком
+  (500 мс) по доставленному префиксу без `kafka_dedup.log`, поэтому возможны повторные чтения хвоста.
+- **Склейка и форматы push:** post-WAL coalescer не склеивает формат `native` (passthrough),
+  а при аварии между `INSERT` в ClickHouse и подтверждением в WAL новая сборка merged-группы может
+  повторить строки с новым общим токеном. В сыром режиме (`schema_validation: false`, дефолт)
+  возможен частичный коммит большого raw `INSERT` до ошибки ClickHouse, а `raw_lines` при
+  включённой валидации разделяется по запятой без CSV-кавычек. Перед откатом на старый бинарь
+  необходимо доставить очередь, чтобы не осталось WAL-кадров v3/v4 и расширенных записей `dlq.log`
+  с `columns`/`body_kind`.
 - **Kafka TLS:** mTLS (клиентские сертификат и ключ) в текущей версии не поддерживается.
 - **OpenTelemetry:** перед откатом на бинарь без фичи `otel` требуется drain traced WAL frame v2;
   UDP и `tcp-meow` не переносят trace-контекст, redrive из DLQ начинает новый трейс.

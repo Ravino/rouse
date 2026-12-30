@@ -1,6 +1,6 @@
 //! Выделенный поток-актор WAL: group commit, индекс активных записей, retention и recovery.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::error::OutboxError;
 use crate::outbox::{
-    Checkpoint, DlqEntry, DlqReason, Durability, NewOutboxEntry, OutboxAck, OutboxCursor,
+    BodyKind, Checkpoint, DlqEntry, DlqReason, Durability, NewOutboxEntry, OutboxAck, OutboxCursor,
     OutboxEntry, ReadLimits, TableQuota,
 };
 
@@ -32,7 +32,7 @@ use super::dedup::{
 };
 use super::frame::{
     CRC_LEN, FIXED_HEADER_LEN, FrameKind, PreparedFrame, decode_metadata_block, frame_version,
-    metadata_block_len, parse_header,
+    parse_header,
 };
 use super::metrics::{WalMetrics, WalSyncFile, timed_sync_data};
 
@@ -41,6 +41,9 @@ use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
 
 #[cfg(feature = "otel")]
 const MAX_GROUP_SYNC_LINKS: usize = 128;
+
+/// Максимальное число sequence в одном кадре `DeliveredMany` (один кадр + один `fdatasync`).
+const MAX_DELIVERED_CHUNK: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryStatus {
@@ -54,21 +57,14 @@ pub(crate) struct IndexedEntry {
     segment_id: u64,
     offset: u64,
     frame_bytes: u64,
+    /// Фактическая длина metadata-блока на диске (`header.metadata_len`), определяющая смещение payload.
+    meta_len: u32,
+    columns: Vec<String>,
+    body_kind: BodyKind,
     status: EntryStatus,
     #[cfg(feature = "otel")]
     trace_context: Option<rouse_core::TraceContext>,
     _permits: Option<HeldPermits>,
-}
-
-impl IndexedEntry {
-    /// Длина metadata-блока на диске (включая trace-блок v2), определяющая смещение payload.
-    fn metadata_block_len(&self) -> Result<usize, OutboxError> {
-        #[cfg(feature = "otel")]
-        let trace_context = self.trace_context.as_ref();
-        #[cfg(not(feature = "otel"))]
-        let trace_context = None;
-        metadata_block_len(&self.metadata, trace_context)
-    }
 }
 
 pub(crate) struct SegmentInfo {
@@ -271,6 +267,10 @@ pub(crate) enum Command {
         batch_id: BatchId,
         reply: oneshot::Sender<Result<(), OutboxError>>,
     },
+    MarkDeliveredMany {
+        batch_ids: Vec<BatchId>,
+        reply: oneshot::Sender<Result<(), OutboxError>>,
+    },
     MarkDlq {
         batch_id: BatchId,
         reason: DlqReason,
@@ -316,6 +316,10 @@ impl std::fmt::Debug for Command {
             Self::MarkDelivered { batch_id, .. } => {
                 f.debug_tuple("MarkDelivered").field(batch_id).finish()
             }
+            Self::MarkDeliveredMany { batch_ids, .. } => f
+                .debug_tuple("MarkDeliveredMany")
+                .field(&batch_ids.len())
+                .finish(),
             Self::MarkDlq { batch_id, .. } => f.debug_tuple("MarkDlq").field(batch_id).finish(),
             Self::Read { cursor, .. } => f.debug_tuple("Read").field(cursor).finish(),
             Self::Lookup { batch_id, .. } => f.debug_tuple("Lookup").field(batch_id).finish(),
@@ -377,6 +381,8 @@ struct WalActor {
 pub(crate) enum FaultKind {
     SegmentEnospc,
     DeliveredEnospc,
+    /// Однократный сбой `fdatasync` сегмента ПОСЛЕ записи кадра в page cache.
+    SegmentSyncFail,
     DedupShortWrite,
     DlqEnospc,
 }
@@ -735,24 +741,23 @@ fn scan_segment(
         let meta_bytes = &body[..header.metadata_len as usize];
         match header.kind {
             FrameKind::Batch => {
-                let (metadata, _trace_context) =
-                    match decode_metadata_block(meta_bytes, header.version) {
-                        Ok(pair) => pair,
-                        Err(reason) => {
-                            return classify_bad_frame(
-                                is_last,
-                                &file,
-                                offset,
-                                file_len,
-                                first_sequence,
-                                max_sequence,
-                                path,
-                                id,
-                                config.max_frame_bytes,
-                                reason,
-                            );
-                        }
-                    };
+                let decoded = match decode_metadata_block(meta_bytes, header.version) {
+                    Ok(decoded) => decoded,
+                    Err(reason) => {
+                        return classify_bad_frame(
+                            is_last,
+                            &file,
+                            offset,
+                            file_len,
+                            first_sequence,
+                            max_sequence,
+                            path,
+                            id,
+                            config.max_frame_bytes,
+                            reason,
+                        );
+                    }
+                };
                 if header.sequence <= *last_frame_sequence {
                     return Ok(ScanOutcome::Corrupt {
                         offset,
@@ -763,22 +768,27 @@ fn scan_segment(
                     });
                 }
                 *last_frame_sequence = header.sequence;
-                wal_batches.push((metadata.batch_id, header.sequence));
+                wal_batches.push((decoded.metadata.batch_id, header.sequence));
                 if header.sequence > checkpoint_contiguous {
                     if first_sequence == 0 {
                         first_sequence = header.sequence;
                     }
                     max_sequence = header.sequence;
+                    #[cfg(not(feature = "otel"))]
+                    let _ = decoded.trace_context;
                     entries.insert(
                         header.sequence,
                         IndexedEntry {
-                            metadata,
+                            metadata: decoded.metadata,
                             segment_id: id,
                             offset,
                             frame_bytes: total_len,
+                            meta_len: header.metadata_len,
+                            columns: decoded.columns,
+                            body_kind: decoded.body_kind,
                             status: EntryStatus::Pending,
                             #[cfg(feature = "otel")]
-                            trace_context: _trace_context,
+                            trace_context: decoded.trace_context,
                             _permits: None,
                         },
                     );
@@ -801,6 +811,86 @@ fn scan_segment(
                     && entry.status == EntryStatus::Pending
                 {
                     entry.status = EntryStatus::Delivered;
+                }
+            }
+            FrameKind::DeliveredMany => {
+                // CRC32C всего кадра уже проверен выше. Любая семантическая/длина ошибка
+                // последнего кадра в хвосте классифицируется как torn tail через `classify_bad_frame`,
+                // чтобы применить строго all-or-nothing или не применить ничего.
+                let max_known_sequence = (*last_frame_sequence).max(checkpoint_contiguous);
+                let payload = &body[header.metadata_len as usize..crc_offset];
+                let mut bad_reason: Option<String> = None;
+                if header.metadata_len != 0 {
+                    bad_reason = Some("DeliveredMany с непустым metadata-блоком".to_owned());
+                } else if header.sequence == 0 || header.sequence > max_known_sequence {
+                    bad_reason = Some(format!(
+                        "некорректный max sequence в DeliveredMany: {}",
+                        header.sequence
+                    ));
+                }
+                let mut seqs: Vec<u64> = Vec::new();
+                if bad_reason.is_none() {
+                    if payload.len() < 4 {
+                        bad_reason = Some("обрезанный payload DeliveredMany".to_owned());
+                    } else {
+                        let count =
+                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                as usize;
+                        let expected = count.checked_mul(8).and_then(|n| n.checked_add(4));
+                        if count == 0 || expected != Some(payload.len()) {
+                            bad_reason = Some(format!(
+                                "некорректная длина payload DeliveredMany: count={count}, len={}",
+                                payload.len()
+                            ));
+                        } else {
+                            seqs.reserve(count);
+                            let mut prev = 0u64;
+                            for i in 0..count {
+                                let start = 4 + i * 8;
+                                let seq = u64::from_le_bytes(
+                                    payload[start..start + 8]
+                                        .try_into()
+                                        .map_err(|_| OutboxError::Codec("seq".into()))?,
+                                );
+                                if seq == 0 || seq <= prev || seq > max_known_sequence {
+                                    bad_reason = Some(format!(
+                                        "некорректный sequence {seq} внутри DeliveredMany (prev={prev})"
+                                    ));
+                                    break;
+                                }
+                                prev = seq;
+                                seqs.push(seq);
+                            }
+                            if bad_reason.is_none() && seqs.last().copied() != Some(header.sequence)
+                            {
+                                bad_reason = Some(
+                                    "header.sequence не равен max sequence в DeliveredMany"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) = bad_reason {
+                    return classify_bad_frame(
+                        is_last,
+                        &file,
+                        offset,
+                        file_len,
+                        first_sequence,
+                        max_sequence,
+                        path,
+                        id,
+                        config.max_frame_bytes,
+                        reason,
+                    );
+                }
+                for seq in seqs {
+                    if let Some(entry) = entries.get_mut(&seq)
+                        && entry.status == EntryStatus::Pending
+                    {
+                        entry.status = EntryStatus::Delivered;
+                    }
                 }
             }
         }
@@ -1190,6 +1280,10 @@ impl WalActor {
                 segment_id: self.active_segment.id,
                 offset,
                 frame_bytes: frame.total_len,
+                meta_len: u32::try_from(frame.metadata.len())
+                    .map_err(|_| OutboxError::FrameOverflow)?,
+                columns: entry.columns,
+                body_kind: entry.body_kind,
                 status: EntryStatus::Pending,
                 #[cfg(feature = "otel")]
                 trace_context: entry.trace_context,
@@ -1351,6 +1445,86 @@ impl WalActor {
         }
     }
 
+    fn process_mark_delivered_many(&mut self, batch_ids: &[BatchId]) -> Result<(), OutboxError> {
+        self.ensure_writable()?;
+        if batch_ids.is_empty() {
+            return Ok(());
+        }
+        // Фаза пре-валидации: ни одной записи на диск и ни одной мутации памяти до конца цикла.
+        let mut seq_set = BTreeSet::new();
+        for batch_id in batch_ids {
+            let Some(seq) = self.dedup_index.get(batch_id) else {
+                continue;
+            };
+            let Some(stored) = self.entries.get(&seq) else {
+                continue;
+            };
+            match stored.status {
+                EntryStatus::Pending => {
+                    seq_set.insert(seq);
+                }
+                EntryStatus::Delivered => {}
+                EntryStatus::Dlq => {
+                    return Err(OutboxError::InvalidTransition {
+                        batch_id: *batch_id,
+                        current: "Dlq",
+                        requested: "Delivered",
+                    });
+                }
+            }
+        }
+        if seq_set.is_empty() {
+            return Ok(());
+        }
+        let sorted: Vec<u64> = seq_set.into_iter().collect();
+        for chunk in sorted.chunks(MAX_DELIVERED_CHUNK) {
+            let Some(&max_seq) = chunk.last() else {
+                continue;
+            };
+            let mut payload = Vec::with_capacity(4 + chunk.len() * 8);
+            payload.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for &seq in chunk {
+                payload.extend_from_slice(&seq.to_le_bytes());
+            }
+            let frame = PreparedFrame::encode(
+                FrameKind::DeliveredMany,
+                max_seq,
+                Vec::new(),
+                Bytes::from(payload),
+                frame_version(false),
+            )?;
+            self.maybe_rotate(frame.total_len)?;
+            // При ошибке записи `write_segment_frame` уже откатил хвост (или выставил `broken`),
+            // а память `entries`/чекпоинт не тронуты.
+            self.write_segment_frame(&frame)?;
+            // Размер файла в page cache действительно вырос; статусы меняем только после `fdatasync`.
+            self.active_segment.size_bytes = self
+                .active_segment
+                .size_bytes
+                .saturating_add(frame.total_len);
+            #[cfg(test)]
+            if self.fault == Some(FaultKind::SegmentSyncFail) {
+                self.fault = None;
+                return Err(OutboxError::Io(std::io::Error::from_raw_os_error(5)));
+            }
+            timed_sync_data(&self.active_file, &self.metrics, WalSyncFile::Segment)?;
+
+            self.active_segment.max_sequence = self.active_segment.max_sequence.max(max_seq);
+            for &seq in chunk {
+                if let Some(entry) = self.entries.get_mut(&seq)
+                    && entry.status == EntryStatus::Pending
+                {
+                    entry.status = EntryStatus::Delivered;
+                    let stream = entry.metadata.stream.clone();
+                    let frame_bytes = entry.frame_bytes;
+                    self.release_table_pending(&stream, frame_bytes);
+                }
+            }
+            self.advance_checkpoint()?;
+        }
+        Ok(())
+    }
+
     fn process_mark_dlq(
         &mut self,
         batch_id: BatchId,
@@ -1372,6 +1546,8 @@ impl WalActor {
                 metadata: stored.metadata.clone(),
                 payload: self.read_payload_for_entry(sequence)?,
                 sequence,
+                columns: stored.columns.clone(),
+                body_kind: stored.body_kind,
                 #[cfg(feature = "otel")]
                 trace_context: stored.trace_context.clone(),
             },
@@ -1476,7 +1652,7 @@ impl WalActor {
             .entries
             .get(&sequence)
             .ok_or_else(|| OutboxError::Codec("запись не найдена для чтения payload".into()))?;
-        let meta_len = stored.metadata_block_len()?;
+        let meta_len = usize::try_from(stored.meta_len).map_err(|_| OutboxError::FrameOverflow)?;
         let path = self.segment_path_for(stored.segment_id)?;
         let file = File::open(path)?;
         let payload_len = stored
@@ -1509,7 +1685,8 @@ impl WalActor {
             if out.len() >= limits.max_entries {
                 break;
             }
-            let meta_len = stored.metadata_block_len()?;
+            let meta_len =
+                usize::try_from(stored.meta_len).map_err(|_| OutboxError::FrameOverflow)?;
             let payload_len = stored
                 .frame_bytes
                 .saturating_sub((FIXED_HEADER_LEN + meta_len + CRC_LEN) as u64);
@@ -1530,6 +1707,8 @@ impl WalActor {
                 metadata: stored.metadata.clone(),
                 payload: Bytes::from(buf),
                 sequence: *seq,
+                columns: stored.columns.clone(),
+                body_kind: stored.body_kind,
                 #[cfg(feature = "otel")]
                 trace_context: stored.trace_context.clone(),
             });
@@ -1593,6 +1772,7 @@ pub(crate) fn spawn_actor(
 fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<AtomicBool>) {
     let mut group: Vec<Command> = Vec::with_capacity(actor.config.group_commit_max_commands);
     let mut shutting_down = false;
+    let mut graceful_shutdown_done = false;
     while !shutting_down {
         let first = match rx.recv() {
             Ok(cmd) => cmd,
@@ -1714,6 +1894,10 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
                     let res = actor.process_mark_delivered(batch_id);
                     pending_transitions.push((res, reply));
                 }
+                Command::MarkDeliveredMany { batch_ids, reply } => {
+                    let res = actor.process_mark_delivered_many(&batch_ids);
+                    pending_transitions.push((res, reply));
+                }
                 Command::MarkDlq {
                     batch_id,
                     reason,
@@ -1784,11 +1968,16 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
         }
         if let Some(reply) = shutdown_reply {
             let res = actor.process_shutdown();
+            graceful_shutdown_done = true;
             let _ = reply.send(res);
         }
     }
     stopped.store(true, Ordering::Release);
-    let _ = actor.process_shutdown();
+    // При явном `Command::Shutdown` синхронизация уже выполнена до ответа вызывающему: повторный
+    // `process_shutdown` здесь писал бы `checkpoint.bin.tmp` параллельно с уже открытым новым WAL.
+    if !graceful_shutdown_done {
+        let _ = actor.process_shutdown();
+    }
 }
 
 #[cfg(feature = "otel")]

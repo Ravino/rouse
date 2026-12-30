@@ -16,6 +16,31 @@ pub enum EgressTarget {
     RouseEdge,
 }
 
+/// Формат `FORMAT ...` в SQL INSERT для ClickHouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertFormat {
+    /// ClickHouse `FORMAT Native` (блочный формат с заголовками).
+    Native,
+    /// ClickHouse `FORMAT RowBinary` (позиционный поток строк).
+    RowBinary,
+    /// ClickHouse `FORMAT Values` (кортежи `(…),(…)`).
+    Values,
+    /// ClickHouse `FORMAT JSONEachRow` (NDJSON).
+    JsonEachRow,
+}
+
+impl InsertFormat {
+    /// Имя формата в SQL `FORMAT ...`.
+    pub const fn sql_name(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::RowBinary => "RowBinary",
+            Self::Values => "Values",
+            Self::JsonEachRow => "JSONEachRow",
+        }
+    }
+}
+
 /// Неизменяемый батч для одной попытки доставки.
 ///
 /// При повторе (`attempt + 1`) `batch_id` и `dedup_token` сохраняются, а `query_id`
@@ -24,8 +49,14 @@ pub enum EgressTarget {
 pub struct EgressBatch {
     /// Метаданные батча, зафиксированные в WAL.
     pub metadata: BatchMetadata,
-    /// Полезная нагрузка (Native или RowBinary для ClickHouse).
+    /// Полезная нагрузка (Native, RowBinary, Values или JSONEachRow для ClickHouse).
     pub payload: Bytes,
+    /// Явный упорядоченный список колонок для `INSERT INTO table (col1, col2, ...)`
+    /// (`None` — INSERT без списка колонок, например для `Native` passthrough или порядка таблицы).
+    pub columns: Option<std::sync::Arc<[String]>>,
+    /// Явный формат `FORMAT ...` в SQL: имеет приоритет над `metadata.format` и означает,
+    /// что `payload` уже содержит готовые сырые байты этого формата (Arrow-кодер не вызывается).
+    pub insert_format: Option<InsertFormat>,
     /// Стабильный `insert_deduplication_token`.
     pub dedup_token: String,
     /// Номер попытки доставки (0 — первая).
@@ -55,6 +86,8 @@ impl EgressBatch {
         Self {
             metadata,
             payload,
+            columns: None,
+            insert_format: None,
             dedup_token,
             attempt,
             query_id,
@@ -64,6 +97,18 @@ impl EgressBatch {
             #[cfg(feature = "otel")]
             trace_pool: None,
         }
+    }
+
+    /// Задаёт явный список колонок INSERT в порядке колонок `payload`.
+    pub fn with_columns(mut self, columns: std::sync::Arc<[String]>) -> Self {
+        self.columns = Some(columns);
+        self
+    }
+
+    /// Задаёт явный `FORMAT ...` для уже готового сырого `payload`.
+    pub fn with_insert_format(mut self, format: InsertFormat) -> Self {
+        self.insert_format = Some(format);
+        self
     }
 
     /// Привязывает контекст родительского спана `rouse.delivery` и пул маршрутизации.
@@ -162,6 +207,17 @@ impl EgressError {
         matches!(self, Self::Permanent { .. })
     }
 
+    /// Возвращает `true` только для специфического Code 252
+    /// `Too many partitions for single INSERT block` (блок не записан в CH вовсе),
+    /// в отличие от временного `Too many parts` с тем же числовым кодом.
+    pub fn is_too_many_partitions_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Backpressure { reason, .. }
+                if reason.contains("Too many partitions for single INSERT block")
+        )
+    }
+
     /// Возвращает стабильный класс ошибки для атрибута `error.type` (без текста ошибки).
     pub const fn error_type(&self) -> &'static str {
         match self {
@@ -225,6 +281,10 @@ mod tests {
         assert_eq!(first.metadata.batch_id, retry.metadata.batch_id);
         assert_eq!(first.dedup_token, retry.dedup_token);
         assert_ne!(first.query_id, retry.query_id);
+        assert!(first.columns.is_none());
+        let cols: std::sync::Arc<[String]> = vec!["A".to_owned(), "C".to_owned()].into();
+        let with_cols = first.clone().with_columns(cols.clone());
+        assert_eq!(with_cols.columns.as_deref(), Some(&*cols));
         assert!(
             EgressError::Backpressure {
                 retry_after: Duration::from_millis(50),

@@ -13,7 +13,7 @@ use std::time::Duration;
 use rouse_store::Checkpoint;
 use rouse_telemetry::{
     Counter, Gauge, ProcessCollector, Registry, render_counter, render_counter_family,
-    render_gauge_f64, render_gauge_u64, render_histogram_family,
+    render_gauge_f64, render_gauge_family, render_gauge_u64, render_histogram_family,
 };
 
 pub use rouse_telemetry::{Histogram, MetricsCollector, PROMETHEUS_CONTENT_TYPE};
@@ -129,6 +129,12 @@ struct TelemetryInner {
     p2p_fetch_bytes: [Counter; 2],
     p2p_origin_fetch_errors: Counter,
 
+    batching_flushes: [Counter; 5],
+    batching_open_groups_disk: Gauge,
+    batching_open_groups_memory: Gauge,
+    batching_buffered_bytes_disk: Gauge,
+    batching_buffered_bytes_memory: Gauge,
+
     registry: Registry,
 }
 
@@ -159,6 +165,11 @@ impl Default for TelemetryInner {
             p2p_cache_misses: std::array::from_fn(|_| Counter::new()),
             p2p_fetch_bytes: std::array::from_fn(|_| Counter::new()),
             p2p_origin_fetch_errors: Counter::new(),
+            batching_flushes: std::array::from_fn(|_| Counter::new()),
+            batching_open_groups_disk: Gauge::new(),
+            batching_open_groups_memory: Gauge::new(),
+            batching_buffered_bytes_disk: Gauge::new(),
+            batching_buffered_bytes_memory: Gauge::new(),
             registry: Registry::new(),
         }
     }
@@ -229,7 +240,41 @@ impl Telemetry {
 
     /// Увеличивает счётчик успешно доставленных батчей.
     pub fn inc_delivery_delivered(&self) {
-        self.inner.delivery_delivered.inc();
+        self.inc_delivery_delivered_by(1);
+    }
+
+    /// Увеличивает счётчик успешно доставленных батчей на `count` (пакетное подтверждение).
+    pub fn inc_delivery_delivered_by(&self, count: u64) {
+        self.inner.delivery_delivered.add(count);
+    }
+
+    /// Учитывает флаш группы из буфера coalescer'а по индексу причины (`0..5`).
+    pub(crate) fn inc_batching_flush(&self, reason_idx: usize) {
+        if let Some(counter) = self.inner.batching_flushes.get(reason_idx) {
+            counter.inc();
+        }
+    }
+
+    /// Обновляет gauges открытых групп и байт буфера для конкретного стора цикла доставки.
+    pub(crate) fn set_batching_gauges(
+        &self,
+        storage: rouse_core::StorageBackend,
+        open_groups: usize,
+        buffered_bytes: u64,
+    ) {
+        let groups = u64::try_from(open_groups).unwrap_or(u64::MAX);
+        match storage {
+            rouse_core::StorageBackend::Disk => {
+                self.inner.batching_open_groups_disk.set(groups);
+                self.inner.batching_buffered_bytes_disk.set(buffered_bytes);
+            }
+            rouse_core::StorageBackend::Memory => {
+                self.inner.batching_open_groups_memory.set(groups);
+                self.inner
+                    .batching_buffered_bytes_memory
+                    .set(buffered_bytes);
+            }
+        }
     }
 
     /// Увеличивает счётчик ошибок декодирования/кодирования при доставке.
@@ -536,22 +581,66 @@ impl Telemetry {
             inner.p2p_origin_fetch_errors.get(),
         );
 
+        const FLUSH_REASONS: [&str; 5] = ["rows", "bytes", "deadline", "pressure", "shutdown"];
+        let flush_samples: Vec<_> = FLUSH_REASONS
+            .iter()
+            .enumerate()
+            .map(|(idx, reason)| ([("reason", *reason)], inner.batching_flushes[idx].get()))
+            .collect();
+        let flush_refs: Vec<_> = flush_samples
+            .iter()
+            .map(|(labels, value)| (labels.as_slice(), *value))
+            .collect();
+        render_counter_family(
+            &mut out,
+            "rouse_batching_flushes_total",
+            "Total number of batch groups flushed from the post-WAL coalescer by trigger reason",
+            &flush_refs,
+        );
+        render_gauge_family(
+            &mut out,
+            "rouse_batching_open_groups",
+            "Current number of open groups in the post-WAL coalescer by storage",
+            &[
+                (
+                    &[("storage", "disk")],
+                    inner.batching_open_groups_disk.get(),
+                ),
+                (
+                    &[("storage", "memory")],
+                    inner.batching_open_groups_memory.get(),
+                ),
+            ],
+        );
+        render_gauge_family(
+            &mut out,
+            "rouse_batching_buffered_bytes",
+            "Current sum of input payload bytes in open coalescer groups by storage",
+            &[
+                (
+                    &[("storage", "disk")],
+                    inner.batching_buffered_bytes_disk.get(),
+                ),
+                (
+                    &[("storage", "memory")],
+                    inner.batching_buffered_bytes_memory.get(),
+                ),
+            ],
+        );
+
         inner.registry.render_collectors(&mut out);
         out
     }
 }
 
-#[cfg(feature = "kafka")]
-mod kafka {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, PoisonError, RwLock};
-    use std::time::{Duration, Instant};
+#[cfg(feature = "schemas")]
+#[allow(dead_code)] // render/ALL используются коллектором Kafka или задачей A.
+mod sr_metrics {
+    use std::time::Duration;
 
-    use rdkafka::statistics::Statistics;
     use rouse_telemetry::{
-        Counter, Gauge, Histogram, MetricsCollector, render_counter, render_counter_family,
-        render_gauge_f64, render_gauge_family, render_gauge_u64, render_histogram_family,
+        Counter, Gauge, Histogram, render_counter, render_counter_family, render_gauge_family,
+        render_histogram_family,
     };
 
     /// Границы бакетов длительности HTTP-запросов к Schema Registry (секунды).
@@ -772,7 +861,7 @@ mod kafka {
             self.requests_total[operation as usize][result as usize].get()
         }
 
-        fn render(&self, out: &mut String) {
+        pub(super) fn render(&self, out: &mut String) {
             let mut request_samples = Vec::with_capacity(16);
             let mut duration_samples = Vec::with_capacity(16);
             for operation in SchemaRegistryOperation::ALL {
@@ -872,6 +961,21 @@ mod kafka {
     ) -> Vec<(&'a [(&'static str, &'static str)], u64)> {
         samples.iter().map(|(l, v)| (l.as_slice(), *v)).collect()
     }
+}
+
+#[cfg(feature = "kafka")]
+mod kafka {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, PoisonError, RwLock};
+    use std::time::{Duration, Instant};
+
+    use rdkafka::statistics::Statistics;
+    use rouse_telemetry::{
+        Counter, MetricsCollector, render_counter, render_gauge_f64, render_gauge_u64,
+    };
+
+    use super::sr_metrics::SchemaRegistryStats;
 
     #[cfg(all(feature = "arrow", feature = "schemas"))]
     use crate::KafkaPullStats;
@@ -1279,12 +1383,14 @@ mod kafka {
 }
 
 #[cfg(feature = "kafka")]
-pub use kafka::{
-    KafkaMetrics, SCHEMA_REGISTRY_DURATION_BUCKETS, SchemaRegistryCache, SchemaRegistryOperation,
-    SchemaRegistryResult, SchemaRegistryStats, WireDecodeErrorReason,
-};
+pub use kafka::KafkaMetrics;
 #[cfg(feature = "kafka")]
 pub(crate) use kafka::{KafkaSourceSlot, SourceHandle};
+#[cfg(feature = "schemas")]
+pub use sr_metrics::{
+    SCHEMA_REGISTRY_DURATION_BUCKETS, SchemaRegistryCache, SchemaRegistryOperation,
+    SchemaRegistryResult, SchemaRegistryStats, WireDecodeErrorReason,
+};
 
 #[cfg(test)]
 mod tests {

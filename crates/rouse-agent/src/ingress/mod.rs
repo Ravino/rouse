@@ -1,4 +1,4 @@
-//! Reliable push ingress Rouse Agent (HTTP/gRPC/UDP) поверх локального WAL [`WalOutbox`].
+//! Reliable push ingress Rouse Agent (HTTP/gRPC/UDP) поверх локального WAL [`rouse_store::WalOutbox`].
 //!
 //! Клиент получает подтверждение (`202 Accepted`, gRPC `PushBatchResponse` или UDP ACK)
 //! **строго после** durable ACK из [`Outbox`]. При переполнении WAL возвращается retryable
@@ -9,9 +9,17 @@
 //! `ingress.listen_unified`: на одном `SocketAddr` поднимаются UDP-сокет (с ACK после WAL)
 //! и TCP-диспетчер, который по preface HTTP/2 направляет соединение в tonic gRPC,
 //! а иначе — в HTTP/1.1 обработчик.
+//!
+//! При `routes.<stream>.schema_validation = false` (дефолт) push-форматы `RowBinary`,
+//! `JSONEachRow`, `Values` и `ArrowIpc` идут сырым passthrough без декодирования в Arrow;
+//! `Native` — всегда passthrough. UDP-датаграммы используют внутренний формат `RawLines`,
+//! поэтому при `schema_validation = false` на маршруте отклоняются до WAL с диагностикой
+//! `unsupported_raw_body` (для UDP `RawLines` задавайте `schema_validation = true` и шаблон).
 
 mod grpc;
 mod http;
+mod normalize;
+mod outbox_router;
 mod udp;
 mod unified;
 
@@ -27,14 +35,17 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use rouse_core::{
-    BatchId, BatchMetadata, PayloadFormat, RouteTarget, RuntimeSnapshot, SnapshotStore,
+    BatchId, BatchMetadata, Compression, PayloadFormat, RouteTarget, RuntimeSnapshot, SnapshotStore,
 };
-use rouse_store::{Durability, NewOutboxEntry, Outbox, OutboxError, TableQuota, WalOutbox};
+use rouse_store::{BodyKind, Durability, NewOutboxEntry, Outbox, OutboxError, TableQuota};
 use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
 
 use crate::config::{AgentConfig, IngressConfig};
 
 pub use grpc::IngestGrpcService;
+pub use normalize::PushNormalizer;
+pub(crate) use normalize::{NormalizedPush, PushInputFormat, trim_ndjson_chunk, trim_values_chunk};
+pub use outbox_router::OutboxRouter;
 pub use udp::UdpIngressStats;
 
 /// Низкокардинальные счётчики ingress (без `batch_id`/`agent_id` в качестве labels).
@@ -78,6 +89,9 @@ pub enum IngestError {
     /// Неподдерживаемое сжатие или формат.
     #[error("неподдерживаемый формат или сжатие: {0}")]
     UnsupportedMedia(String),
+    /// Схема или маппинг отклонены (mapping отсутствует, несовместим или не прошёл валидацию).
+    #[error("схема/маппинг отклонены: {0}")]
+    Unprocessable(String),
     /// Переполнение WAL: клиент должен повторить позже.
     #[error("перегрузка WAL, повтор через {retry_after:?}")]
     Backpressure { retry_after: Duration },
@@ -92,7 +106,8 @@ pub enum IngestError {
 /// Разделяемое ядро push ingress для HTTP, gRPC и UDP обработчиков.
 #[derive(Clone)]
 pub struct IngressCore {
-    outbox: WalOutbox,
+    outbox: OutboxRouter,
+    normalizer: PushNormalizer,
     snapshot_store: Arc<SnapshotStore>,
     config: IngressConfig,
     metrics: Arc<IngressMetrics>,
@@ -103,19 +118,22 @@ pub struct IngressCore {
 }
 
 impl IngressCore {
-    /// Создаёт ядро ingress поверх открытого [`WalOutbox`].
+    /// Создаёт ядро ingress поверх открытого [`rouse_store::WalOutbox`].
     pub fn new(
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         snapshot_store: Arc<SnapshotStore>,
         config: IngressConfig,
         metrics: Arc<IngressMetrics>,
     ) -> Self {
+        let outbox = outbox.into();
+        let normalizer = outbox.normalizer();
         let request_sem = Arc::new(Semaphore::new(config.max_in_flight_requests.max(1)));
         let body_permits = usize::try_from(config.max_in_flight_body_bytes.min(1 << 30))
             .unwrap_or(usize::MAX)
             .max(1);
         Self {
             outbox,
+            normalizer,
             snapshot_store,
             config,
             metrics,
@@ -172,8 +190,16 @@ impl IngressCore {
         payload: Bytes,
     ) -> Result<IngestAck, IngestError> {
         let slot = self.try_acquire_slot()?;
-        self.submit_with_slot_and_snapshot(slot, Some(snapshot), metadata, payload, None)
-            .await
+        self.submit_with_slot_and_snapshot(
+            slot,
+            Some(snapshot),
+            metadata,
+            payload,
+            None,
+            Vec::new(),
+            BodyKind::default(),
+        )
+        .await
     }
 
     /// Принимает батч с родительским спаном `rouse.ingress.receive` (для UDP worker'ов).
@@ -182,9 +208,11 @@ impl IngressCore {
         metadata: BatchMetadata,
         payload: Bytes,
         receive: Option<&OtelSpan>,
+        columns: Vec<String>,
+        body_kind: BodyKind,
     ) -> Result<IngestAck, IngestError> {
         let slot = self.try_acquire_slot()?;
-        self.submit_with_slot_and_trace(slot, metadata, payload, receive)
+        self.submit_with_slot_and_trace(slot, metadata, payload, receive, columns, body_kind)
             .await
     }
 
@@ -200,8 +228,16 @@ impl IngressCore {
         parent: Option<&OtelSpan>,
     ) -> Result<IngestAck, IngestError> {
         let slot = self.try_acquire_slot()?;
-        self.submit_with_slot_and_snapshot(slot, Some(snapshot), metadata, payload, parent)
-            .await
+        self.submit_with_slot_and_snapshot(
+            slot,
+            Some(snapshot),
+            metadata,
+            payload,
+            parent,
+            Vec::new(),
+            BodyKind::default(),
+        )
+        .await
     }
 
     /// Принимает батч при уже захваченном слоте конкурентности.
@@ -211,8 +247,16 @@ impl IngressCore {
         metadata: BatchMetadata,
         payload: Bytes,
     ) -> Result<IngestAck, IngestError> {
-        self.submit_with_slot_and_snapshot(slot, None, metadata, payload, None)
-            .await
+        self.submit_with_slot_and_snapshot(
+            slot,
+            None,
+            metadata,
+            payload,
+            None,
+            Vec::new(),
+            BodyKind::default(),
+        )
+        .await
     }
 
     /// Принимает батч с родительским спаном `rouse.ingress.receive` транспорта.
@@ -222,14 +266,19 @@ impl IngressCore {
         metadata: BatchMetadata,
         payload: Bytes,
         receive: Option<&OtelSpan>,
+        columns: Vec<String>,
+        body_kind: BodyKind,
     ) -> Result<IngestAck, IngestError> {
-        self.submit_with_slot_and_snapshot(slot, None, metadata, payload, receive)
-            .await
+        self.submit_with_slot_and_snapshot(
+            slot, None, metadata, payload, receive, columns, body_kind,
+        )
+        .await
     }
 
     /// Родительский спан записи в WAL: `rouse.ingress.receive` у push-транспортов
     /// или `rouse.kafka.process` у pull-источника. Канонический спан `rouse.wal.append`
     /// создаётся внутри [`WalOutbox::append`] и сохраняет свой контекст в WAL v2.
+    #[allow(clippy::too_many_arguments)]
     async fn submit_with_slot_and_snapshot(
         &self,
         _slot: OwnedSemaphorePermit,
@@ -237,6 +286,8 @@ impl IngressCore {
         mut metadata: BatchMetadata,
         payload: Bytes,
         receive: Option<&OtelSpan>,
+        columns: Vec<String>,
+        body_kind: BodyKind,
     ) -> Result<IngestAck, IngestError> {
         let started = std::time::Instant::now();
         let telemetry = self.metrics.telemetry();
@@ -327,8 +378,7 @@ impl IngressCore {
             }
             // Квоты читаются из того же `RouteSnapshot`, что и `pinned_route`: маршрут и лимит
             // применяются атомарно для поколения бандла и подхватываются при hot-reload.
-            if let Ok((stream_name, _)) =
-                crate::router::normalize_stream_target(&metadata.stream, metadata.target)
+            if let Ok(stream_name) = normalize_quota_stream(&metadata.stream, metadata.target)
                 && let Some(route) = snapshot.routes.streams.get(stream_name)
             {
                 table_quota = TableQuota {
@@ -343,6 +393,9 @@ impl IngressCore {
         if metadata.uncompressed_bytes == 0 {
             metadata.uncompressed_bytes = payload.len() as u64;
         }
+        if body_kind != BodyKind::Standard {
+            metadata.compression = Compression::None;
+        }
 
         #[cfg(feature = "otel")]
         let receive_parent = receive.and_then(OtelSpan::context);
@@ -353,6 +406,8 @@ impl IngressCore {
             table_quota,
             #[cfg(feature = "otel")]
             trace_context: receive_parent,
+            columns,
+            body_kind,
         };
         match self.outbox.append(entry).await {
             Ok(ack) => {
@@ -417,9 +472,40 @@ impl IngressCore {
         Arc::clone(&self.metrics)
     }
 
-    /// Возвращает ссылку на WAL.
-    pub fn outbox(&self) -> &WalOutbox {
+    /// Возвращает ссылку на роутер Outbox (точку записи admission).
+    pub fn outbox(&self) -> &OutboxRouter {
         &self.outbox
+    }
+
+    /// Секунды `Retry-After` для ответов `503 Unavailable` (по умолчанию >= 1).
+    #[allow(dead_code)] // Вызывается в http.rs задачей A.
+    pub(crate) fn retry_after_secs(&self) -> u64 {
+        self.config.retry_after_secs.max(1)
+    }
+
+    /// Нормализует push-тело в канонический формат до `submit*` (загружает текущий снапшот сам).
+    ///
+    /// Вызывается только транспортными обработчиками push (`http.rs`, `grpc.rs`, `udp.rs`).
+    /// Методы `submit*` нормализацию не выполняют, чтобы Kafka pull не нормализовался дважды.
+    #[allow(dead_code)] // Вызывается транспортами задачи A.
+    pub(crate) async fn normalize_push(
+        &self,
+        input: PushInputFormat,
+        columns: Option<Vec<String>>,
+        metadata: BatchMetadata,
+        payload: Bytes,
+    ) -> Result<NormalizedPush, IngestError> {
+        let snapshot = self.snapshot_store.load();
+        self.normalizer
+            .normalize(&snapshot, input, columns, metadata, payload, &self.config)
+            .await
+    }
+
+    /// Переопределяет push-нормализатор ядра.
+    #[allow(dead_code)]
+    pub(crate) fn with_normalizer(mut self, normalizer: PushNormalizer) -> Self {
+        self.normalizer = normalizer;
+        self
     }
 
     /// Максимальный размер входящего батча в байтах.
@@ -452,7 +538,7 @@ impl IngressServers {
         http_listener: TcpListener,
         config: &AgentConfig,
         snapshot_store: Arc<SnapshotStore>,
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         metrics: Arc<IngressMetrics>,
         cancel: CancellationToken,
     ) -> Result<Self, std::io::Error> {
@@ -473,7 +559,7 @@ impl IngressServers {
         http_listener: TcpListener,
         config: &AgentConfig,
         snapshot_store: Arc<SnapshotStore>,
-        outbox: WalOutbox,
+        outbox: impl Into<OutboxRouter>,
         metrics: Arc<IngressMetrics>,
         telemetry: Option<crate::telemetry::Telemetry>,
         cancel: CancellationToken,
@@ -631,6 +717,155 @@ pub fn parse_route_target(
     Ok((stream.to_owned(), target))
 }
 
+/// Разбирает цель маршрута с шардом и списком колонок в Go-совместимом формате.
+///
+/// Поддерживаются `db.t@3(A,B)`, `db.t(A,B)@3`, `db.t(A,B)` и `db.t@3`, а также отдельный
+/// `explicit_columns` (заголовок `X-Rouse-Columns` / `x-rouse-columns`). Если списки колонок
+/// заданы и в скобках, и явно, они обязаны совпадать поэлементно. Возвращает
+/// `(base_table, target, columns)`, где `base_table` очищена от `@N` и скобок.
+pub fn parse_target_and_columns(
+    raw_target: &str,
+    explicit_shard: Option<u32>,
+    explicit_columns: Option<&str>,
+) -> Result<(String, RouteTarget, Option<Vec<String>>), IngestError> {
+    let s = raw_target.trim();
+    if s.is_empty() {
+        return Err(IngestError::Invalid(
+            "цель маршрута не должна быть пустой".to_owned(),
+        ));
+    }
+
+    let (name_part, cols_from_parens) = if s.contains('(') || s.contains(')') {
+        let open = s.find('(');
+        let close = open.and_then(|idx| s[idx + 1..].find(')').map(|rel| idx + 1 + rel));
+        let (Some(open), Some(close)) = (open, close) else {
+            return Err(IngestError::Invalid(
+                "некорректный список колонок в цели".to_owned(),
+            ));
+        };
+        let tail = &s[close + 1..];
+        let valid_tail = tail.is_empty()
+            || tail.strip_prefix('@').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+        if s.matches('(').count() != 1
+            || s.matches(')').count() != 1
+            || s[..open].contains(')')
+            || !valid_tail
+        {
+            return Err(IngestError::Invalid(
+                "некорректный список колонок в цели".to_owned(),
+            ));
+        }
+        let cols_str = &s[open + 1..close];
+        let parsed = parse_column_list(cols_str)?;
+        (format!("{}{}", &s[..open], tail), Some(parsed))
+    } else {
+        (s.to_owned(), None)
+    };
+
+    let explicit_cols = explicit_columns.map(parse_column_list).transpose()?;
+    let columns = match (cols_from_parens, explicit_cols) {
+        (Some(from_parens), Some(explicit)) => {
+            if from_parens != explicit {
+                return Err(IngestError::Invalid("конфликт списка колонок".to_owned()));
+            }
+            Some(from_parens)
+        }
+        (Some(cols), None) | (None, Some(cols)) => Some(cols),
+        (None, None) => None,
+    };
+
+    let (base_table, target) = parse_route_target(&name_part, explicit_shard)?;
+    if base_table.is_empty()
+        || base_table.contains('(')
+        || base_table.contains(')')
+        || base_table.contains('@')
+        || base_table.contains('\0')
+        || base_table.contains('\r')
+        || base_table.contains('\n')
+    {
+        return Err(IngestError::Invalid(format!(
+            "некорректное имя таблицы {base_table:?}"
+        )));
+    }
+    Ok((base_table, target, columns))
+}
+
+/// Проверяет одиночные имена колонок и длину списка по правилам SQL-списка ClickHouse.
+/// Возвращает `Err` с описанием без SQL-запроса (используется и ingress, и `ch_http`).
+pub(crate) fn validate_column_names(cols: &[String]) -> Result<(), String> {
+    if cols.len() > 1024 {
+        return Err(format!(
+            "слишком много колонок в списке: {} (максимум 1024)",
+            cols.len()
+        ));
+    }
+    for col in cols {
+        if col.is_empty() || col.contains(['\0', ',', '\r', '\n']) || col.trim() != col {
+            return Err(format!("недопустимое имя колонки {col:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_column_list(raw: &str) -> Result<Vec<String>, IngestError> {
+    if raw.trim().is_empty() {
+        return Err(IngestError::Invalid(
+            "список колонок не должен быть пустым".to_owned(),
+        ));
+    }
+    let mut cols = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name.is_empty()
+            || name.contains('\0')
+            || name.contains('\r')
+            || name.contains('\n')
+            || name.contains(',')
+        {
+            return Err(IngestError::Invalid(format!(
+                "некорректное имя колонки {name:?}"
+            )));
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(IngestError::Invalid(format!(
+                "дубликат колонки {name:?} в списке"
+            )));
+        }
+        cols.push(name.to_owned());
+    }
+    if cols.is_empty() {
+        return Err(IngestError::Invalid(
+            "список колонок не должен быть пустым".to_owned(),
+        ));
+    }
+    validate_column_names(&cols).map_err(IngestError::Invalid)?;
+    Ok(cols)
+}
+
+fn normalize_quota_stream(stream: &str, target: RouteTarget) -> Result<&str, ()> {
+    #[cfg(feature = "clickhouse")]
+    {
+        crate::router::normalize_stream_target(stream, target)
+            .map(|(base, _)| base)
+            .map_err(|_| ())
+    }
+    #[cfg(not(feature = "clickhouse"))]
+    {
+        if let Some((base, suffix)) = stream.rsplit_once('@')
+            && target == RouteTarget::DefaultPool
+            && !base.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(base);
+        }
+        Ok(stream)
+    }
+}
+
 /// Возвращает режим долговечности по умолчанию для конфигурации.
 pub const fn default_durability() -> Durability {
     Durability::GroupSync
@@ -682,9 +917,80 @@ pub(crate) const fn payload_format_name(format: PayloadFormat) -> &'static str {
 pub(crate) const fn ingest_error_type(err: &IngestError) -> &'static str {
     match err {
         IngestError::Invalid(_) => "invalid_request",
+        IngestError::Unprocessable(_) => "unprocessable_schema",
         IngestError::UnsupportedMedia(_) => "unsupported_media",
         IngestError::Backpressure { .. } => "backpressure",
         IngestError::Unavailable => "wal_unavailable",
         IngestError::Internal(_) => "wal_internal",
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_target_combinations() {
+        let cases = [
+            ("db.t@3(A,B)", Some(3), vec!["A", "B"]),
+            ("db.t(A,B)@3", Some(3), vec!["A", "B"]),
+            (" db.t@3(A, B) ", Some(3), vec!["A", "B"]),
+        ];
+        for (raw, shard, cols) in cases {
+            let (base, target, parsed_cols) = parse_target_and_columns(raw, None, None).unwrap();
+            assert_eq!(base, "db.t");
+            assert_eq!(target, RouteTarget::Shard(3));
+            assert_eq!(parsed_cols.unwrap(), cols);
+            assert_eq!(shard, Some(3));
+        }
+
+        let (base, target, cols) = parse_target_and_columns("db.t@3", None, None).unwrap();
+        assert_eq!(base, "db.t");
+        assert_eq!(target, RouteTarget::Shard(3));
+        assert_eq!(cols, None);
+
+        let (base, target, cols) = parse_target_and_columns("db.t(A,B)", None, None).unwrap();
+        assert_eq!(base, "db.t");
+        assert_eq!(target, RouteTarget::DefaultPool);
+        assert_eq!(cols.unwrap(), vec!["A", "B"]);
+
+        let (base, target, cols) = parse_target_and_columns("db.t", Some(5), None).unwrap();
+        assert_eq!(base, "db.t");
+        assert_eq!(target, RouteTarget::Shard(5));
+        assert_eq!(cols, None);
+
+        let (_, _, cols) = parse_target_and_columns("db.t(A,B)", Some(2), Some(" A , B ")).unwrap();
+        assert_eq!(cols.unwrap(), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn rejects_conflicts_duplicates_and_bad_syntax() {
+        let bad: &[(&str, Option<u32>, Option<&str>)] = &[
+            ("db.t@3", Some(4), None),
+            ("db.t(A,B)@3", Some(1), None),
+            ("db.t(A,B)", None, Some("B,A")),
+            ("db.t", None, Some("A,A")),
+            ("db.t", None, Some("")),
+            ("db.t", None, Some("   ")),
+            ("db.t()", None, None),
+            ("db.t(A,)", None, None),
+            ("db.t(A,,B)", None, None),
+            ("db.t(A,A)", None, None),
+            ("db.t(A)(B)", None, None),
+            ("db.t(A)x", None, None),
+            ("db.t@x(A)", None, None),
+            ("db.t(A", None, None),
+            ("db.t)A(", None, None),
+            ("db@x@1", None, None),
+            ("@1(A)", None, None),
+            ("", None, None),
+            ("  ", None, None),
+        ];
+        for (raw, shard, cols) in bad {
+            assert!(
+                parse_target_and_columns(raw, *shard, *cols).is_err(),
+                "ожидалась ошибка для ({raw:?}, {shard:?}, {cols:?})"
+            );
+        }
     }
 }

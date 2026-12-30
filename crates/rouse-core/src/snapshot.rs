@@ -344,12 +344,16 @@ mod tests {
         streams.insert(
             "db.t".to_owned(),
             StreamRoute {
+                storage: crate::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "default".to_owned(),
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
                 pools,
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             },
         );
         RuntimeSnapshot {

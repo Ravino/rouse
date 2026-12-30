@@ -45,6 +45,8 @@ fn entry(size: usize, ts: u64) -> NewOutboxEntry {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     }
 }
 
@@ -107,6 +109,8 @@ async fn exercise_outbox_contract<O: Outbox>(outbox: &O) -> (Vec<u64>, Vec<u64>)
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     };
     assert!(matches!(
         outbox.append(dup).await,
@@ -709,6 +713,8 @@ async fn recovery_reconciles_dedup_log_with_wal_segments() {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     };
     assert!(matches!(
         wal2.append(dup_b).await,
@@ -785,6 +791,8 @@ async fn recovery_truncates_torn_dedup_tail_before_append_and_retention() {
             table_quota: crate::outbox::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: crate::BodyKind::default(),
         };
         assert!(matches!(
             wal.append(dup).await,
@@ -819,6 +827,8 @@ async fn durable_dedup_survives_retention_and_restart() {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     };
     assert!(matches!(
         wal.append(dup_a).await,
@@ -838,6 +848,8 @@ async fn durable_dedup_survives_retention_and_restart() {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     };
     let reaccepted = wal.append(dup_a2).await.unwrap();
     assert!(reaccepted.sequence > e.sequence);
@@ -906,6 +918,8 @@ async fn write_faults_roll_back_tails_without_corruption() {
         table_quota: crate::outbox::TableQuota::default(),
         #[cfg(feature = "otel")]
         trace_context: None,
+        columns: Vec::new(),
+        body_kind: crate::BodyKind::default(),
     };
     assert!(matches!(
         reopened.append(dup_a).await,

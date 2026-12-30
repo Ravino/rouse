@@ -380,12 +380,16 @@ fn stream_snapshot(edge_url: &str) -> RuntimeSnapshot {
     streams.insert(
         "db.events_stream".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: "default".to_owned(),
             policy: ShardPolicy::Explicit,
             shards: BTreeMap::new(),
             pools,
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         },
     );
     let mut snap = RuntimeSnapshot {
@@ -457,6 +461,9 @@ async fn run_stream_node(
 
     let listener = TcpListener::bind(&listen).await.unwrap();
     let agent_cfg = AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: listen.parse().unwrap(),
         outbox_dir: dir.join("wal_stream"),

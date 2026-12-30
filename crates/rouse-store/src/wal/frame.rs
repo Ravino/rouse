@@ -2,15 +2,18 @@
 //!
 //! Layout кадра (все многобайтовые целые — little-endian):
 //! - `magic[4]` = `RWL1`;
-//! - `version: u8` = 1 (без trace-контекста) или 2 (с trace-контекстом, только с фичей `otel`);
-//! - `kind: u8` (1 — батч, 2 — отметка о доставке);
+//! - `version: u8` = 1 (без trace-контекста), 2 (с trace-контекстом, только с фичей `otel`),
+//!   3 (расширение `columns`/`body_kind` без trace) или 4 (расширение + trace, только `otel`);
+//! - `kind: u8` (1 — батч, 2 — отметка о доставке, 3 — пакетная отметка о доставке);
 //! - `reserved: u16` = 0;
 //! - `metadata_len: u32`;
 //! - `sequence: u64`;
 //! - `payload_len: u64`;
-//! - `metadata[metadata_len]` — бинарный `BatchMetadata`, а для version 2 сразу за ним
-//!   trace-блок: `trace_id[16] || span_id[8] || trace_flags[1] || tracestate_len[u16 LE] || tracestate`;
-//! - `payload[payload_len]`;
+//! - `metadata[metadata_len]` — для `Batch` бинарный `BatchMetadata`, затем для v3/v4 блок
+//!   расширения `[body_kind: u8][num_columns: u16 LE]...`, затем для v2/v4 trace-блок:
+//!   `trace_id[16] || span_id[8] || trace_flags[1] || tracestate_len[u16 LE] || tracestate`;
+//!   для `Delivered`/`DeliveredMany` блок пуст (`metadata_len == 0`);
+//! - `payload[payload_len]` (для `DeliveredMany` — `[count: u32 LE] + count * u64 LE`);
 //! - `crc32c: u32` — контрольная сумма Castagnoli всех предыдущих байтов кадра.
 
 use std::io::IoSlice;
@@ -23,21 +26,28 @@ use rouse_core::BatchMetadata;
 use rouse_core::TraceContext;
 
 use crate::error::OutboxError;
+use crate::outbox::BodyKind;
 
 pub(crate) const FRAME_MAGIC: [u8; 4] = *b"RWL1";
 pub(crate) const FRAME_VERSION: u8 = 1;
 #[cfg(feature = "otel")]
 pub(crate) const FRAME_VERSION_TRACE: u8 = 2;
+pub(crate) const FRAME_VERSION_COLS: u8 = 3;
+#[cfg(feature = "otel")]
+pub(crate) const FRAME_VERSION_COLS_TRACE: u8 = 4;
 /// Размер фиксированной части trace-блока: `trace_id(16) + span_id(8) + flags(1) + tracestate_len(2)`.
 #[cfg(feature = "otel")]
 pub(crate) const TRACE_BLOCK_FIXED_LEN: usize = 27;
 pub(crate) const FIXED_HEADER_LEN: usize = 28;
 pub(crate) const CRC_LEN: usize = 4;
+pub(crate) const MAX_COLUMNS_EXT: usize = 1024;
+pub(crate) const MAX_COLUMN_NAME_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameKind {
     Batch = 1,
     Delivered = 2,
+    DeliveredMany = 3,
 }
 
 impl FrameKind {
@@ -45,6 +55,7 @@ impl FrameKind {
         match value {
             1 => Ok(Self::Batch),
             2 => Ok(Self::Delivered),
+            3 => Ok(Self::DeliveredMany),
             _ => Err("неизвестный тип кадра"),
         }
     }
@@ -61,9 +72,116 @@ pub(crate) fn frame_version(has_trace: bool) -> u8 {
     FRAME_VERSION
 }
 
-/// Возвращает полную длину metadata-блока кадра, включая trace-блок для v2.
+fn select_frame_version(
+    has_ext: bool,
+    #[cfg(feature = "otel")] has_trace: bool,
+    #[cfg(not(feature = "otel"))] has_trace: bool,
+) -> u8 {
+    #[cfg(feature = "otel")]
+    {
+        match (has_ext, has_trace) {
+            (false, false) => FRAME_VERSION,
+            (false, true) => FRAME_VERSION_TRACE,
+            (true, false) => FRAME_VERSION_COLS,
+            (true, true) => FRAME_VERSION_COLS_TRACE,
+        }
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        let _ = has_trace;
+        if has_ext {
+            FRAME_VERSION_COLS
+        } else {
+            FRAME_VERSION
+        }
+    }
+}
+
+pub(crate) fn has_columns_ext(body_kind: BodyKind, columns: &[String]) -> bool {
+    body_kind != BodyKind::Standard || !columns.is_empty()
+}
+
+fn columns_ext_len(columns: &[String]) -> usize {
+    3 + columns.iter().map(|c| 2 + c.len()).sum::<usize>()
+}
+
+/// Дописывает блок `[body_kind: u8][num_columns: u16 LE]` + `[name_len: u16 LE][utf8]`.
+pub(crate) fn append_columns_ext(
+    out: &mut Vec<u8>,
+    body_kind: BodyKind,
+    columns: &[String],
+) -> Result<(), OutboxError> {
+    if columns.len() > MAX_COLUMNS_EXT {
+        return Err(OutboxError::Codec(format!(
+            "слишком много колонок в расширении кадра: {} > {MAX_COLUMNS_EXT}",
+            columns.len()
+        )));
+    }
+    for col in columns {
+        if col.len() > MAX_COLUMN_NAME_BYTES || col.len() > usize::from(u16::MAX) {
+            return Err(OutboxError::Codec(
+                "имя колонки в расширении кадра превышает 1024 байта".to_owned(),
+            ));
+        }
+    }
+    out.push(body_kind as u8);
+    out.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+    for col in columns {
+        out.extend_from_slice(&(col.len() as u16).to_le_bytes());
+        out.extend_from_slice(col.as_bytes());
+    }
+    Ok(())
+}
+
+/// Декодирует блок расширения колонок, возвращая `(body_kind, columns, consumed_bytes)`.
+pub(crate) fn decode_columns_ext(bytes: &[u8]) -> Result<(BodyKind, Vec<String>, usize), String> {
+    if bytes.len() < 3 {
+        return Err("обрезанный блок расширения columns/body_kind".to_owned());
+    }
+    let body_kind = match bytes[0] {
+        0 => BodyKind::Standard,
+        1 => BodyKind::ValuesTuples,
+        other => return Err(format!("недопустимый body_kind в WAL: {other}")),
+    };
+    let count = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
+    if count > MAX_COLUMNS_EXT {
+        return Err(format!(
+            "слишком много колонок в расширении кадра: {count} > {MAX_COLUMNS_EXT}"
+        ));
+    }
+    let mut pos = 3usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len_end = pos
+            .checked_add(2)
+            .ok_or_else(|| "переполнение длины колонки".to_owned())?;
+        let raw_len = bytes
+            .get(pos..len_end)
+            .ok_or_else(|| "обрезана длина имени колонки".to_owned())?;
+        let len = usize::from(u16::from_le_bytes([raw_len[0], raw_len[1]]));
+        pos = len_end;
+        if len > MAX_COLUMN_NAME_BYTES {
+            return Err(format!("слишком длинное имя колонки в WAL: {len} байт"));
+        }
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "переполнение длины имени колонки".to_owned())?;
+        let raw = bytes
+            .get(pos..end)
+            .ok_or_else(|| "обрезано имя колонки".to_owned())?;
+        let name =
+            std::str::from_utf8(raw).map_err(|_| "невалидный UTF-8 в имени колонки".to_owned())?;
+        columns.push(name.to_owned());
+        pos = end;
+    }
+    Ok((body_kind, columns, pos))
+}
+
+/// Возвращает полную длину metadata-блока кадра, включая расширение колонок и trace-блок.
 pub(crate) fn metadata_block_len(
     metadata: &BatchMetadata,
+    body_kind: BodyKind,
+    columns: &[String],
     #[cfg(feature = "otel")] trace_context: Option<&TraceContext>,
     #[cfg(not(feature = "otel"))] trace_context: Option<&()>,
 ) -> Result<usize, OutboxError> {
@@ -71,33 +189,73 @@ pub(crate) fn metadata_block_len(
         .encoded_len()
         .map_err(|e| OutboxError::Codec(e.to_string()))?;
     #[cfg(feature = "otel")]
-    if let Some(ctx) = trace_context {
-        let tracestate_len = ctx.tracestate().map_or(0, str::len);
-        return base
-            .checked_add(TRACE_BLOCK_FIXED_LEN + tracestate_len)
-            .ok_or(OutboxError::FrameOverflow);
-    }
+    let total = {
+        let total = if has_columns_ext(body_kind, columns) {
+            base.checked_add(columns_ext_len(columns))
+                .ok_or(OutboxError::FrameOverflow)?
+        } else {
+            base
+        };
+        if let Some(ctx) = trace_context {
+            let tracestate_len = ctx.tracestate().map_or(0, str::len);
+            total
+                .checked_add(TRACE_BLOCK_FIXED_LEN + tracestate_len)
+                .ok_or(OutboxError::FrameOverflow)?
+        } else {
+            total
+        }
+    };
+    #[cfg(not(feature = "otel"))]
+    let total = if has_columns_ext(body_kind, columns) {
+        base.checked_add(columns_ext_len(columns))
+            .ok_or(OutboxError::FrameOverflow)?
+    } else {
+        base
+    };
+    #[cfg(not(feature = "otel"))]
     let _ = trace_context;
-    Ok(base)
+    Ok(total)
 }
 
-/// Кодирует metadata-блок кадра (`BatchMetadata` + опциональный trace-блок v2).
+/// Кодирует metadata-блок кадра и возвращает `(байты блока, версия кадра)`.
+///
+/// Расширение `columns`/`body_kind` и trace-блок добавляются только при их наличии;
+/// при пустом расширении кадр побайтово совпадает с прежними v1/v2.
 pub(crate) fn encode_metadata_block(
     metadata: &BatchMetadata,
+    body_kind: BodyKind,
+    columns: &[String],
     #[cfg(feature = "otel")] trace_context: Option<&TraceContext>,
     #[cfg(not(feature = "otel"))] trace_context: Option<&()>,
 ) -> Result<(Vec<u8>, u8), OutboxError> {
-    let mut buf = Vec::with_capacity(metadata_block_len(metadata, trace_context)?);
+    let has_ext = has_columns_ext(body_kind, columns);
+    let mut buf = Vec::with_capacity(metadata_block_len(
+        metadata,
+        body_kind,
+        columns,
+        #[cfg(feature = "otel")]
+        trace_context,
+        #[cfg(not(feature = "otel"))]
+        trace_context,
+    )?);
     metadata
         .encode(&mut buf)
         .map_err(|e| OutboxError::Codec(e.to_string()))?;
+    if has_ext {
+        append_columns_ext(&mut buf, body_kind, columns)?;
+    }
     #[cfg(feature = "otel")]
     if let Some(ctx) = trace_context {
         append_trace_block(&mut buf, ctx)?;
-        return Ok((buf, FRAME_VERSION_TRACE));
     }
-    let _ = trace_context;
-    Ok((buf, FRAME_VERSION))
+    let version = select_frame_version(
+        has_ext,
+        #[cfg(feature = "otel")]
+        trace_context.is_some(),
+        #[cfg(not(feature = "otel"))]
+        false,
+    );
+    Ok((buf, version))
 }
 
 #[cfg(feature = "otel")]
@@ -146,27 +304,65 @@ fn decode_trace_block(bytes: &[u8]) -> Result<TraceContext, String> {
         .map_err(|err| format!("некорректный TraceContext в WAL v2: {err}"))
 }
 
-/// Декодирует metadata-блок кадра батча с учётом версии кадра.
-///
-/// Для v1 `BatchMetadata` обязан занимать весь блок; для v2 (только с фичей `otel`)
-/// сразу после `BatchMetadata` декодируется обязательный trace-блок.
+/// Декодированный metadata-блок кадра батча.
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedMetadataBlock {
+    pub metadata: BatchMetadata,
+    pub body_kind: BodyKind,
+    pub columns: Vec<String>,
+    pub trace_context: Option<rouse_core::TraceContext>,
+}
+
+/// Декодирует metadata-блок кадра батча с учётом версии кадра (`v1`/`v2`/`v3`/`v4`).
 pub(crate) fn decode_metadata_block(
     meta_bytes: &[u8],
     version: u8,
-) -> Result<(BatchMetadata, Option<rouse_core::TraceContext>), String> {
+) -> Result<DecodedMetadataBlock, String> {
     let (metadata, consumed) = BatchMetadata::decode(meta_bytes)
         .map_err(|err| format!("ошибка декодирования метаданных: {err}"))?;
     if version == FRAME_VERSION {
         if consumed != meta_bytes.len() {
             return Err("метаданные не занимают весь блок".to_owned());
         }
-        return Ok((metadata, None));
+        return Ok(DecodedMetadataBlock {
+            metadata,
+            body_kind: BodyKind::Standard,
+            columns: Vec::new(),
+            trace_context: None,
+        });
+    }
+    if version == FRAME_VERSION_COLS {
+        let (body_kind, columns, ext_read) = decode_columns_ext(&meta_bytes[consumed..])?;
+        if consumed + ext_read != meta_bytes.len() {
+            return Err("после блока расширения v3 остались лишние байты".to_owned());
+        }
+        return Ok(DecodedMetadataBlock {
+            metadata,
+            body_kind,
+            columns,
+            trace_context: None,
+        });
     }
     #[cfg(feature = "otel")]
     {
         if version == FRAME_VERSION_TRACE {
             let ctx = decode_trace_block(&meta_bytes[consumed..])?;
-            return Ok((metadata, Some(ctx)));
+            return Ok(DecodedMetadataBlock {
+                metadata,
+                body_kind: BodyKind::Standard,
+                columns: Vec::new(),
+                trace_context: Some(ctx),
+            });
+        }
+        if version == FRAME_VERSION_COLS_TRACE {
+            let (body_kind, columns, ext_read) = decode_columns_ext(&meta_bytes[consumed..])?;
+            let ctx = decode_trace_block(&meta_bytes[consumed + ext_read..])?;
+            return Ok(DecodedMetadataBlock {
+                metadata,
+                body_kind,
+                columns,
+                trace_context: Some(ctx),
+            });
         }
     }
     Err(format!("неподдерживаемая версия кадра: {version}"))
@@ -261,9 +457,12 @@ pub(crate) fn parse_header(bytes: &[u8; FIXED_HEADER_LEN]) -> Result<FrameHeader
     }
     let version = bytes[4];
     #[cfg(feature = "otel")]
-    let supported = matches!(version, FRAME_VERSION | FRAME_VERSION_TRACE);
+    let supported = matches!(
+        version,
+        FRAME_VERSION | FRAME_VERSION_TRACE | FRAME_VERSION_COLS | FRAME_VERSION_COLS_TRACE
+    );
     #[cfg(not(feature = "otel"))]
-    let supported = version == FRAME_VERSION;
+    let supported = version == FRAME_VERSION || version == FRAME_VERSION_COLS;
     if !supported {
         return Err("неподдерживаемая версия кадра");
     }
@@ -298,6 +497,8 @@ pub(crate) struct DecodedFrame {
     pub header: FrameHeader,
     pub metadata: Option<BatchMetadata>,
     pub trace_context: Option<rouse_core::TraceContext>,
+    pub columns: Vec<String>,
+    pub body_kind: BodyKind,
     pub payload: Bytes,
 }
 
@@ -345,6 +546,8 @@ pub(crate) fn decode_frame(raw: &[u8]) -> Result<DecodedFrame, OutboxError> {
     let meta_start = FIXED_HEADER_LEN;
     let meta_end = meta_start + header.metadata_len as usize;
     let mut trace_context = None;
+    let mut columns = Vec::new();
+    let mut body_kind = BodyKind::Standard;
     let metadata = match header.kind {
         FrameKind::Batch => {
             if meta_end == meta_start {
@@ -353,19 +556,22 @@ pub(crate) fn decode_frame(raw: &[u8]) -> Result<DecodedFrame, OutboxError> {
                     reason: "пустые метаданные батча".to_owned(),
                 });
             }
-            let (meta, trace) =
-                decode_metadata_block(&raw[meta_start..meta_end], header.version)
-                    .map_err(|reason| OutboxError::CorruptFrame { offset: 0, reason })?;
-            trace_context = trace;
-            Some(meta)
+            let decoded = decode_metadata_block(&raw[meta_start..meta_end], header.version)
+                .map_err(|reason| OutboxError::CorruptFrame { offset: 0, reason })?;
+            trace_context = decoded.trace_context;
+            columns = decoded.columns;
+            body_kind = decoded.body_kind;
+            Some(decoded.metadata)
         }
-        FrameKind::Delivered => None,
+        FrameKind::Delivered | FrameKind::DeliveredMany => None,
     };
     let payload = Bytes::copy_from_slice(&raw[meta_end..crc_offset]);
     Ok(DecodedFrame {
         header,
         metadata,
         trace_context,
+        columns,
+        body_kind,
         payload,
     })
 }
@@ -463,7 +669,8 @@ mod tests {
         .unwrap();
 
         for ctx in [sampled, unsampled_no_state] {
-            let (encoded, version) = encode_metadata_block(&meta, Some(&ctx)).unwrap();
+            let (encoded, version) =
+                encode_metadata_block(&meta, BodyKind::Standard, &[], Some(&ctx)).unwrap();
             assert_eq!(version, FRAME_VERSION_TRACE);
             let raw = encode_raw(
                 FrameKind::Batch,
@@ -512,5 +719,134 @@ mod tests {
         bad_len[25] = 5;
         let raw = encode_raw(FrameKind::Batch, 10, meta, Some(&bad_len), Bytes::new());
         assert!(decode_frame(&raw).is_err());
+    }
+
+    #[test]
+    fn default_columns_and_standard_keep_v1_bytes_bitwise() {
+        let meta = sample_metadata();
+        let (encoded, version) =
+            encode_metadata_block(&meta, BodyKind::Standard, &[], None).unwrap();
+        assert_eq!(version, FRAME_VERSION);
+        let mut manual = Vec::new();
+        meta.encode(&mut manual).unwrap();
+        assert_eq!(
+            encoded, manual,
+            "пустое расширение не добавляет ни одного байта"
+        );
+        assert_eq!(
+            metadata_block_len(&meta, BodyKind::Standard, &[], None).unwrap(),
+            manual.len()
+        );
+
+        // Даже при заданных колонках вид Standard без списка — непустое расширение (v3),
+        // а `BodyKind::ValuesTuples` с пустым списком колонок — тоже v3 (body_kind != 0).
+        let (v3_buf, v3_ver) =
+            encode_metadata_block(&meta, BodyKind::ValuesTuples, &[], None).unwrap();
+        assert_eq!(v3_ver, FRAME_VERSION_COLS);
+        let decoded = decode_metadata_block(&v3_buf, v3_ver).unwrap();
+        assert_eq!(decoded.body_kind, BodyKind::ValuesTuples);
+        assert!(decoded.columns.is_empty());
+        assert_eq!(decoded.metadata, meta);
+    }
+
+    #[test]
+    fn columns_ext_v3_roundtrip_and_validation_limits() {
+        let meta = sample_metadata();
+        let columns = vec!["id".to_owned(), "txt".to_owned(), "колонка".to_owned()];
+        let (buf, version) =
+            encode_metadata_block(&meta, BodyKind::ValuesTuples, &columns, None).unwrap();
+        assert_eq!(version, FRAME_VERSION_COLS);
+        let decoded = decode_metadata_block(&buf, version).unwrap();
+        assert_eq!(decoded.body_kind, BodyKind::ValuesTuples);
+        assert_eq!(decoded.columns, columns);
+        assert_eq!(decoded.metadata, meta);
+        assert!(decoded.trace_context.is_none());
+
+        let frame = PreparedFrame::encode(
+            FrameKind::Batch,
+            11,
+            buf.clone(),
+            Bytes::from_static(b"raw"),
+            version,
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame.header);
+        raw.extend_from_slice(&frame.metadata);
+        raw.extend_from_slice(&frame.payload);
+        raw.extend_from_slice(&frame.crc);
+        let decoded_frame = decode_frame(&raw).unwrap();
+        assert_eq!(decoded_frame.columns, columns);
+        assert_eq!(decoded_frame.body_kind, BodyKind::ValuesTuples);
+        assert_eq!(decoded_frame.payload, Bytes::from_static(b"raw"));
+
+        // Хвост после блока расширения в v3 запрещён.
+        let mut trailing = buf.clone();
+        trailing.push(0);
+        assert!(decode_metadata_block(&trailing, version).is_err());
+
+        // Неизвестный body_kind и превышение лимита колонок отклоняются.
+        let mut bad_kind = buf.clone();
+        let base_len = meta.encoded_len().unwrap();
+        bad_kind[base_len] = 2;
+        assert!(decode_metadata_block(&bad_kind, version).is_err());
+
+        let too_many = vec!["a".to_owned(); MAX_COLUMNS_EXT + 1];
+        assert!(encode_metadata_block(&meta, BodyKind::Standard, &too_many, None).is_err());
+        let too_long = vec!["a".repeat(MAX_COLUMN_NAME_BYTES + 1)];
+        assert!(encode_metadata_block(&meta, BodyKind::Standard, &too_long, None).is_err());
+
+        // `DeliveredMany` — обычный кадр v1 с пустым metadata-блоком.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(&3u64.to_le_bytes());
+        payload.extend_from_slice(&7u64.to_le_bytes());
+        let frame = PreparedFrame::encode(
+            FrameKind::DeliveredMany,
+            7,
+            Vec::new(),
+            Bytes::from(payload.clone()),
+            FRAME_VERSION,
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame.header);
+        raw.extend_from_slice(&frame.crc);
+        // Собираем полный raw с payload.
+        let mut full = Vec::new();
+        full.extend_from_slice(&frame.header);
+        full.extend_from_slice(&frame.payload);
+        full.extend_from_slice(&frame.crc);
+        assert!(
+            decode_frame(&raw).is_err(),
+            "без payload длина кадра не сходится"
+        );
+        let decoded = decode_frame(&full).unwrap();
+        assert_eq!(decoded.header.kind, FrameKind::DeliveredMany);
+        assert_eq!(decoded.header.version, FRAME_VERSION);
+        assert_eq!(decoded.payload, Bytes::from(payload));
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    fn columns_ext_v4_trace_roundtrip() {
+        let meta = sample_metadata();
+        let ctx = TraceContext::from_w3c(
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            Some("congo=t61rcWkgMzE"),
+        )
+        .unwrap();
+        let columns = vec!["a".to_owned(), "b".to_owned()];
+        let (buf, version) =
+            encode_metadata_block(&meta, BodyKind::ValuesTuples, &columns, Some(&ctx)).unwrap();
+        assert_eq!(version, FRAME_VERSION_COLS_TRACE);
+        let decoded = decode_metadata_block(&buf, version).unwrap();
+        assert_eq!(decoded.columns, columns);
+        assert_eq!(decoded.body_kind, BodyKind::ValuesTuples);
+        assert_eq!(decoded.trace_context, Some(ctx));
+
+        // Расширение + trace, но при отсутствии trace-контекста остаётся v3, а не v2.
+        let (_, v3) = encode_metadata_block(&meta, BodyKind::Standard, &columns, None).unwrap();
+        assert_eq!(v3, FRAME_VERSION_COLS);
     }
 }

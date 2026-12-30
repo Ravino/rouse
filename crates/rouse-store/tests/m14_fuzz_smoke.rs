@@ -40,6 +40,8 @@ fn make_entry(seed: u64, size: usize) -> (BatchId, NewOutboxEntry) {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         },
     )
 }

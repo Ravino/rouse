@@ -29,7 +29,7 @@ use rouse_agent::control::{
 };
 #[cfg(feature = "clickhouse")]
 use rouse_agent::delivery::{DeliveryConfig, DeliveryLoop};
-use rouse_agent::ingress::{IngressMetrics, IngressServers};
+use rouse_agent::ingress::{IngressMetrics, IngressServers, OutboxRouter, PushNormalizer};
 #[cfg(feature = "clickhouse")]
 use rouse_agent::router::{Router, RouterConfig};
 use rouse_agent::telemetry::Telemetry;
@@ -37,7 +37,7 @@ use rouse_agent::{ConfigFormat, ConfigSource, LocalConfigSource};
 #[cfg(any(feature = "control-http", feature = "control-nats"))]
 use rouse_core::BundleHash;
 use rouse_core::SnapshotStore;
-use rouse_store::{Outbox, WalConfig, WalOutbox};
+use rouse_store::{InMemoryOutbox, Outbox, WalConfig, WalOutbox};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -95,6 +95,7 @@ async fn run() -> Result<()> {
         .load_agent_config()
         .with_context(|| format!("загрузка конфига {}", path.display()))?;
     config.ingress.validate(config.listen_http)?;
+    config.validate()?;
 
     if let Some(control) = &config.control {
         control.validate()?;
@@ -288,31 +289,95 @@ async fn run_data_plane(
     telemetry.update_wal_checkpoint(&recovered_wal.checkpoint, now_unix_ms());
     spawn_wal_metrics(&wal, &telemetry, cancel.child_token());
 
-    // Маршрутизатор и фоновая выгрузка WAL -> ClickHouse поднимаются до открытия приёма трафика,
-    // чтобы уже восстановленные записи начали доставляться сразу.
+    // OutboxRouter и push-нормализатор общие для push ingress и Kafka pull: нормализатор
+    // вызывается только push-транспортами до submit*, Kafka пишет уже декодированный Arrow.
+    let has_memory_tables = config
+        .routes
+        .values()
+        .any(|r| r.storage == rouse_core::StorageBackend::Memory);
+    let memory_outbox = if has_memory_tables {
+        Some(Arc::new(InMemoryOutbox::with_limits(
+            config.memory_store.max_bytes,
+            config.memory_store.max_entries,
+            config.memory_store.max_entries.clamp(1_024, 65_536),
+        )))
+    } else {
+        None
+    };
+    if let Some(mem) = &memory_outbox {
+        telemetry.register_collector(mem.clone());
+    }
+
+    #[cfg(all(feature = "arrow", feature = "schemas"))]
+    let push_normalizer = {
+        use std::collections::HashMap;
+        let mut clients = HashMap::new();
+        let mut sr_configs = HashMap::new();
+        for (name, dto) in &config.schema_registries {
+            let runtime = dto.to_runtime().map_err(anyhow::Error::msg)?;
+            let client = rouse_agent::HttpSchemaRegistry::new(runtime.clone(), None)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("клиент Schema Registry профиля {name}"))?;
+            clients.insert(name.clone(), Arc::new(client));
+            sr_configs.insert(name.clone(), runtime);
+        }
+        PushNormalizer::new().with_registries(clients, sr_configs)
+    };
+    #[cfg(not(all(feature = "arrow", feature = "schemas")))]
+    let push_normalizer = PushNormalizer::new();
+
+    let outbox_router = OutboxRouter::new(wal.clone(), memory_outbox.clone(), Arc::clone(&store))
+        .with_normalizer(push_normalizer);
+
+    // Маршрутизатор и фоновая выгрузка Outbox -> ClickHouse (отдельный цикл на физический
+    // стор: дисковый WAL и опциональный InMemoryOutbox) поднимаются до приёма трафика.
     #[cfg(feature = "clickhouse")]
     let router = Arc::new(Router::new(Arc::clone(&store), clickhouse_router_config()));
     #[cfg(feature = "clickhouse")]
-    let mut delivery_task = Some({
+    let mut delivery_tasks = {
         let delivery = DeliveryLoop::new_with_router(
             Arc::new(wal.clone()),
             Arc::clone(&router),
             DeliveryConfig::default(),
             cancel.child_token(),
         )
-        .context("создание цикла доставки")?
+        .context("создание цикла доставки дискового Outbox")?
+        .with_coalesce(config.batching.clone())
         .with_telemetry(telemetry.clone());
-        tokio::spawn(delivery.run())
-    });
+        let mut tasks = vec![tokio::spawn(delivery.run())];
+        if let Some(mem) = memory_outbox.clone() {
+            let memory_delivery = DeliveryLoop::new_with_router(
+                mem.clone(),
+                Arc::clone(&router),
+                DeliveryConfig::default(),
+                cancel.child_token(),
+            )
+            .context("создание цикла доставки memory Outbox")?
+            .with_coalesce(config.batching.clone())
+            .with_storage_kind(rouse_core::StorageBackend::Memory)
+            .with_telemetry(telemetry.clone());
+            tasks.push(tokio::spawn(memory_delivery.run()));
+            // Единый процессный переносчик RAM-DLQ -> дисковый WAL DLQ: работает и для push-only
+            // memory-маршрутов (без Kafka), независимо от циклов process_records Kafka-движков.
+            tasks.push(tokio::spawn(rouse_agent::run_memory_dlq_drainer(
+                mem,
+                wal.clone(),
+                cancel.child_token(),
+            )));
+        }
+        tasks
+    };
+    #[cfg(not(feature = "clickhouse"))]
+    let mut delivery_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let mut kafka_tasks =
-        spawn_kafka_pull_engines(config, &wal, &store, &telemetry, &cancel).await?;
+        spawn_kafka_pull_engines(config, &outbox_router, &store, &telemetry, &cancel).await?;
 
     let servers = IngressServers::start_with_telemetry(
         http_listener,
         config,
         Arc::clone(&store),
-        wal.clone(),
+        outbox_router,
         Arc::new(IngressMetrics::default()),
         Some(telemetry.clone()),
         cancel.child_token(),
@@ -325,24 +390,6 @@ async fn run_data_plane(
         "rouse-agent запущен (HTTP/gRPC/UDP push ingress + /metrics)"
     );
 
-    let delivery_exit = async {
-        #[cfg(feature = "clickhouse")]
-        {
-            match delivery_task.as_mut() {
-                Some(task) => {
-                    let res = task.await;
-                    // JoinHandle нельзя поллить повторно после завершения: исключаем его из shutdown-join.
-                    delivery_task = None;
-                    anyhow::anyhow!("фоновый цикл доставки завершился неожиданно: {res:?}")
-                }
-                None => std::future::pending::<anyhow::Error>().await,
-            }
-        }
-        #[cfg(not(feature = "clickhouse"))]
-        {
-            std::future::pending::<anyhow::Error>().await
-        }
-    };
     let has_kafka_tasks = !kafka_tasks.is_empty();
     let kafka_exit = wait_kafka_tasks(&mut kafka_tasks);
     let mut fatal: Option<anyhow::Error> = None;
@@ -353,7 +400,7 @@ async fn run_data_plane(
         res = &mut actor_task => {
             fatal = Some(anyhow::anyhow!("актор ConfigManager завершился неожиданно: {res:?}"));
         }
-        err = delivery_exit => {
+        err = wait_any_delivery(&mut delivery_tasks) => {
             fatal = Some(err);
         }
         err = kafka_exit, if has_kafka_tasks => {
@@ -376,11 +423,23 @@ async fn run_data_plane(
             warn!(error = %join_err, "задача Kafka pull-движка завершилась с ошибкой при остановке");
         }
     }
+    for task in delivery_tasks {
+        task.await.context("ожидание завершения цикла доставки")?;
+    }
+    if let Some(mem) = &memory_outbox {
+        match mem.checkpoint().await {
+            Ok(checkpoint) if checkpoint.pending_count > 0 => {
+                warn!(
+                    pending_count = checkpoint.pending_count,
+                    "неотправленные кадры InMemoryOutbox потеряны при остановке (memory durability)"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => warn!(error = %err, "не удалось прочитать checkpoint InMemoryOutbox"),
+        }
+    }
     #[cfg(feature = "clickhouse")]
     {
-        if let Some(task) = delivery_task {
-            task.await.context("ожидание завершения цикла доставки")?;
-        }
         router.shutdown();
     }
     wal.shutdown().await.context("drain WAL при остановке")?;
@@ -397,6 +456,16 @@ async fn run_data_plane(
     }
     info!("rouse-agent остановлен");
     Ok(())
+}
+
+async fn wait_any_delivery(tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> anyhow::Error {
+    if tasks.is_empty() {
+        return std::future::pending().await;
+    }
+    let (res, idx, _) = futures_util::future::select_all(tasks.iter_mut()).await;
+    // Завершившийся JoinHandle нельзя поллить повторно при shutdown — удаляем из списка.
+    tasks.remove(idx);
+    anyhow::anyhow!("фоновый цикл доставки #{idx} завершился неожиданно: {res:?}")
 }
 
 #[cfg(feature = "clickhouse")]
@@ -416,7 +485,7 @@ fn clickhouse_router_config() -> RouterConfig {
 #[cfg(all(feature = "kafka", feature = "arrow", feature = "schemas"))]
 async fn spawn_kafka_pull_engines(
     config: &rouse_agent::AgentConfig,
-    wal: &WalOutbox,
+    router: &OutboxRouter,
     store: &Arc<SnapshotStore>,
     telemetry: &Telemetry,
     cancel: &CancellationToken,
@@ -527,6 +596,8 @@ async fn spawn_kafka_pull_engines(
         pull_cfg.explicit_shard = entry.explicit_shard;
         pull_cfg.durability = entry.durability;
         pull_cfg.retry_backoff = Duration::from_millis(entry.retry_backoff_ms);
+        pull_cfg.record_format = entry.record_format;
+        pull_cfg.record_columns = entry.record_columns.clone();
 
         // Реестр декодеров строится из активного снапшота (JSON/Avro) и атомарно
         // обновляется при hot reload схем без перезапуска consumer group.
@@ -559,7 +630,7 @@ async fn spawn_kafka_pull_engines(
         };
         let engine = KafkaPullEngine::from_snapshot_with_registry(
             Arc::clone(&source),
-            wal.clone(),
+            router.clone(),
             Arc::clone(store),
             config.ingress.clone(),
             pull_cfg,
@@ -587,7 +658,7 @@ async fn spawn_kafka_pull_engines(
 #[cfg(not(all(feature = "kafka", feature = "arrow", feature = "schemas")))]
 async fn spawn_kafka_pull_engines(
     _config: &rouse_agent::AgentConfig,
-    _wal: &WalOutbox,
+    _router: &OutboxRouter,
     _store: &Arc<SnapshotStore>,
     _telemetry: &Telemetry,
     _cancel: &CancellationToken,

@@ -694,6 +694,154 @@ mod compiled {
             arrow_array::RecordBatch::try_new(self.mapping.arrow_schema.clone(), columns)
                 .map_err(|e| CodecError::Validation(e.to_string()))
         }
+
+        /// Декодирует JSON с учётом производного маппинга `definition` и опционального
+        /// клиентского списка колонок `client_columns` (в клиентском порядке).
+        ///
+        /// - Именованные объекты при `Some(client_columns)` обязаны содержать `source_path`
+        ///   каждой колонки (`missing_column` в [`CodecError::Decode`], маппится в HTTP 400);
+        ///   перестановка ключей допустима, лишние поля JSON игнорируются.
+        /// - Позиционные JSON-массивы (строка-массив или массив массивов) требуют `Some(client_columns)`
+        ///   (`columns_required`) и длины ровно `client_columns.len()` (`columns_mismatch`);
+        ///   значение позиции `i` сопоставляется колонке `client_columns[i]` независимо от порядка
+        ///   `definition.columns` (порядок полей результата задаёт `definition.columns`).
+        /// - Ошибки валидации JSON Schema и приведения значений к `ch_type` возвращаются как
+        ///   [`CodecError::Validation`] (для `schema_validation_failed` / HTTP 422).
+        #[cfg(feature = "arrow")]
+        pub fn decode_arrow_with_columns(
+            &self,
+            definition: &SchemaDefinition,
+            client_columns: Option<&[String]>,
+            payload: &[u8],
+        ) -> Result<arrow_array::RecordBatch, CodecError> {
+            use super::arrow_mapping::{CompiledMapping, json_scalar, json_to_scalar};
+
+            if definition.columns.is_empty() {
+                return Err(CodecError::CompileSchema {
+                    id: self.id,
+                    reason: "маппинг колонок пуст".into(),
+                });
+            }
+            let mapping = CompiledMapping::compile(definition)?;
+            let nullable_flags: Vec<bool> = definition
+                .columns
+                .iter()
+                .zip(mapping.ch_types.iter())
+                .map(|(col, ty)| col.nullable || ty.is_nullable())
+                .collect();
+            let pos_to_col: Option<Vec<usize>> = match client_columns {
+                Some(cols) => {
+                    if cols.is_empty() || cols.len() != definition.columns.len() {
+                        return Err(CodecError::Decode(
+                            "columns_mismatch: длина client_columns не совпадает с ordered_def"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut order = Vec::with_capacity(cols.len());
+                    for name in cols {
+                        let idx = definition
+                            .columns
+                            .iter()
+                            .position(|c| &c.ch_column == name)
+                            .ok_or_else(|| {
+                                CodecError::Decode(format!(
+                                    "unknown_column: колонка {name:?} не найдена в маппинге"
+                                ))
+                            })?;
+                        order.push(idx);
+                    }
+                    Some(order)
+                }
+                None => None,
+            };
+
+            let rows = parse_json_payload(payload)?;
+            let mut builders = mapping.empty_builders()?;
+            for (row_idx, row) in rows.iter().enumerate() {
+                if let Some(arr) = row.as_array() {
+                    let order = pos_to_col.as_ref().ok_or_else(|| {
+                        CodecError::Decode(format!(
+                            "columns_required: позиционный JSON-массив (строка {}) требует явного списка колонок",
+                            row_idx + 1
+                        ))
+                    })?;
+                    if arr.len() != order.len() {
+                        return Err(CodecError::Decode(format!(
+                            "columns_mismatch: строка {} содержит {} полей, ожидалось {}",
+                            row_idx + 1,
+                            arr.len(),
+                            order.len()
+                        )));
+                    }
+                    for (pos, &col_idx) in order.iter().enumerate() {
+                        let value = &arr[pos];
+                        if value.is_null() && !nullable_flags[col_idx] {
+                            return Err(CodecError::Decode(format!(
+                                "null_value: NULL в не-nullable колонке {:?} (строка {})",
+                                definition.columns[col_idx].ch_column,
+                                row_idx + 1
+                            )));
+                        }
+                        let scalar = json_to_scalar(Some(value))?;
+                        mapping
+                            .push_value(&mut builders, col_idx, scalar)
+                            .map_err(|err| {
+                                CodecError::Validation(format!(
+                                    "schema_validation_failed: строка {} колонка {:?}: {err}",
+                                    row_idx + 1,
+                                    definition.columns[col_idx].ch_column
+                                ))
+                            })?;
+                    }
+                } else if row.is_object() {
+                    self.validator.validate(row).map_err(|e| {
+                        CodecError::Validation(format!(
+                            "schema_validation_failed: запись {}: {e}",
+                            row_idx + 1
+                        ))
+                    })?;
+                    for (idx, path) in mapping.paths.iter().enumerate() {
+                        let found = json_scalar(row, path);
+                        if client_columns.is_some() && found.is_none() {
+                            return Err(CodecError::Decode(format!(
+                                "missing_column: ключ {:?} (колонка {:?}) отсутствует в записи {}",
+                                definition.columns[idx].source_path,
+                                definition.columns[idx].ch_column,
+                                row_idx + 1
+                            )));
+                        }
+                        if let Some(v) = found
+                            && v.is_null()
+                            && !nullable_flags[idx]
+                        {
+                            return Err(CodecError::Decode(format!(
+                                "null_value: явный NULL для не-nullable колонки {:?} (строка {})",
+                                definition.columns[idx].ch_column,
+                                row_idx + 1
+                            )));
+                        }
+                        let scalar = json_to_scalar(found)?;
+                        mapping
+                            .push_value(&mut builders, idx, scalar)
+                            .map_err(|err| {
+                                CodecError::Validation(format!(
+                                    "schema_validation_failed: строка {} колонка {:?}: {err}",
+                                    row_idx + 1,
+                                    definition.columns[idx].ch_column
+                                ))
+                            })?;
+                    }
+                } else {
+                    return Err(CodecError::Decode(format!(
+                        "decode_error: запись {} должна быть JSON-объектом или JSON-массивом",
+                        row_idx + 1
+                    )));
+                }
+            }
+            let columns = mapping.build_columns(builders)?;
+            arrow_array::RecordBatch::try_new(mapping.arrow_schema.clone(), columns)
+                .map_err(|e| CodecError::Validation(e.to_string()))
+        }
     }
 
     #[cfg(feature = "arrow")]

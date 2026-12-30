@@ -95,12 +95,16 @@ async fn cold_start_fetch_aborts_on_global_error_budget_despite_healthy_control(
     streams.insert(
         "db.events".to_owned(),
         StreamRoute {
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
             default_pool: "default".to_owned(),
             policy: ShardPolicy::Explicit,
             shards: std::collections::BTreeMap::new(),
             pools,
             max_outbox_bytes: None,
             max_pending_batches: None,
+            schema_validation: false,
+            batching: None,
         },
     );
     let mut snap = RuntimeSnapshot {

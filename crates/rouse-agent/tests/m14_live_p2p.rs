@@ -84,12 +84,16 @@ fn large_snapshot(
         streams.insert(
             name.to_owned(),
             StreamRoute {
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
                 default_pool: "default".to_owned(),
                 policy: ShardPolicy::Explicit,
                 shards: BTreeMap::new(),
                 pools: pools.clone(),
                 max_outbox_bytes: None,
                 max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
             },
         );
     }
@@ -970,7 +974,7 @@ async fn live_malicious_seeder_and_dead_p2p_fallback_to_https_preserve_known_goo
     let resp = client
         .post(format!("http://{addr}/v1/batches"))
         .header("x-rouse-table", "db.events")
-        .header("x-rouse-format", "raw")
+        .header("x-rouse-format", "native")
         .body(b"known-good-alive".as_slice())
         .send()
         .await
@@ -1074,7 +1078,7 @@ async fn live_dead_p2p_and_origin_outage_keep_known_good_until_https_recovers() 
     let resp = client
         .post(format!("http://{addr}/v1/batches"))
         .header("x-rouse-table", "db.events")
-        .header("x-rouse-format", "raw")
+        .header("x-rouse-format", "native")
         .body(b"still-on-known-good".as_slice())
         .send()
         .await

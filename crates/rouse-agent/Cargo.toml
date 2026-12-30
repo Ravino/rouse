@@ -16,7 +16,7 @@ arrow = [
     "dep:arrow-schema",
     "dep:arrow-select",
 ]
-schemas = ["rouse-codec/schemas"]
+schemas = ["rouse-codec/schemas", "dep:lru", "dep:reqwest"]
 vrl = ["rouse-codec/vrl"]
 control-http = ["dep:reqwest"]
 control-nats = ["control-http", "dep:async-nats"]

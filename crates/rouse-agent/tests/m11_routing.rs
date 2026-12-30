@@ -241,6 +241,8 @@ async fn append_batch(
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -292,7 +294,11 @@ fn spawn_loop(
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = loop_.stats();
     tokio::spawn(loop_.run());
     (stats, cancel)
@@ -303,6 +309,8 @@ async fn explicit_shards_default_pool_dlq_and_hot_reload() {
     let fast = MockChNode::start(Duration::from_millis(5), 3).await;
     let slow = MockChNode::start(Duration::from_millis(25), 3).await;
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "default".into(),
         policy: ShardPolicy::Explicit,
         shards: BTreeMap::from([(1, "overflow".into()), (7, "overflow".into())]),
@@ -312,6 +320,8 @@ async fn explicit_shards_default_pool_dlq_and_hot_reload() {
         ]),
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route.clone())));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -367,6 +377,8 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
     });
 
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "p_fast".into(),
         policy: ShardPolicy::Hash {
             key_columns: vec!["tenant".into()],
@@ -383,6 +395,8 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
         ]),
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
@@ -425,6 +439,8 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
                 table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
+                columns: Vec::new(),
+                body_kind: rouse_store::BodyKind::default(),
             })
             .await
             .unwrap();
@@ -468,6 +484,8 @@ async fn hash_from_arrow_ipc_and_adaptive_weights_prefer_faster_nodes() {
 async fn hash_missing_key_goes_to_dlq_without_calling_replicas() {
     let node = MockChNode::start(Duration::from_millis(1), 1).await;
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "p".into(),
         policy: ShardPolicy::Hash {
             key_columns: vec!["missing_col".into()],
@@ -484,6 +502,8 @@ async fn hash_missing_key_goes_to_dlq_without_calling_replicas() {
         pools: BTreeMap::from([("p".into(), pool_of(&node.url, 1))]),
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
@@ -542,6 +562,8 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
     let p1_tenant = p1_tenant.expect("ключ для p1");
     assert_eq!(p0_tenants.len(), 2);
     let route = StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "p0".into(),
         policy: ShardPolicy::Hash {
             key_columns: vec!["tenant".into()],
@@ -556,12 +578,17 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
         ]),
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let store = Arc::new(SnapshotStore::new(snapshot(1, route)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let config = rouse_agent::AgentConfig {
+        batching: rouse_agent::BatchingConfig::default(),
+        memory_store: rouse_agent::MemoryStoreConfig::default(),
+        schema_registries: ::std::collections::BTreeMap::new(),
         generation: 1,
         listen_http: addr,
         outbox_dir: dir.path().to_owned(),
@@ -644,6 +671,8 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
 async fn fallback_to_default_handles_missing_arrow_column_but_not_corrupt_ipc() {
     let node = MockChNode::start(Duration::from_millis(1), 1).await;
     let make_route = |missing_key| StreamRoute {
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
         default_pool: "p_default".into(),
         policy: ShardPolicy::Hash {
             key_columns: vec!["tenant".into()],
@@ -658,6 +687,8 @@ async fn fallback_to_default_handles_missing_arrow_column_but_not_corrupt_ipc() 
         ]),
         max_outbox_bytes: None,
         max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
     };
     let other_schema = Arc::new(Schema::new(vec![
         Field::new("other_id", DataType::Int64, false).with_metadata(
@@ -733,12 +764,16 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
             snapshot(
                 1,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pa".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -769,6 +804,8 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -781,12 +818,16 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
             snapshot(
                 2,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pb".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -832,12 +873,16 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
             snapshot(
                 1,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pa".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -871,12 +916,16 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
             snapshot(
                 generation,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pb".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             )
         } else {
@@ -959,12 +1008,16 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
             snapshot(
                 1,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pa".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -1009,12 +1062,16 @@ async fn wal_reopen_after_process_restart_preserves_admitted_route() {
             snapshot(
                 2,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pb".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -1063,12 +1120,16 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
             snapshot(
                 1,
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "pa".into(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
                     pools: BTreeMap::from([("pa".into(), pool_of(&node_a.url, 1))]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             ),
         )
@@ -1097,6 +1158,8 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -1108,12 +1171,16 @@ async fn evicted_legacy_entry_without_pinned_route_stays_pending_not_dlq() {
                 snapshot(
                     generation,
                     StreamRoute {
+                        storage: rouse_core::StorageBackend::Disk,
+                        push_schema: None,
                         default_pool: "pb".into(),
                         policy: ShardPolicy::Explicit,
                         shards: BTreeMap::new(),
                         pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
                         max_outbox_bytes: None,
                         max_pending_batches: None,
+                        schema_validation: false,
+                        batching: None,
                     },
                 ),
             )

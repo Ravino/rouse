@@ -8,23 +8,15 @@ mod dedup;
 #[cfg(all(feature = "arrow", feature = "schemas"))]
 mod pipeline;
 #[cfg(all(feature = "arrow", feature = "schemas"))]
-pub(crate) mod schema_registry;
-#[cfg(all(feature = "arrow", feature = "schemas"))]
 mod trace;
 
 pub use actor::RdkafkaKafkaSource;
 pub use config::{
     KafkaAutoOffsetReset, KafkaBatchLimits, KafkaLagLimits, KafkaRdkafkaConfig, KafkaSaslMechanism,
-    KafkaSchemaRegistryBasicAuth, KafkaSchemaRegistryConfig, KafkaSchemaWireFormat,
-    KafkaSecurityConfig, KafkaSubjectNameStrategy,
+    KafkaSecurityConfig,
 };
 #[cfg(all(feature = "arrow", feature = "schemas"))]
 pub use pipeline::{
     ArrowIpcRecordDecoder, KafkaPullConfig, KafkaPullEngine, KafkaPullStats, KafkaRecordDecoder,
     KafkaSchemaRegistryRuntime,
-};
-#[cfg(all(feature = "arrow", feature = "schemas"))]
-pub use schema_registry::{
-    HttpSchemaRegistry, RegistryErrorKind, RegistryLookupKind, RegistrySchema,
-    RegistrySchemaReference, SchemaRegistry, SchemaRegistryError,
 };

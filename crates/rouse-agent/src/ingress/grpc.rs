@@ -11,9 +11,12 @@ use tonic::{Request, Response, Status, metadata::MetadataValue};
 use rouse_store::Durability;
 use rouse_telemetry::{OtelSpanKind, otel_span};
 
+use rouse_core::{PayloadFormat, RouteTarget};
+
+use super::normalize::{PushInputFormat, with_error_code};
 use super::{
-    IngestError, IngressCore, ingest_error_type, record_decode_format, record_receive_batch,
-    start_decode_span,
+    IngestError, IngressCore, ingest_error_type, parse_target_and_columns, record_decode_format,
+    record_receive_batch, start_decode_span,
 };
 
 /// Согласует лимит декодирования gRPC-сообщения с максимальным размером батча ingress.
@@ -115,7 +118,20 @@ impl Ingest for IngestGrpcService {
             }
         };
         let decode = start_decode_span(&receive);
-        let (metadata, payload) =
+        // Читаем метаданные gRPC до into_inner: x-rouse-format и x-rouse-columns влияют на разбор цели и тела.
+        let format_hdr = request
+            .metadata()
+            .get("x-rouse-format")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let columns_hdr = request
+            .metadata()
+            .get("x-rouse-columns")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        let (mut metadata, payload) =
             match <(rouse_core::BatchMetadata, bytes::Bytes)>::try_from(request.into_inner()) {
                 Ok(decoded) => {
                     record_decode_format(&decode, &decoded.0);
@@ -125,13 +141,83 @@ impl Ingest for IngestGrpcService {
                 Err(err) => {
                     decode.set_error("invalid_argument");
                     receive.set_error("invalid_argument");
-                    return Err(Status::invalid_argument(err.to_string()));
+                    return Err(Status::invalid_argument(with_error_code(
+                        &err.to_string(),
+                        "invalid_request",
+                    )));
                 }
             };
 
+        let explicit_shard = match metadata.target {
+            RouteTarget::Shard(shard) => Some(shard),
+            RouteTarget::DefaultPool => None,
+        };
+        let (stream, target, columns) = match parse_target_and_columns(
+            &metadata.stream,
+            explicit_shard,
+            columns_hdr.as_deref(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                receive.set_error(ingest_error_type(&err));
+                return Err(ingest_error_to_status(&self.core, err));
+            }
+        };
+        metadata.stream = stream;
+        metadata.target = target;
+
+        let input = match format_hdr.as_deref() {
+            Some("native") => Ok(PushInputFormat::Native),
+            Some("row_binary") | Some("rowbinary") => Ok(PushInputFormat::RowBinary),
+            Some("json_each_row") | Some("json") | Some("json_schema") => {
+                Ok(PushInputFormat::JsonEachRow)
+            }
+            Some("raw") | Some("raw_bytes") | Some("raw_lines") => Ok(PushInputFormat::RawLines),
+            Some("values") => Ok(PushInputFormat::Values),
+            Some("arrow_ipc") | Some("arrow") => Ok(PushInputFormat::ArrowIpc),
+            Some("avro") => Ok(PushInputFormat::Avro),
+            Some("protobuf") | Some("proto") => Ok(PushInputFormat::Protobuf),
+            Some(other) => Err(format!(
+                "invalid_format: неподдерживаемый x-rouse-format {other:?}"
+            )),
+            None => Ok(match metadata.format {
+                PayloadFormat::Native => PushInputFormat::Native,
+                PayloadFormat::RowBinary => PushInputFormat::RowBinary,
+                PayloadFormat::JsonEachRow => PushInputFormat::JsonEachRow,
+                PayloadFormat::ArrowIpc => PushInputFormat::ArrowIpc,
+                PayloadFormat::RawBytes => PushInputFormat::RawLines,
+            }),
+        };
+        let input = match input {
+            Ok(input) => input,
+            Err(msg) => {
+                receive.set_error("invalid_argument");
+                return Err(Status::invalid_argument(msg));
+            }
+        };
+
+        let normalized = match self
+            .core
+            .normalize_push(input, columns, metadata, payload)
+            .await
+        {
+            Ok(normalized) => normalized,
+            Err(err) => {
+                receive.set_error(ingest_error_type(&err));
+                return Err(ingest_error_to_status(&self.core, err));
+            }
+        };
+
         let outcome = self
             .core
-            .submit_with_slot_and_trace(slot, metadata, payload, Some(&receive))
+            .submit_with_slot_and_trace(
+                slot,
+                normalized.metadata,
+                normalized.payload,
+                Some(&receive),
+                normalized.columns,
+                normalized.body_kind,
+            )
             .await;
         if let Err(err) = &outcome {
             receive.set_error(ingest_error_type(err));
@@ -143,21 +229,38 @@ impl Ingest for IngestGrpcService {
                 ack.frame_bytes,
                 ack.deduplicated,
             )))),
-            Err(IngestError::Invalid(msg)) => Err(Status::invalid_argument(msg)),
-            Err(IngestError::UnsupportedMedia(msg)) => Err(Status::invalid_argument(msg)),
-            Err(IngestError::Backpressure { retry_after }) => {
-                let mut status = Status::resource_exhausted("WAL capacity exhausted, retry later");
-                let value =
-                    MetadataValue::try_from(retry_after.as_secs().max(1).to_string().as_str())
-                        .unwrap_or_else(|_| MetadataValue::from_static("1"));
-                status.metadata_mut().insert("retry-after", value);
-                Err(status)
-            }
-            Err(IngestError::Unavailable) => Err(Status::unavailable("WAL is shutting down")),
-            Err(IngestError::Internal(msg)) => {
-                tracing::warn!(error = %msg, "внутренняя ошибка gRPC ingress");
-                Err(Status::internal("internal WAL error"))
-            }
+            Err(err) => Err(ingest_error_to_status(&self.core, err)),
+        }
+    }
+}
+
+fn ingest_error_to_status(core: &IngressCore, err: IngestError) -> Status {
+    match err {
+        IngestError::Invalid(msg) => {
+            Status::invalid_argument(with_error_code(&msg, "invalid_argument"))
+        }
+        IngestError::Unprocessable(msg) => {
+            Status::invalid_argument(with_error_code(&msg, "unprocessable_schema"))
+        }
+        IngestError::UnsupportedMedia(msg) => Status::invalid_argument(msg),
+        IngestError::Backpressure { retry_after } => {
+            let mut status = Status::resource_exhausted("WAL capacity exhausted, retry later");
+            let value = MetadataValue::try_from(retry_after.as_secs().max(1).to_string().as_str())
+                .unwrap_or_else(|_| MetadataValue::from_static("1"));
+            status.metadata_mut().insert("retry-after", value);
+            status
+        }
+        IngestError::Unavailable => {
+            let mut status =
+                Status::unavailable("unavailable: сервис временно недоступен, повторите позже");
+            let value = MetadataValue::try_from(core.retry_after_secs().to_string().as_str())
+                .unwrap_or_else(|_| MetadataValue::from_static("1"));
+            status.metadata_mut().insert("retry-after", value);
+            status
+        }
+        IngestError::Internal(msg) => {
+            tracing::warn!(error = %msg, "внутренняя ошибка gRPC ingress");
+            Status::internal("internal WAL error")
         }
     }
 }

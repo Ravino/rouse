@@ -213,6 +213,8 @@ pub async fn run_cluster_simulation(cfg: ClusterSimConfig, adaptive: bool) -> Cl
             streams: BTreeMap::from([(
                 "db.events".to_owned(),
                 StreamRoute {
+                    storage: rouse_core::StorageBackend::Disk,
+                    push_schema: None,
                     default_pool: "cluster".to_owned(),
                     policy: ShardPolicy::Explicit,
                     shards: BTreeMap::new(),
@@ -226,6 +228,8 @@ pub async fn run_cluster_simulation(cfg: ClusterSimConfig, adaptive: bool) -> Cl
                     )]),
                     max_outbox_bytes: None,
                     max_pending_batches: None,
+                    schema_validation: false,
+                    batching: None,
                 },
             )]),
         },

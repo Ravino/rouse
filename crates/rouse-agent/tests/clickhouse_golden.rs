@@ -333,6 +333,8 @@ async fn deliver_batch(
             table_quota: rouse_store::TableQuota::default(),
             #[cfg(feature = "otel")]
             trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
         })
         .await
         .unwrap();
@@ -555,6 +557,8 @@ async fn clickhouse_25_8_live_golden_matrix() {
                 table_quota: rouse_store::TableQuota::default(),
                 #[cfg(feature = "otel")]
                 trace_context: None,
+                columns: Vec::new(),
+                body_kind: rouse_store::BodyKind::default(),
             })
             .await
             .unwrap();
@@ -592,4 +596,36 @@ async fn clickhouse_25_8_live_golden_matrix() {
     );
     assert_eq!(status, 200, "{tsv}");
     assert_eq!(tsv, "[1,2,3,4,5]\n");
+
+    // Явный список колонок INSERT: кадр содержит подмножество колонок в порядке, отличном от таблицы;
+    // пропущенные колонки обязаны заполниться DEFAULT на стороне ClickHouse.
+    let (status, body) = ch.http(
+        "CREATE TABLE IF NOT EXISTS rouse_golden.partial (id UInt64, tag String DEFAULT 'def_tag', extra UInt32 DEFAULT 42, val Nullable(Int64)) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(status, 200, "{body}");
+    for format in [PayloadFormat::Native, PayloadFormat::RowBinary] {
+        let (status, body) = ch.http("TRUNCATE TABLE rouse_golden.partial");
+        assert_eq!(status, 200, "{body}");
+        let sub_fields = vec![
+            field("val", DataType::Int64, true, "Nullable(Int64)"),
+            field("id", DataType::UInt64, false, "UInt64"),
+        ];
+        let sub_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(sub_fields)),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![Some(7), None])),
+                Arc::new(UInt64Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let (delivered, _, dlq) = deliver_batch(&ch, "partial", &sub_batch, format).await;
+        assert_eq!(delivered, 1, "subset {format:?}: {dlq:?}");
+        let (status, tsv) =
+            ch.http("SELECT id, tag, extra, val FROM rouse_golden.partial ORDER BY id FORMAT TSV");
+        assert_eq!(status, 200, "{tsv}");
+        assert_eq!(
+            tsv, "100\tdef_tag\t42\t7\n200\tdef_tag\t42\t\\N\n",
+            "subset {format:?}"
+        );
+    }
 }

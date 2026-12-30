@@ -14,8 +14,9 @@ use crc32c::crc32c;
 use rouse_core::{BatchId, BatchMetadata};
 
 use crate::error::OutboxError;
-use crate::outbox::{Checkpoint, DlqEntry, DlqReason, OutboxEntry};
+use crate::outbox::{BodyKind, Checkpoint, DlqEntry, DlqReason, OutboxEntry};
 
+use super::frame::{append_columns_ext, decode_columns_ext, has_columns_ext};
 use super::metrics::{WalMetrics, WalSyncFile, timed_sync_data};
 
 const CHECKPOINT_MAGIC: [u8; 4] = *b"RWC1";
@@ -143,6 +144,9 @@ pub(crate) fn read_checkpoint(dir: &Path) -> Result<Option<DiskCheckpoint>, Outb
 }
 
 /// Кодирует запись DLQ: заголовок с CRC32C + метаданные + причина + payload.
+///
+/// При непустом `columns` или `body_kind != Standard` блок расширения дописывается внутрь
+/// `meta`-секции (`meta_len` и CRC покрывают его); при дефолте формат побайтово прежний.
 fn encode_dlq_record(entry: &DlqEntry) -> Result<Vec<u8>, OutboxError> {
     let mut meta = Vec::new();
     entry
@@ -150,6 +154,9 @@ fn encode_dlq_record(entry: &DlqEntry) -> Result<Vec<u8>, OutboxError> {
         .metadata
         .encode(&mut meta)
         .map_err(|e| OutboxError::Codec(e.to_string()))?;
+    if has_columns_ext(entry.entry.body_kind, &entry.entry.columns) {
+        append_columns_ext(&mut meta, entry.entry.body_kind, &entry.entry.columns)?;
+    }
     let mut reason = Vec::new();
     encode_reason(&entry.reason, &mut reason);
     let payload = &entry.entry.payload;
@@ -346,11 +353,18 @@ pub(crate) fn read_dlq_records(path: &Path) -> Result<Vec<DlqEntry>, OutboxError
         }
         let (metadata, consumed) = BatchMetadata::decode(&body[..meta_len])
             .map_err(|e| OutboxError::Codec(e.to_string()))?;
-        if consumed != meta_len {
-            return Err(OutboxError::Codec(
-                "некорректный BatchMetadata в DLQ".into(),
-            ));
-        }
+        let (body_kind, columns) = if consumed == meta_len {
+            (BodyKind::Standard, Vec::new())
+        } else {
+            let (bk, cols, ext_read) =
+                decode_columns_ext(&body[consumed..meta_len]).map_err(OutboxError::Codec)?;
+            if consumed + ext_read != meta_len {
+                return Err(OutboxError::Codec(
+                    "некорректная длина расширения колонок в DLQ".into(),
+                ));
+            }
+            (bk, cols)
+        };
         let (reason, reason_read) = decode_reason(&body[meta_len..meta_len + reason_len])?;
         if reason_read != reason_len {
             return Err(OutboxError::Codec("некорректная длина причины DLQ".into()));
@@ -361,6 +375,8 @@ pub(crate) fn read_dlq_records(path: &Path) -> Result<Vec<DlqEntry>, OutboxError
                 metadata,
                 payload,
                 sequence,
+                columns,
+                body_kind,
                 #[cfg(feature = "otel")]
                 trace_context: None,
             },
@@ -423,6 +439,8 @@ mod tests {
                 },
                 payload: Bytes::from_static(b"data"),
                 sequence: 9,
+                columns: Vec::new(),
+                body_kind: BodyKind::Standard,
                 #[cfg(feature = "otel")]
                 trace_context: None,
             },
@@ -438,5 +456,68 @@ mod tests {
         );
         assert_eq!(restored[0].reason, entry.reason);
         assert_eq!(restored[0].entry.payload, entry.entry.payload);
+        assert!(restored[0].entry.columns.is_empty());
+        assert_eq!(restored[0].entry.body_kind, BodyKind::Standard);
+    }
+
+    #[test]
+    fn dlq_journal_roundtrips_columns_and_body_kind_and_reads_legacy() {
+        let dir = tempdir().unwrap();
+        let path = dlq_path(dir.path());
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let make_entry = |seq: u64, cols: Vec<String>, kind: BodyKind| DlqEntry {
+            entry: OutboxEntry {
+                metadata: BatchMetadata {
+                    batch_id: BatchId::new(),
+                    bundle_hash: BundleHash::ZERO,
+                    schema_id: SchemaId(1),
+                    schema_generation: Generation::INITIAL,
+                    route_generation: Generation::INITIAL,
+                    stream: "db.t".into(),
+                    target: RouteTarget::DefaultPool,
+                    format: PayloadFormat::RawBytes,
+                    compression: Compression::None,
+                    row_count: 1,
+                    uncompressed_bytes: 4,
+                    created_at_unix_ms: 100,
+                    pinned_route: None,
+                },
+                payload: Bytes::from_static(b"(1,'a'),(2,'b')"),
+                sequence: seq,
+                columns: cols,
+                body_kind: kind,
+                #[cfg(feature = "otel")]
+                trace_context: None,
+            },
+            reason: DlqReason::clickhouse_permanent(Some(400), Some(62), "syntax".into()),
+        };
+        let legacy = make_entry(1, Vec::new(), BodyKind::Standard);
+        let legacy_raw_len = encode_dlq_record(&legacy).unwrap().len();
+        let ext = make_entry(
+            2,
+            vec!["id".to_owned(), "txt".to_owned()],
+            BodyKind::ValuesTuples,
+        );
+        let ext_len = encode_dlq_record(&ext).unwrap().len();
+        assert_eq!(
+            legacy_raw_len,
+            encode_dlq_record(&legacy).unwrap().len(),
+            "дефолтный кодек длины стабилен"
+        );
+        assert!(ext_len > legacy_raw_len);
+        append_dlq_record(&mut file, &legacy, &WalMetrics::new()).unwrap();
+        append_dlq_record(&mut file, &ext, &WalMetrics::new()).unwrap();
+
+        let restored = read_dlq_records(&path).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert!(restored[0].entry.columns.is_empty());
+        assert_eq!(restored[0].entry.body_kind, BodyKind::Standard);
+        assert_eq!(restored[1].entry.columns, vec!["id", "txt"]);
+        assert_eq!(restored[1].entry.body_kind, BodyKind::ValuesTuples);
+        assert_eq!(restored[1].entry.payload, ext.entry.payload);
     }
 }

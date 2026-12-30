@@ -28,19 +28,34 @@ pub mod kafka;
 mod kafka_rdkafka;
 #[cfg(feature = "p2p")]
 pub mod p2p;
+#[cfg(all(feature = "arrow", feature = "schemas"))]
+pub mod schema_registry;
+#[cfg(any(feature = "kafka", all(feature = "arrow", feature = "schemas")))]
+mod sr_config;
+#[cfg(all(feature = "arrow", feature = "schemas"))]
+pub(crate) mod sr_decoder;
 pub mod telemetry;
+
+#[cfg(all(feature = "arrow", feature = "schemas"))]
+pub use schema_registry::{
+    HttpSchemaRegistry, RegistryErrorKind, RegistryLookupKind, RegistrySchema,
+    RegistrySchemaReference, SchemaRegistry, SchemaRegistryError,
+};
+#[cfg(any(feature = "kafka", all(feature = "arrow", feature = "schemas")))]
+pub use sr_config::{
+    KafkaSchemaRegistryBasicAuth, KafkaSchemaRegistryConfig, KafkaSchemaWireFormat,
+    KafkaSubjectNameStrategy,
+};
 
 #[cfg(all(feature = "kafka", feature = "arrow", feature = "schemas"))]
 pub use kafka_rdkafka::{
-    ArrowIpcRecordDecoder, HttpSchemaRegistry, KafkaPullConfig, KafkaPullEngine, KafkaPullStats,
-    KafkaRecordDecoder, KafkaSchemaRegistryRuntime, RegistryErrorKind, RegistryLookupKind,
-    RegistrySchema, RegistrySchemaReference, SchemaRegistry, SchemaRegistryError,
+    ArrowIpcRecordDecoder, KafkaPullConfig, KafkaPullEngine, KafkaPullStats, KafkaRecordDecoder,
+    KafkaSchemaRegistryRuntime,
 };
 #[cfg(feature = "kafka")]
 pub use kafka_rdkafka::{
     KafkaAutoOffsetReset, KafkaBatchLimits, KafkaLagLimits, KafkaRdkafkaConfig, KafkaSaslMechanism,
-    KafkaSchemaRegistryBasicAuth, KafkaSchemaRegistryConfig, KafkaSchemaWireFormat,
-    KafkaSecurityConfig, KafkaSubjectNameStrategy, RdkafkaKafkaSource,
+    KafkaSecurityConfig, RdkafkaKafkaSource,
 };
 #[cfg(feature = "clickhouse")]
 pub mod router;
@@ -48,21 +63,22 @@ pub mod router;
 #[cfg(feature = "clickhouse")]
 pub use ch_http::{ClickHouseHttpConfig, ClickHouseHttpEgress, ClickHouseSummary};
 pub use config::{
-    AgentConfig, BundleFetcher, ConfigError, ConfigFormat, ConfigSource, ConfigWatch,
-    ControlConfig, IngressConfig, KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig,
-    KafkaLagLimitsConfig, KafkaPullEntryConfig, KafkaSaslMechanismConfig,
+    AgentConfig, BatchingConfig, BundleFetcher, ConfigError, ConfigFormat, ConfigSource,
+    ConfigWatch, ControlConfig, IngressConfig, KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig,
+    KafkaLagLimitsConfig, KafkaPullEntryConfig, KafkaPullFormatConfig, KafkaSaslMechanismConfig,
     KafkaSchemaRegistryBasicAuthDto, KafkaSchemaRegistryConfigDto, KafkaSchemaWireFormatConfig,
-    KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig, LocalConfigSource, P2pSectionConfig,
-    StaticConfigSource, UdpIngressConfig, validate_otel_config, verify_bundle_bytes,
+    KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig, LocalConfigSource, MemoryStoreConfig,
+    P2pSectionConfig, StaticConfigSource, UdpIngressConfig, validate_otel_config,
+    verify_bundle_bytes,
 };
 #[cfg(feature = "clickhouse")]
-pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats};
+pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats, run_memory_dlq_drainer};
 #[cfg(feature = "clickhouse")]
 pub use edge::{
     AutoEgress, EdgeCapabilitiesInfo, EdgeClientTlsConfig, EdgeDiscovery, EdgeEgress,
     EdgeEgressConfig, EdgeTransport, EdgeTransportPreference,
 };
-pub use egress::{Egress, EgressBatch, EgressError, EgressTarget};
+pub use egress::{Egress, EgressBatch, EgressError, EgressTarget, InsertFormat};
 pub mod ingress;
 #[cfg(feature = "clickhouse")]
 pub use router::{

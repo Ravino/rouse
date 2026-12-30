@@ -390,6 +390,8 @@ async fn delivery_loop_auto_egress_delivers_via_edge_and_direct_fallback() {
                     table_quota: rouse_store::TableQuota::default(),
                     #[cfg(feature = "otel")]
                     trace_context: None,
+                    columns: Vec::new(),
+                    body_kind: rouse_store::BodyKind::default(),
                 })
                 .await
                 .unwrap();
