@@ -65,7 +65,8 @@ pub struct DeliveryConfig {
     pub max_backoff: Duration,
     /// Период опроса Outbox в простое.
     pub idle_poll_interval: Duration,
-    /// Время ожидания завершения in-flight батчей при shutdown.
+    /// Время ожидания завершения in-flight батчей при shutdown (по умолчанию 5 с — с запасом до
+    /// внешнего SIGINT/SIGTERM/SIGKILL-окна супервизора в 10 с).
     pub shutdown_timeout: Duration,
 }
 
@@ -80,7 +81,7 @@ impl Default for DeliveryConfig {
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(30),
             idle_poll_interval: Duration::from_millis(50),
-            shutdown_timeout: Duration::from_secs(10),
+            shutdown_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -324,6 +325,9 @@ where
         let mut tasks = JoinSet::new();
         let mut active = 0usize;
         let mut reread = PendingReread::default();
+        // Дочерний токен задач: обычная отмена `self.cancel` доходит мгновенно, а при истечении
+        // drain-таймаута мы дополнительно отменяем его перед abort, чтобы задачи вышли из сна ретрая.
+        let drain_cancel = self.cancel.child_token();
 
         loop {
             let mut outbox_stopped = false;
@@ -450,7 +454,7 @@ where
                 let outbox = self.outbox.clone();
                 let egress = self.egress.clone();
                 let config = self.config.clone();
-                let cancel = self.cancel.clone();
+                let cancel = drain_cancel.clone();
                 let stats = self.stats.clone();
                 let router = self.router.clone();
                 let telemetry = self.telemetry.clone();
@@ -536,6 +540,7 @@ where
             .await
             .is_err()
         {
+            drain_cancel.cancel();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
@@ -801,8 +806,9 @@ where
         }
 
         // Graceful shutdown: выталкиваем все неполные группы и дофлашиваем очереди в пределах
-        // shutdown_timeout. Новые задачи drain получают неотменённый токен, чтобы реально отправить
-        // записи; по истечении timeout задачи прерываются, а неподтверждённые кадры остаются Pending.
+        // shutdown_timeout. Новые задачи drain получают `drain_cancel`, чтобы реально отправить
+        // записи; по истечении timeout токен отменяется (retry-sleep выходит сразу), затем abort,
+        // а неподтверждённые кадры остаются Pending в Outbox/WAL.
         enqueue_flushed_groups(
             &mut ready_groups,
             buffer.flush_all(),
@@ -847,6 +853,7 @@ where
             .await
             .is_err()
         {
+            drain_cancel.cancel();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
