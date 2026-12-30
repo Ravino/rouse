@@ -1,0 +1,337 @@
+# Единый CI и релизный workflow Rouse.
+#
+# Триггеры (без дублей push/pull_request и без циклов — workflow ничего не коммитит):
+# - pull_request в main: проверки PR. Пуш в ветку открытого PR НЕ вызывает событие push
+#   (ветки в push ограничены main), поэтому один прогон на каждое обновление PR.
+# - push в main: один прогон на коммит в main.
+# - push тега v* (конвенция релизов проекта, см. git tag v1.0.0/v1.1.0): полный гейт lint+test
+#   на коммите тега, затем матрица сборки (3 бинаря x 4 цели = 12 бинарей) и публикация
+#   GitHub Release. Событие pull_request на пуш тега не срабатывает.
+#
+# Имена релизных архивов: <bin>-<version>-<target-triple>.tar.gz и .sha256 рядом
+# (docs/release.md формат архивов не задаёт; бинарники уже stripped через [profile.release]).
+
+name: CI
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+    branches: ['main']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # На релизных тегах не отменяем уже идущую сборку/публикацию повторным пушем тега.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+
+      - name: Install native build dependencies (rdkafka/OpenSSL/SASL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+
+      - name: Check formatting (matches scripts/verify.sh)
+        run: cargo fmt --all -- --check
+
+      - name: Clippy workspace all features (matches scripts/verify.sh)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Clippy minimal agent (matches scripts/verify.sh)
+        run: cargo clippy -p rouse-agent --all-targets --no-default-features --features clickhouse --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            package-flags: --workspace
+            feature-flags: ''
+          - name: agent-kafka
+            # См. docs/release.md: полноценный Kafka pull требует clickhouse,kafka,vrl,control-nats.
+            package-flags: -p rouse-agent
+            feature-flags: --features clickhouse,kafka,vrl,control-nats
+          - name: all-features
+            package-flags: --workspace
+            feature-flags: --all-features
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.name }}
+
+      - name: Install native build dependencies (rdkafka/OpenSSL/SASL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+
+      # Цели --lib --bins --tests как в verify.sh --quick: Criterion-бенчмарки не запускаем.
+      # Live Docker/NATS/P2P тесты сами пропускаются при недоступности сервисов (см. docs/release.md).
+      - name: Run tests
+        env:
+          PKG_FLAGS: ${{ matrix.package-flags }}
+          FEATURE_FLAGS: ${{ matrix.feature-flags }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo test $PKG_FLAGS --lib --bins --tests --locked $FEATURE_FLAGS -j 2
+
+  release-build:
+    name: build (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            builder: cargo
+            musl: false
+          - target: aarch64-unknown-linux-gnu
+            builder: cross
+            musl: false
+            cc-prefix: aarch64-linux-gnu-
+            openssl-platform: linux-aarch64
+          - target: x86_64-unknown-linux-musl
+            builder: cross
+            musl: true
+            cc-prefix: x86_64-unknown-linux-musl-
+            openssl-platform: linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            builder: cross
+            musl: true
+            cc-prefix: aarch64-unknown-linux-musl-
+            openssl-platform: linux-aarch64
+    env:
+      TARGET_TRIPLE: ${{ matrix.target }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Compute package version from tag
+        run: echo "PKG_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Build x86_64-gnu natively (cargo)
+        if: matrix.builder == 'cargo'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+          cargo build --release --locked -p rouse-edge -p rouse-control
+          cargo build --release --locked -p rouse-agent --no-default-features \
+            --features clickhouse,kafka,vrl,control-nats
+
+      # cross v0.2.5 ставится готовым бинарником (быстрее cargo install и не трогает Cargo.lock).
+      # CROSS_BUILD_PRE_BUILD собирает в контейнере статические libssl.a/libcrypto.a (OpenSSL 3.3.3)
+      # и libsasl2.a с встроенными статически PLAIN и SCRAM (cyrus-sasl 2.1.28, --disable-shared).
+      # Это исключает динамическую линковку libsasl2.so/libssl.so в musl и лишние .so в aarch64-gnu.
+      - name: Install cross v0.2.5 (pinned sha256)
+        if: matrix.builder == 'cross'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cross-bin"
+          curl -fsSL --retry 3 \
+            https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-gnu.tar.gz \
+            -o "$RUNNER_TEMP/cross.tar.gz"
+          echo "642375d1bcf3bd88272c32ba90e999f3d983050adf45e66bd2d3887e8e838bad  $RUNNER_TEMP/cross.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cross.tar.gz" -C "$RUNNER_TEMP/cross-bin"
+          chmod +x "$RUNNER_TEMP/cross-bin/cross" "$RUNNER_TEMP/cross-bin/cross-util"
+          echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
+
+      - name: Configure cross static OpenSSL + cyrus-sasl pre-build
+        if: matrix.builder == 'cross'
+        env:
+          CC_PREFIX: ${{ matrix.cc-prefix }}
+          OPENSSL_PLATFORM: ${{ matrix.openssl-platform }}
+        run: |
+          set -euo pipefail
+          script="$(cat <<EOF
+          set -eux
+          export PATH=/x-tools/${TARGET_TRIPLE}/bin:\$PATH
+          mkdir -p /opt/rouse-deps/src
+          cd /opt/rouse-deps/src
+          curl -fsSL --retry 3 https://github.com/openssl/openssl/releases/download/openssl-3.3.3/openssl-3.3.3.tar.gz -o openssl.tar.gz
+          echo "712590fd20aaa60ec75d778fe5b810d6b829ca7fb1e530577917a131f9105539  openssl.tar.gz" | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          curl -fsSL --retry 3 https://github.com/cyrusimap/cyrus-sasl/releases/download/cyrus-sasl-2.1.28/cyrus-sasl-2.1.28.tar.gz -o cyrus-sasl.tar.gz
+          echo "7ccfc6abd01ed67c1a0924b353e526f1b766b21f42d4562ee635a8ebfc5bb38c  cyrus-sasl.tar.gz" | sha256sum -c -
+          tar -xzf cyrus-sasl.tar.gz
+          cd openssl-3.3.3
+          ./Configure ${OPENSSL_PLATFORM} CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib --prefix=/opt/rouse-deps --libdir=lib --openssldir=/opt/rouse-deps/ssl no-shared no-module no-apps no-docs no-tests -fPIC
+          make -j\$(nproc)
+          make install_sw
+          cd ../cyrus-sasl-2.1.28
+          export CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib
+          export CFLAGS="-O2 -fPIC" CPPFLAGS="-I/opt/rouse-deps/include" LDFLAGS="-L/opt/rouse-deps/lib" LIBS="-lm -lpthread"
+          ./configure --host=${TARGET_TRIPLE} --prefix=/opt/rouse-deps --libdir=/opt/rouse-deps/lib --with-openssl=/opt/rouse-deps --enable-static --disable-shared --enable-plain --enable-scram --disable-gssapi --disable-cram --disable-digest --disable-otp --disable-anon --disable-checkapop --disable-login --disable-ntlm --disable-passdss --disable-srp --disable-sql --without-pam --without-saslauthd --without-authdaemond --with-dblib=none
+          install -Dm644 libsasl2.pc /opt/rouse-deps/lib/pkgconfig/libsasl2.pc
+          for d in include common lib; do make -C "\$d" -j\$(nproc) && make -C "\$d" install; done
+          test -f /opt/rouse-deps/lib/libsasl2.a
+          test -f /opt/rouse-deps/lib/libssl.a
+          test -f /opt/rouse-deps/lib/libcrypto.a
+          rm -f /opt/rouse-deps/lib/*.la
+          chmod -R a+rX /opt/rouse-deps
+          EOF
+          )"
+          {
+            echo "CROSS_BUILD_PRE_BUILD<<ROUSE_PRE_BUILD_EOF"
+            printf '%s\n' "$script"
+            echo "ROUSE_PRE_BUILD_EOF"
+          } >> "$GITHUB_ENV"
+
+      - name: Build cross target (cross)
+        if: matrix.builder == 'cross'
+        env:
+          CROSS_BUILD_ENV_PASSTHROUGH: OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR OPENSSL_STATIC SASL2_LIB_DIR SASL2_INCLUDE_DIR SASL2_STATIC PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_ALLOW_CROSS CFLAGS CPPFLAGS LDFLAGS LIBS RUSTFLAGS
+          OPENSSL_LIB_DIR: /opt/rouse-deps/lib
+          OPENSSL_INCLUDE_DIR: /opt/rouse-deps/include
+          OPENSSL_STATIC: '1'
+          SASL2_LIB_DIR: /opt/rouse-deps/lib
+          SASL2_INCLUDE_DIR: /opt/rouse-deps/include
+          SASL2_STATIC: '1'
+          PKG_CONFIG_PATH: /opt/rouse-deps/lib/pkgconfig
+          PKG_CONFIG_LIBDIR: /opt/rouse-deps/lib/pkgconfig
+          PKG_CONFIG_SYSROOT_DIR: /
+          PKG_CONFIG_ALLOW_CROSS: '1'
+          CFLAGS: -O2 -fPIC
+          CPPFLAGS: -I/opt/rouse-deps/include
+          LDFLAGS: -L/opt/rouse-deps/lib
+          LIBS: -lm
+          # Хвостовые -lssl -lcrypto гарантируют разрешение символов OpenSSL из статических
+          # libsasl2.a/librdkafka.a независимо от порядка -l флагов, выставленного Cargo.
+          RUSTFLAGS: -C link-arg=-lssl -C link-arg=-lcrypto -C link-arg=-lm
+        run: |
+          set -euo pipefail
+          cross build --release --locked --target "$TARGET_TRIPLE" -p rouse-edge -p rouse-control
+          cross build --release --locked --target "$TARGET_TRIPLE" -p rouse-agent \
+            --no-default-features --features clickhouse,kafka,vrl,control-nats
+
+      - name: Verify linkage and package artifacts
+        env:
+          IS_MUSL: ${{ matrix.musl }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for bin in rouse-agent rouse-edge rouse-control; do
+            src="target/${TARGET_TRIPLE}/release/${bin}"
+            test -x "$src"
+            file "$src"
+            if [ "$IS_MUSL" = "true" ]; then
+              # musl должен быть статическим ELF: без INTERP и без DT_NEEDED (.so не нужны в Alpine).
+              if readelf -l "$src" | grep -q INTERP; then
+                echo "::error::${bin} has INTERP segment (expected static musl binary)"
+                exit 1
+              fi
+              if readelf -d "$src" 2>/dev/null | grep -q NEEDED; then
+                readelf -d "$src"
+                echo "::error::${bin} has DT_NEEDED shared libraries (expected static musl binary)"
+                exit 1
+              fi
+            else
+              # Для gnu проверяем, что OpenSSL/SASL не утянулись как динамические .so.
+              if readelf -d "$src" | grep NEEDED | grep -E 'libssl|libcrypto|libsasl2'; then
+                echo "::error::${bin} links dynamic OpenSSL/SASL unexpectedly"
+                exit 1
+              fi
+            fi
+            archive="${bin}-${PKG_VERSION}-${TARGET_TRIPLE}.tar.gz"
+            tar -C "target/${TARGET_TRIPLE}/release" -czf "dist/${archive}" "$bin"
+          done
+          (cd dist && for f in *.tar.gz; do sha256sum "$f" > "$f.sha256"; done)
+          (cd dist && for f in *.sha256; do sha256sum -c "$f"; done)
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 6
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Verify all 12 archives and 12 checksums
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          targets="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+          bins="rouse-agent rouse-edge rouse-control"
+          expected="$RUNNER_TEMP/expected-files.txt"
+          : > "$expected"
+          for t in $targets; do
+            for b in $bins; do
+              f="${b}-${version}-${t}.tar.gz"
+              echo "$f" >> "$expected"
+              echo "$f.sha256" >> "$expected"
+            done
+          done
+          sort -o "$expected" "$expected"
+          (cd release-dist && ls -1 | sort) > "$RUNNER_TEMP/actual-files.txt"
+          diff -u "$expected" "$RUNNER_TEMP/actual-files.txt"
+          test "$(find release-dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 12
+          test "$(find release-dist -maxdepth 1 -type f -name '*.sha256' | wc -l)" -eq 12
+          (cd release-dist && for f in *.sha256; do sha256sum -c "$f"; done)
+          sha256sum release-dist/*.tar.gz > release-SHA256SUMS.txt
+          cat release-SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-dist/*.tar.gz
+            release-dist/*.sha256
+            release-SHA256SUMS.txt
