@@ -199,6 +199,7 @@ impl ClickHouseHttpEgress {
             &batch.dedup_token,
             format,
             batch.columns.as_deref(),
+            batch.pin_single_insert_block,
         )?;
 
         let (body, content_encoding) = match batch.metadata.compression {
@@ -400,18 +401,26 @@ fn insert_sql(
     dedup_token: &str,
     format: &str,
     columns: Option<&[String]>,
+    pin_single_block: bool,
 ) -> Result<String, EgressError> {
     let table = format_table_name(stream)?;
     let escaped_token = dedup_token.replace('\\', "\\\\").replace('\'', "\\'");
+    // Склейка sink в один блок: лимит max_partitions_per_insert_block проверяется на единственном
+    // блоке до коммита любых part'ов (иначе MergeTree INSERT коммитит ранние блоки до ошибки 252).
+    let pin = if pin_single_block {
+        ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0"
+    } else {
+        ""
+    };
     match columns {
         Some(cols) if !cols.is_empty() => {
             let col_list = format_column_list(cols)?;
             Ok(format!(
-                "INSERT INTO {table} ({col_list}) SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
+                "INSERT INTO {table} ({col_list}) SETTINGS insert_deduplication_token = '{escaped_token}'{pin} FORMAT {format}"
             ))
         }
         _ => Ok(format!(
-            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{escaped_token}' FORMAT {format}"
+            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{escaped_token}'{pin} FORMAT {format}"
         )),
     }
 }
@@ -592,19 +601,35 @@ mod tests {
             assert!(format_column_list(&bad).is_err(), "ожидался отказ: {bad:?}");
         }
 
-        let legacy = insert_sql("db.events", "abcd", "Native", None).unwrap();
+        let legacy = insert_sql("db.events", "abcd", "Native", None, false).unwrap();
         assert_eq!(
             legacy,
             "INSERT INTO `db`.`events` SETTINGS insert_deduplication_token = 'abcd' FORMAT Native"
         );
-        let with_cols = insert_sql("db.events", "abcd", "RowBinary", Some(&cols)).unwrap();
+        let with_cols = insert_sql("db.events", "abcd", "RowBinary", Some(&cols), false).unwrap();
         assert_eq!(
             with_cols,
             "INSERT INTO `db`.`events` (`A`,`C`,`V`) SETTINGS insert_deduplication_token = 'abcd' FORMAT RowBinary"
         );
 
+        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0";
+        let pinned_cols = insert_sql("db.events", "ab'c\\d", "Values", Some(&cols), true).unwrap();
+        assert_eq!(
+            pinned_cols,
+            format!(
+                "INSERT INTO `db`.`events` (`A`,`C`,`V`) SETTINGS insert_deduplication_token = 'ab\\'c\\\\d'{pin} FORMAT Values"
+            )
+        );
+        let pinned_no_cols = insert_sql("db.events", "abcd", "Native", None, true).unwrap();
+        assert_eq!(
+            pinned_no_cols,
+            format!(
+                "INSERT INTO `db`.`events` SETTINGS insert_deduplication_token = 'abcd'{pin} FORMAT Native"
+            )
+        );
+
         let inject = vec!["a`); DROP TABLE x--".to_owned()];
-        let sql = insert_sql("db.events", "abcd", "Native", Some(&inject)).unwrap();
+        let sql = insert_sql("db.events", "abcd", "Native", Some(&inject), false).unwrap();
         assert_eq!(
             sql,
             "INSERT INTO `db`.`events` (`a``); DROP TABLE x--`) SETTINGS insert_deduplication_token = 'abcd' FORMAT Native"

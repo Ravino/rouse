@@ -962,16 +962,57 @@ async fn code_252_partitions_merged_fallback_single_dlq_and_too_many_parts_retry
         "252 partitions не уходит в retry того же merged состава"
     );
     let reqs_a = ch_a.requests();
-    assert_eq!(reqs_a.len(), 4, "1 merged + 3 одиночных запроса");
-    let original_tokens: BTreeSet<String> = ids_a.iter().map(|id| id.dedup_token()).collect();
-    let single_tokens: BTreeSet<String> = reqs_a[1..].iter().map(CapturedHttp::token).collect();
+    // Бинарное дробление вместо немедленного per-entry fallback: корень на 3 чанка и подкусок из
+    // правых 2 чанков получают 252, левый 1-чанковый кадр и две одиночные половины правого проходят.
+    // Всего 5 запросов (2 отказа 252 + 3 успешных одиночных) вместо 1 + 3 = 4 слепых одиночных без проверки
+    // батчинга: каждый успешный запрос ниже подтверждает, что данные дошли целиком и без дублей.
     assert_eq!(
-        single_tokens, original_tokens,
-        "fallback сохраняет исходные токены"
+        reqs_a.len(),
+        5,
+        "дерево: 2 неудачных узла + 3 успешных листа"
     );
-    for r in &reqs_a[1..] {
+    for r in &reqs_a {
         assert!(r.query.ends_with("FORMAT Values"));
+        assert!(
+            r.query.contains("min_insert_block_size_rows = 1000000000"),
+            "каждый INSERT сплиттера пинит один блок в SETTINGS: {}",
+            r.query
+        );
     }
+    let multi_attempts: Vec<_> = reqs_a
+        .iter()
+        .filter(|r| r.body.windows(3).any(|w| w == b"),("))
+        .collect();
+    assert_eq!(
+        multi_attempts.len(),
+        2,
+        "252 получили только корень и правый подкусок из 2 кадров"
+    );
+    let original_tokens: BTreeSet<String> = ids_a.iter().map(|id| id.dedup_token()).collect();
+    let mut single_bodies: Vec<String> = reqs_a
+        .iter()
+        .filter(|r| !r.body.windows(3).any(|w| w == b"),("))
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    single_bodies.sort();
+    assert_eq!(
+        single_bodies,
+        vec![
+            "(1,'p1')".to_owned(),
+            "(2,'p2')".to_owned(),
+            "(3,'p3')".to_owned()
+        ],
+        "успешные листья в сумме дают ровно исходные кортежи без потерь и дублей"
+    );
+    let leaf_tokens: BTreeSet<String> = reqs_a
+        .iter()
+        .filter(|r| !r.body.windows(3).any(|w| w == b"),("))
+        .map(|r| r.token())
+        .collect();
+    assert_eq!(
+        leaf_tokens, original_tokens,
+        "1-кадровые листья сохраняют исходные токены кадров"
+    );
 
     // B. Одиночный кадр Code 252 partitions -> один запрос, без retry, в DLQ с code=252 и полями.
     let ch_b = MockChHttp::start(|_| MockReply {

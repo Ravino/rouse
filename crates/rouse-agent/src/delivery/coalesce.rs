@@ -229,7 +229,7 @@ pub(super) struct CanonicalArrow {
     batch: RecordBatch,
 }
 
-fn append_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn append_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }
@@ -432,12 +432,27 @@ impl FlushedGroup {
                 metadata.format = output_format;
                 metadata.row_count = encoded.rows;
                 metadata.uncompressed_bytes = encoded.uncompressed_len as u64;
+                let split_layout = if entries.len() >= 2 {
+                    let mut row_offsets = Vec::with_capacity(batches.len() + 1);
+                    row_offsets.push(0usize);
+                    for batch in batches {
+                        let next = row_offsets.last().copied().unwrap_or(0) + batch.num_rows();
+                        row_offsets.push(next);
+                    }
+                    Some(SplitLayout::Arrow {
+                        row_offsets,
+                        batch: merged_batch,
+                    })
+                } else {
+                    None
+                };
                 Ok(MergedUnitData {
                     metadata,
                     payload: encoded.body,
                     columns: Some(self.columns.clone()),
                     insert_format: None,
                     skip_empty_insert: encoded.rows == 0,
+                    split_layout,
                 })
             }
             GroupPayload::Raw => {
@@ -447,20 +462,25 @@ impl FlushedGroup {
                     CoalesceMode::RawRowBinary => {
                         let total_len: usize = entries.iter().map(|e| e.payload.len()).sum();
                         let mut buf = BytesMut::with_capacity(total_len);
+                        let mut chunk_starts = Vec::with_capacity(entries.len());
                         for entry in entries {
                             if entry.payload.is_empty() {
                                 return Err(entries.clone());
                             }
+                            chunk_starts.push(buf.len());
                             buf.extend_from_slice(&entry.payload);
                         }
                         metadata.format = PayloadFormat::RowBinary;
                         metadata.uncompressed_bytes = buf.len() as u64;
+                        let split_layout = (entries.len() >= 2)
+                            .then_some(SplitLayout::RawRowBinary { chunk_starts });
                         Ok(MergedUnitData {
                             metadata,
                             payload: buf.freeze(),
                             columns: self.columns_opt(),
                             insert_format: Some(InsertFormat::RowBinary),
                             skip_empty_insert: false,
+                            split_layout,
                         })
                     }
                     CoalesceMode::RawValues => {
@@ -478,21 +498,26 @@ impl FlushedGroup {
                             chunks.push(chunk);
                         }
                         let mut buf = BytesMut::with_capacity(total);
+                        let mut chunk_starts = Vec::with_capacity(chunks.len());
                         for (idx, chunk) in chunks.iter().enumerate() {
                             if idx > 0 {
                                 buf.extend_from_slice(b",");
                             }
+                            chunk_starts.push(buf.len());
                             buf.extend_from_slice(chunk);
                         }
                         // В WAL/Outbox `metadata.format = RawBytes`, а SQL `FORMAT Values` задаёт `insert_format`.
                         metadata.format = PayloadFormat::RawBytes;
                         metadata.uncompressed_bytes = buf.len() as u64;
+                        let split_layout =
+                            (entries.len() >= 2).then_some(SplitLayout::RawValues { chunk_starts });
                         Ok(MergedUnitData {
                             metadata,
                             payload: buf.freeze(),
                             columns: self.columns_opt(),
                             insert_format: Some(InsertFormat::Values),
                             skip_empty_insert: false,
+                            split_layout,
                         })
                     }
                     CoalesceMode::RawJsonEachRow => {
@@ -507,18 +532,23 @@ impl FlushedGroup {
                             chunks.push(chunk);
                         }
                         let mut buf = BytesMut::with_capacity(total);
+                        let mut chunk_starts = Vec::with_capacity(chunks.len());
                         for chunk in chunks {
+                            chunk_starts.push(buf.len());
                             buf.extend_from_slice(chunk);
                             buf.extend_from_slice(b"\n");
                         }
                         metadata.format = PayloadFormat::JsonEachRow;
                         metadata.uncompressed_bytes = buf.len() as u64;
+                        let split_layout = (entries.len() >= 2)
+                            .then_some(SplitLayout::RawJsonEachRow { chunk_starts });
                         Ok(MergedUnitData {
                             metadata,
                             payload: buf.freeze(),
                             columns: self.columns_opt(),
                             insert_format: Some(InsertFormat::JsonEachRow),
                             skip_empty_insert: false,
+                            split_layout,
                         })
                     }
                     CoalesceMode::Arrow => Err(entries.clone()),
@@ -535,6 +565,88 @@ pub(super) struct MergedUnitData {
     pub(super) columns: Option<Arc<[String]>>,
     pub(super) insert_format: Option<InsertFormat>,
     pub(super) skip_empty_insert: bool,
+    /// Границы кадров внутри тела для zero-copy дробления при Code 252 (`None` для группы из 1 кадра).
+    pub(super) split_layout: Option<SplitLayout>,
+}
+
+/// Геометрия границ кадров внутри склеенного тела для срезов подкусков `[i, j)`.
+///
+/// Хранит только компактные смещения (`8·N` байт) и для Arrow ссылку на уже созданный `concat_batches`
+/// `RecordBatch`, поэтому не создаёт копий полезной нагрузки и не меняет формат WAL/`BatchMetadata`.
+pub(super) enum SplitLayout {
+    Arrow {
+        row_offsets: Vec<usize>,
+        batch: RecordBatch,
+    },
+    /// Начало каждого чанка `(…)` внутри `body`; перед каждым чанком с индексом > 0 стоит ровно `,`.
+    RawValues {
+        chunk_starts: Vec<usize>,
+    },
+    RawRowBinary {
+        chunk_starts: Vec<usize>,
+    },
+    /// Начало каждого NDJSON-чанка; каждый чанк в `body` завершён ровно одним `\n`.
+    RawJsonEachRow {
+        chunk_starts: Vec<usize>,
+    },
+}
+
+/// Zero-copy (Raw) или срез дескрипторов колонок (Arrow) подкуска кадров `[i, j)`.
+pub(super) enum SplitSlice {
+    Raw(Bytes),
+    Arrow(RecordBatch),
+}
+
+impl SplitLayout {
+    /// Возвращает срез диапазона кадров `[i, j)` без разделителя хвоста и без висячей запятой.
+    pub(super) fn slice(&self, body: &Bytes, i: usize, j: usize) -> Option<SplitSlice> {
+        if i >= j {
+            return None;
+        }
+        match self {
+            Self::Arrow { row_offsets, batch } => {
+                let &start = row_offsets.get(i)?;
+                let &end = row_offsets.get(j)?;
+                if end < start || end > batch.num_rows() {
+                    return None;
+                }
+                Some(SplitSlice::Arrow(batch.slice(start, end - start)))
+            }
+            Self::RawValues { chunk_starts } => {
+                let &start = chunk_starts.get(i)?;
+                let n = chunk_starts.len();
+                if j > n {
+                    return None;
+                }
+                // Байт chunk_starts[j] - 1 — запятая между кадром j-1 и кадром j: исключаем её.
+                let end = if j == n {
+                    body.len()
+                } else {
+                    chunk_starts.get(j)?.checked_sub(1)?
+                };
+                if start >= end || end > body.len() {
+                    return None;
+                }
+                Some(SplitSlice::Raw(body.slice(start..end)))
+            }
+            Self::RawRowBinary { chunk_starts } | Self::RawJsonEachRow { chunk_starts } => {
+                let &start = chunk_starts.get(i)?;
+                let n = chunk_starts.len();
+                if j > n {
+                    return None;
+                }
+                let end = if j == n {
+                    body.len()
+                } else {
+                    *chunk_starts.get(j)?
+                };
+                if start >= end || end > body.len() {
+                    return None;
+                }
+                Some(SplitSlice::Raw(body.slice(start..end)))
+            }
+        }
+    }
 }
 
 struct OpenGroup {
@@ -1647,5 +1759,271 @@ mod tests {
         );
         assert!(matches!(res, CoalesceAdd::FlushedAndDirect(ref g, _) if g.len() == 1));
         assert!(b.is_empty(), "oversized чанк не остаётся висеть в буфере");
+    }
+
+    /// Разбор кортежей верхнего уровня `Values` с учётом кавычек и экранирования.
+    fn split_values_tuples(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut in_quote = false;
+        let mut start = 0usize;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            let (byte_pos, ch) = chars[idx];
+            if ch == '\'' {
+                if in_quote && chars.get(idx + 1).is_some_and(|(_, next)| *next == '\'') {
+                    idx += 2;
+                    continue;
+                }
+                in_quote = !in_quote;
+            } else if !in_quote {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        out.push(text[start..byte_pos].trim().to_owned());
+                        start = chars[idx + 1].0;
+                    }
+                    _ => {}
+                }
+            }
+            idx += 1;
+        }
+        let tail = text[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_owned());
+        }
+        out
+    }
+
+    #[test]
+    fn split_layout_values_zero_copy_ranges_are_exact_and_comma_safe() {
+        let chunks: [&[u8]; 5] = [
+            b" \r\n (1,'a,b') \t",
+            b"(2,'c;d')",
+            b"(3,'x,(y),''z''')",
+            b"\n\t('it''s, fine') ",
+            b"  (4,'no_parens_here')",
+        ];
+        let entries: Vec<OutboxEntry> = chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| {
+                raw_entry(
+                    idx as u64 + 1,
+                    PayloadFormat::RawBytes,
+                    BodyKind::ValuesTuples,
+                    &["a", "b"],
+                    ch,
+                    1,
+                )
+            })
+            .collect();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let mut buffer = CoalesceBuffer::default();
+        for entry in &entries {
+            let _ = buffer.add(entry.clone(), &c, eff, PayloadFormat::Native, None);
+        }
+        let flushed = buffer.flush_all();
+        assert_eq!(flushed.len(), 1);
+        let group = &flushed[0];
+        let merged = group.encode(PayloadFormat::Native).unwrap();
+        let layout = merged.split_layout.as_ref().expect("N>=2 split layout");
+        let n = entries.len();
+        let expected_tuples: Vec<String> = chunks
+            .iter()
+            .flat_map(|ch| {
+                let trimmed = std::str::from_utf8(trim_values_chunk(ch)).unwrap();
+                split_values_tuples(trimmed)
+            })
+            .collect();
+
+        for i in 0..n {
+            for j in (i + 1)..=n {
+                let Some(SplitSlice::Raw(slice)) = layout.slice(&merged.payload, i, j) else {
+                    panic!("ожидался Raw срез [{i}, {j})");
+                };
+                assert_eq!(slice.first(), Some(&b'('), "[{i},{j}): {slice:?}");
+                assert_eq!(slice.last(), Some(&b')'), "[{i},{j}): {slice:?}");
+                let text = std::str::from_utf8(&slice).unwrap();
+                let tuples = split_values_tuples(text);
+                assert_eq!(tuples.len(), j - i, "[{i},{j}): неверное число кортежей");
+                assert_eq!(
+                    tuples,
+                    expected_tuples[i..j].to_vec(),
+                    "[{i},{j}): содержимое кортежей совпадает с кадрами диапазона"
+                );
+                // Срез в точности равен склейке исходных trim_values_chunk через запятую.
+                let expected_join = entries[i..j]
+                    .iter()
+                    .map(|e| trim_values_chunk(&e.payload).to_vec())
+                    .collect::<Vec<_>>()
+                    .join(&b","[..]);
+                assert_eq!(slice.as_ref(), expected_join.as_slice());
+                if j - i == 1 {
+                    assert_eq!(slice.as_ref(), trim_values_chunk(&entries[i].payload));
+                }
+            }
+        }
+        // Склейка срезов любого соседнего разбиения восстанавливает исходное тело кортежей.
+        for mid in 1..n {
+            let Some(SplitSlice::Raw(left)) = layout.slice(&merged.payload, 0, mid) else {
+                unreachable!()
+            };
+            let Some(SplitSlice::Raw(right)) = layout.slice(&merged.payload, mid, n) else {
+                unreachable!()
+            };
+            let mut joined = left.to_vec();
+            joined.push(b',');
+            joined.extend_from_slice(&right);
+            assert_eq!(joined, merged.payload.as_ref(), "разбиение в {mid}");
+        }
+        assert!(layout.slice(&merged.payload, 0, 0).is_none());
+        assert!(layout.slice(&merged.payload, 3, 2).is_none());
+        assert!(layout.slice(&merged.payload, 0, n + 1).is_none());
+    }
+
+    #[test]
+    fn split_layout_rowbinary_and_ndjson_slices_reassemble_body_exactly() {
+        // RowBinary: байты содержат запятые и скобки — границы строго по chunk_starts.
+        let rb_chunks: [&[u8]; 4] = [b"\x01,\x00(", b"\x02)(,", b"\x03\r\n", b"\x04,)"];
+        let rb_entries: Vec<OutboxEntry> = rb_chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| {
+                raw_entry(
+                    idx as u64 + 1,
+                    PayloadFormat::RowBinary,
+                    BodyKind::Standard,
+                    &[],
+                    ch,
+                    0,
+                )
+            })
+            .collect();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let mut b = CoalesceBuffer::default();
+        for e in &rb_entries {
+            let _ = b.add(e.clone(), &c, eff, PayloadFormat::Native, None);
+        }
+        let groups = b.flush_all();
+        let m = groups[0].encode(PayloadFormat::Native).unwrap();
+        let layout = m.split_layout.as_ref().unwrap();
+        for k in 1..rb_entries.len() {
+            let Some(SplitSlice::Raw(a)) = layout.slice(&m.payload, 0, k) else {
+                unreachable!()
+            };
+            let Some(SplitSlice::Raw(b)) = layout.slice(&m.payload, k, rb_entries.len()) else {
+                unreachable!()
+            };
+            let mut joined = a.to_vec();
+            joined.extend_from_slice(&b);
+            assert_eq!(joined, m.payload.as_ref());
+        }
+        for (k, e) in rb_entries.iter().enumerate() {
+            let Some(SplitSlice::Raw(one)) = layout.slice(&m.payload, k, k + 1) else {
+                unreachable!()
+            };
+            assert_eq!(one.as_ref(), e.payload.as_ref());
+        }
+
+        // JSONEachRow: срез содержит ровно j-i строк с завершающим \n, без ведущего \n.
+        let js_chunks: [&[u8]; 3] = [
+            b" {\"x\":1} \r\n",
+            b"{\"x\":2,\"s\":\"a,b\"}   ",
+            b"{\"x\":3}\n\n",
+        ];
+        let js_entries: Vec<OutboxEntry> = js_chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| {
+                raw_entry(
+                    idx as u64 + 1,
+                    PayloadFormat::JsonEachRow,
+                    BodyKind::Standard,
+                    &[],
+                    ch,
+                    1,
+                )
+            })
+            .collect();
+        let mut b = CoalesceBuffer::default();
+        for e in &js_entries {
+            let _ = b.add(e.clone(), &c, eff, PayloadFormat::Native, None);
+        }
+        let groups = b.flush_all();
+        let m = groups[0].encode(PayloadFormat::Native).unwrap();
+        let layout = m.split_layout.as_ref().unwrap();
+        for (i, j) in [(0, 1), (1, 3), (0, 2), (2, 3), (0, 3)] {
+            let Some(SplitSlice::Raw(slice)) = layout.slice(&m.payload, i, j) else {
+                unreachable!()
+            };
+            assert!(slice.starts_with(b"{") || slice.starts_with(b" {"));
+            assert_eq!(slice.last(), Some(&b'\n'));
+            let lines = std::str::from_utf8(&slice)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.is_empty())
+                .count();
+            assert_eq!(lines, j - i);
+        }
+    }
+
+    #[test]
+    fn split_layout_arrow_offsets_and_slices_encode_single_blocks() {
+        let batches_rows: [u64; 4] = [3, 2, 4, 1];
+        let mut groups_input = Vec::new();
+        for (idx, &rows) in batches_rows.iter().enumerate() {
+            let vals: Vec<u64> = (0..rows).map(|r| idx as u64 * 10 + r).collect();
+            let (_, ipc) = ac_ipc(true, &vals);
+            let e = entry(
+                idx as u64 + 1,
+                BatchId::new(),
+                "db.t",
+                RouteTarget::DefaultPool,
+                None,
+                ipc,
+                rows,
+            );
+            groups_input.push(e);
+        }
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let mut b = CoalesceBuffer::default();
+        for e in &groups_input {
+            let _ = b.add(e.clone(), &c, eff, PayloadFormat::Native, None);
+        }
+        let groups = b.flush_all();
+        assert_eq!(groups.len(), 1);
+        let m = groups[0].encode(PayloadFormat::Native).unwrap();
+        let Some(SplitLayout::Arrow { row_offsets, batch }) = m.split_layout.as_ref() else {
+            panic!("ожидался Arrow SplitLayout");
+        };
+        assert_eq!(row_offsets, &vec![0, 3, 5, 9, 10]);
+        assert_eq!(batch.num_rows(), 10);
+        for (i, j, expected_rows) in [(0, 1, 3usize), (1, 3, 6), (2, 4, 5), (0, 4, 10)] {
+            let Some(SplitSlice::Arrow(slice)) =
+                m.split_layout.as_ref().unwrap().slice(&m.payload, i, j)
+            else {
+                unreachable!()
+            };
+            assert_eq!(slice.num_rows(), expected_rows);
+            let encoded =
+                encode_clickhouse_batch(&slice, m.metadata.format, Compression::None).unwrap();
+            assert_eq!(encoded.rows, u64::try_from(expected_rows).unwrap());
+        }
+        // Ручной layout с пустым диапазоном строк [3, 3): срез валиден и содержит 0 строк.
+        let manual = SplitLayout::Arrow {
+            row_offsets: vec![0, 3, 3, 6],
+            batch: batch.clone(),
+        };
+        let Some(SplitSlice::Arrow(empty_slice)) = manual.slice(&m.payload, 1, 2) else {
+            unreachable!()
+        };
+        assert_eq!(empty_slice.num_rows(), 0);
+        assert!(manual.slice(&m.payload, 0, 4).is_none());
     }
 }

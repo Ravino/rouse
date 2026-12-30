@@ -33,7 +33,8 @@ use crate::telemetry::{ChErrorClass, Telemetry};
 mod coalesce;
 
 use self::coalesce::{
-    CoalesceAdd, CoalesceBuffer, EffectiveBatching, FlushedGroup, MergedUnitData, is_raw_batchable,
+    CoalesceAdd, CoalesceBuffer, EffectiveBatching, FlushedGroup, MergedUnitData, SplitLayout,
+    SplitSlice, append_len_prefixed, is_raw_batchable,
 };
 
 /// Верхний предел базовой паузы перед повторным чтением Outbox после исчерпания попыток.
@@ -44,6 +45,13 @@ const MAX_PENDING_REREAD_BACKOFF: Duration = Duration::from_secs(5);
 /// Верхний предел учёта `retry_after` от ClickHouse/Edge в паузе перед повторным чтением Outbox:
 /// не даёт некорректному заголовку `Retry-After` надолго остановить цикл доставки.
 const MAX_PENDING_REREAD_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// Максимальное число неудачных отправок узлов дерева дробления, включая исходную попытку корня.
+/// При достижении бюджета новые узлы не отправляются: остаток уходит в одиночный `fallback_queue`.
+const MAX_SPLIT_FAILED_NODES: usize = 128;
+
+/// Домен дедуп-токена подкуска из ≥2 исходных кадров (не пересекается с доменами склейки).
+const SPLIT_TOKEN_DOMAIN: &[u8] = b"rouse-split-subset-v1\0";
 
 /// Настройки фоновой доставки из Outbox.
 #[derive(Debug, Clone)]
@@ -915,10 +923,7 @@ where
             .first()
             .copied()
             .unwrap_or_else(BatchId::new);
-        let panic_entries: Option<Vec<OutboxEntry>> = match &job {
-            UnitJob::Single(_) => None,
-            UnitJob::Merged(group) => Some(group.entries().to_vec()),
-        };
+        let is_merged_job = matches!(&job, UnitJob::Merged(_));
         let outbox = self.outbox.clone();
         let egress = self.egress.clone();
         let config = self.config.clone();
@@ -936,7 +941,8 @@ where
                 stats: &stats,
                 telemetry: telemetry.as_ref(),
             };
-            let completion = match std::panic::AssertUnwindSafe(async {
+            let mut split_progress: Option<SplitProgress> = None;
+            let outcome = std::panic::AssertUnwindSafe(async {
                 match &job {
                     UnitJob::Single(entry) => {
                         deliver_unit(
@@ -951,6 +957,7 @@ where
                             &config,
                             &task_cancel,
                             observers,
+                            &mut split_progress,
                         )
                         .await
                     }
@@ -968,6 +975,7 @@ where
                                 &config,
                                 &task_cancel,
                                 observers,
+                                &mut split_progress,
                             )
                             .await
                         }
@@ -976,46 +984,69 @@ where
                 }
             })
             .catch_unwind()
-            .await
-            {
-                Ok(completion) => completion,
+            .await;
+            match outcome {
+                Ok(completion) => {
+                    if let Some(progress) = split_progress {
+                        (
+                            progress.unresolved_ids,
+                            progress.resolved_ids,
+                            progress.min_unresolved_sequence,
+                            completion,
+                        )
+                    } else {
+                        (constituent_ids, Vec::new(), min_sequence, completion)
+                    }
+                }
                 Err(_) => {
                     tracing::error!(
                         batch_id = %first_batch_id,
                         sequence = sequence_for_log,
-                        merged = panic_entries.is_some(),
+                        merged = is_merged_job,
                         "паника задачи доставки"
                     );
                     if let Some(t) = &telemetry {
                         t.inc_delivery_decode_error();
                     }
-                    if let Some(entries) = panic_entries {
-                        // Для merged группы неизвестный синтетический batch_id никогда не пишется в DLQ:
-                        // отдаём исходные кадры в одиночный fallback, где виновник получит свой DLQ.
-                        UnitCompletion::Fallback(entries)
+                    if is_merged_job {
+                        // Merged задача могла успеть подтвердить листья в WAL как Delivered:
+                        // откатываем курсор через Pending с reread backoff — Outbox.read пропустит
+                        // уже Delivered кадры и вернёт только недоставленные (без fallback_queue).
+                        (
+                            constituent_ids,
+                            Vec::new(),
+                            min_sequence,
+                            UnitCompletion::Pending {
+                                retry_after: None,
+                            },
+                        )
                     } else {
-                        from_entry_completion(
-                            complete_dlq(
-                                &*outbox,
-                                first_batch_id,
-                                DlqReason {
-                                    category: "wal_decode".to_owned(),
-                                    http_status: None,
-                                    clickhouse_code: None,
-                                    message:
-                                        "паника внутри задачи декодирования или кодирования батча"
-                                            .to_owned(),
-                                },
-                                &config,
-                                &task_cancel,
-                                observers,
-                            )
-                            .await,
+                        (
+                            constituent_ids,
+                            Vec::new(),
+                            min_sequence,
+                            from_entry_completion(
+                                complete_dlq(
+                                    &*outbox,
+                                    first_batch_id,
+                                    DlqReason {
+                                        category: "wal_decode".to_owned(),
+                                        http_status: None,
+                                        clickhouse_code: None,
+                                        message:
+                                            "паника внутри задачи декодирования или кодирования батча"
+                                                .to_owned(),
+                                    },
+                                    &config,
+                                    &task_cancel,
+                                    observers,
+                                )
+                                .await,
+                            ),
                         )
                     }
                 }
-            };
-            (constituent_ids, min_sequence, completion)
+            }
         });
         task_units.insert(abort.id(), task_info);
     }
@@ -1055,7 +1086,17 @@ enum UnitJob {
     Merged(FlushedGroup),
 }
 
-type UnitTaskResult = (Vec<BatchId>, u64, UnitCompletion);
+/// `(ids, resolved_ids, min_sequence, completion)`:
+/// - `ids` — нерешённые кадры задачи для веток `completion`;
+/// - `resolved_ids` — кадры, уже закоммиченные в Outbox как `Delivered` (инкрементальные ack листьев).
+type UnitTaskResult = (Vec<BatchId>, Vec<BatchId>, u64, UnitCompletion);
+
+/// Частичный прогресс задачи после инкрементального подтверждения листьев сплиттера в Outbox.
+struct SplitProgress {
+    resolved_ids: Vec<BatchId>,
+    unresolved_ids: Vec<BatchId>,
+    min_unresolved_sequence: u64,
+}
 
 #[derive(Debug)]
 enum UnitCompletion {
@@ -1117,10 +1158,10 @@ fn on_unit_task_finished(
         None => return false,
     };
     *active = active.saturating_sub(1);
-    let (ids, min_sequence, completion) = match res {
-        Ok((task_id, (ids, min_sequence, completion))) => {
+    let (ids, resolved_ids, min_sequence, completion) = match res {
+        Ok((task_id, (ids, resolved_ids, min_sequence, completion))) => {
             task_units.remove(&task_id);
-            (ids, min_sequence, completion)
+            (ids, resolved_ids, min_sequence, completion)
         }
         Err(join_err) => {
             // Точечно по id упавшей задачи: снимаем из pending ТОЛЬКО её кадры и откатываем курсор
@@ -1138,6 +1179,10 @@ fn on_unit_task_finished(
             return false;
         }
     };
+    for id in resolved_ids {
+        pending_ids.remove(&id);
+        reread.stranded.remove(&id);
+    }
     match completion {
         UnitCompletion::Stopped => {
             for id in ids {
@@ -1196,6 +1241,7 @@ struct DeliverUnitBatch<'a> {
     is_merged: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     outbox: &O,
     egress: &E,
@@ -1204,6 +1250,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     config: &DeliveryConfig,
     cancel: &CancellationToken,
     observers: DeliveryObservers<'_>,
+    split_out: &mut Option<SplitProgress>,
 ) -> UnitCompletion {
     let DeliverUnitBatch {
         entries,
@@ -1285,14 +1332,18 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     };
 
     let delivery_ctx = delivery.context();
+    let mut split_layout = None;
     let prepared = match pre_encoded {
-        Some(data) => Ok(PreparedPayload {
-            body: data.payload,
-            metadata: data.metadata,
-            columns: data.columns,
-            insert_format: data.insert_format,
-            skip_empty_insert: data.skip_empty_insert,
-        }),
+        Some(data) => {
+            split_layout = data.split_layout;
+            Ok(PreparedPayload {
+                body: data.payload,
+                metadata: data.metadata,
+                columns: data.columns,
+                insert_format: data.insert_format,
+                skip_empty_insert: data.skip_empty_insert,
+            })
+        }
         None => prepare_payload(first, config.output_format, delivery_ctx.as_ref()),
     };
     let prepared = match prepared {
@@ -1346,6 +1397,11 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
         let batch = match insert_format {
             Some(format) => batch.with_insert_format(format),
             None => batch,
+        };
+        let batch = if is_merged {
+            batch.with_pinned_insert_block()
+        } else {
+            batch
         };
         #[cfg(feature = "otel")]
         let batch = batch.with_trace(
@@ -1451,6 +1507,32 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Backpressure);
                     }
+                    if entries.len() >= 2
+                        && let Some(layout) = split_layout
+                    {
+                        let outcome = run_split_tree(
+                            outbox,
+                            egress,
+                            router,
+                            route.as_ref(),
+                            SplitTreeInput {
+                                entries,
+                                root_body: payload,
+                                layout,
+                                base_metadata: &metadata,
+                                columns: columns.clone(),
+                                insert_format,
+                                max_failed_nodes: MAX_SPLIT_FAILED_NODES,
+                            },
+                            config,
+                            cancel,
+                            observers,
+                            &delivery,
+                        )
+                        .await;
+                        *split_out = Some(outcome.progress);
+                        return outcome.completion;
+                    }
                     return UnitCompletion::Fallback(entries.to_vec());
                 }
                 // Одиночный кадр сам содержит >100 партиций: повтор тех же неизменных байт число
@@ -1500,6 +1582,466 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     RetryDecision::Exhausted => {
                         return UnitCompletion::Pending { retry_after };
                     }
+                }
+            }
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+struct SplitTreeInput<'a> {
+    entries: &'a [OutboxEntry],
+    root_body: Bytes,
+    layout: SplitLayout,
+    base_metadata: &'a BatchMetadata,
+    columns: Option<Arc<[String]>>,
+    insert_format: Option<InsertFormat>,
+    max_failed_nodes: usize,
+}
+
+struct SplitTreeOutcome {
+    completion: UnitCompletion,
+    progress: SplitProgress,
+}
+
+enum NodeStep {
+    Delivered,
+    Split252,
+    Unresolvable,
+    Exhausted { retry_after: Option<Duration> },
+    Cancelled,
+}
+
+fn leaf_format_tag(insert_format: Option<InsertFormat>, format: PayloadFormat) -> &'static str {
+    match insert_format {
+        Some(format) => format.sql_name(),
+        None => match format {
+            PayloadFormat::RowBinary => "RowBinary",
+            PayloadFormat::JsonEachRow => "JSONEachRow",
+            _ => "Native",
+        },
+    }
+}
+
+/// Детерминированный `batch_id` подкуска: исходный `batch_id` для 1 кадра и BLAKE3-128 от домена,
+/// потока/формата/колонок и отсортированных исходных `batch_id` — для подкуска из ≥2 кадров.
+/// Не зависит от глубины узла в дереве, порядка обхода и номера попытки `attempt`.
+fn split_subset_batch_id(
+    subset: &[OutboxEntry],
+    stream: &str,
+    format_tag: &str,
+    columns: Option<&[String]>,
+) -> BatchId {
+    let Some(first) = subset.first() else {
+        return BatchId::new();
+    };
+    if subset.len() == 1 {
+        return first.metadata.batch_id;
+    }
+    let mut ids: Vec<[u8; 16]> = subset
+        .iter()
+        .map(|entry| *entry.metadata.batch_id.as_bytes())
+        .collect();
+    ids.sort_unstable();
+    let cols_len: usize = columns
+        .map(|cols| cols.iter().map(|c| 8 + c.len()).sum())
+        .unwrap_or(0);
+    let mut material = Vec::with_capacity(
+        SPLIT_TOKEN_DOMAIN.len() + 16 + stream.len() + format_tag.len() + cols_len + ids.len() * 16,
+    );
+    material.extend_from_slice(SPLIT_TOKEN_DOMAIN);
+    material.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+    append_len_prefixed(&mut material, stream.as_bytes());
+    append_len_prefixed(&mut material, format_tag.as_bytes());
+    let num_columns = columns.map_or(0u64, |cols| u64::try_from(cols.len()).unwrap_or(u64::MAX));
+    material.extend_from_slice(&num_columns.to_le_bytes());
+    if let Some(cols) = columns {
+        for col in cols.iter() {
+            append_len_prefixed(&mut material, col.as_bytes());
+        }
+    }
+    for id in &ids {
+        material.extend_from_slice(id);
+    }
+    BatchId::from_dedup_key(&material)
+}
+
+fn range_row_count(entries: &[OutboxEntry], i: usize, j: usize) -> u64 {
+    let mut sum = 0u64;
+    for entry in &entries[i..j] {
+        if entry.metadata.row_count == 0 {
+            return 0;
+        }
+        sum = sum.saturating_add(entry.metadata.row_count);
+    }
+    sum
+}
+
+/// Итеративный LIFO-обход бинарного дерева разрезов `[i, j)` внутри одной задачи доставки.
+///
+/// Не запускает вложенных задач Tokio, не пишет подкуски в WAL и не вызывает `mark_dlq`:
+/// - успешный подкусок сразу подтверждается `mark_delivered_many` по **исходным** `batch_id` кадров;
+/// - делится только `is_too_many_partitions_block()` и только узел с ≥2 кадрами при остатке бюджета;
+/// - `Too many parts`/`Transient` повторяются с тем же токеном подкуска; при исчерпании `max_attempts`
+///   всё дерево останавливается и возвращает `Pending` по всем неподтверждённым кадрам;
+/// - `Permanent`/`Config` подузла не дробятся и попадают в `Fallback` (одиночный проход изолирует poison);
+/// - разбиение пополам по числу кадров ограничивает стек `O(log N)` и глубину `ceil(log2 N)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_split_tree<O: Outbox + ?Sized, E: Egress + ?Sized>(
+    outbox: &O,
+    egress: &E,
+    router: Option<&Arc<crate::router::Router>>,
+    route: Option<&crate::router::RouteHandle>,
+    input: SplitTreeInput<'_>,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+    delivery: &OtelSpan,
+) -> SplitTreeOutcome {
+    let SplitTreeInput {
+        entries,
+        root_body,
+        layout,
+        base_metadata,
+        columns,
+        insert_format,
+        max_failed_nodes,
+    } = input;
+    let n = entries.len();
+    if n < 2 {
+        return SplitTreeOutcome {
+            completion: UnitCompletion::Fallback(entries.to_vec()),
+            progress: SplitProgress {
+                resolved_ids: Vec::new(),
+                unresolved_ids: entries.iter().map(|e| e.metadata.batch_id).collect(),
+                min_unresolved_sequence: entries.first().map_or(u64::MAX, |e| e.sequence),
+            },
+        };
+    }
+    // Для Arrow срезы кодируются из RecordBatch: предварительно закодированное тело корня больше не нужно.
+    let root_body = match &layout {
+        SplitLayout::Arrow { .. } => {
+            drop(root_body);
+            Bytes::new()
+        }
+        _ => root_body,
+    };
+    let format_tag = leaf_format_tag(insert_format, base_metadata.format);
+    let stream = base_metadata.stream.as_str();
+
+    let mut resolved = vec![false; n];
+    let mut resolved_ids: Vec<BatchId> = Vec::new();
+    // Неудачная попытка корня уже произошла в deliver_unit до входа в дерево.
+    let mut failed_nodes = 1usize;
+    let mut leaves_ok = 0usize;
+    let mut early_completion: Option<UnitCompletion> = None;
+    let mid_root = n / 2;
+    // Верх стека — левая половина корня: левое поддерево обходится первым, стек держит ≤ O(log N) пар.
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(32);
+    stack.push((mid_root, n));
+    stack.push((0, mid_root));
+
+    while let Some((i, j)) = stack.pop() {
+        if cancel.is_cancelled() {
+            early_completion = Some(UnitCompletion::Cancelled);
+            break;
+        }
+        if failed_nodes >= max_failed_nodes {
+            // Бюджет неудачных узлов исчерпан: ни текущий, ни отложенные узлы больше не отправляем.
+            break;
+        }
+
+        let step = send_split_node(
+            egress,
+            router,
+            route,
+            entries,
+            &layout,
+            &root_body,
+            base_metadata,
+            columns.clone(),
+            insert_format,
+            format_tag,
+            stream,
+            i,
+            j,
+            config,
+            cancel,
+            observers,
+            delivery,
+        )
+        .await;
+
+        match step {
+            NodeStep::Delivered => {
+                let leaf_ids: Vec<BatchId> = entries[i..j]
+                    .iter()
+                    .map(|entry| entry.metadata.batch_id)
+                    .collect();
+                // INSERT в CH уже выполнен: при сбое WAL повторяем ТОЛЬКО mark_delivered_many
+                // (идемпотентно по Delivered), никогда не пересылая INSERT повторно.
+                loop {
+                    match complete_delivered_many(outbox, &leaf_ids, config, cancel, observers)
+                        .await
+                    {
+                        EntryCompletion::Delivered => break,
+                        EntryCompletion::OutboxRetry => continue,
+                        EntryCompletion::Cancelled => {
+                            early_completion = Some(UnitCompletion::Cancelled);
+                            break;
+                        }
+                        EntryCompletion::Stopped => {
+                            early_completion = Some(UnitCompletion::Stopped);
+                            break;
+                        }
+                        EntryCompletion::Dlq | EntryCompletion::Pending { .. } => {
+                            early_completion = Some(UnitCompletion::OutboxRetry);
+                            break;
+                        }
+                    }
+                }
+                if early_completion.is_some() {
+                    break;
+                }
+                for flag in &mut resolved[i..j] {
+                    *flag = true;
+                }
+                resolved_ids.extend(leaf_ids);
+                leaves_ok += 1;
+            }
+            NodeStep::Split252 => {
+                failed_nodes += 1;
+                if j - i >= 2 {
+                    let mid = i + (j - i) / 2;
+                    stack.push((mid, j));
+                    stack.push((i, mid));
+                }
+            }
+            NodeStep::Unresolvable => {
+                failed_nodes += 1;
+            }
+            NodeStep::Exhausted { retry_after } => {
+                early_completion = Some(UnitCompletion::Pending { retry_after });
+                break;
+            }
+            NodeStep::Cancelled => {
+                early_completion = Some(UnitCompletion::Cancelled);
+                break;
+            }
+        }
+    }
+
+    let mut unresolved_ids: Vec<BatchId> = Vec::new();
+    let mut min_unresolved_sequence = u64::MAX;
+    for (k, entry) in entries.iter().enumerate() {
+        if !resolved[k] {
+            unresolved_ids.push(entry.metadata.batch_id);
+            min_unresolved_sequence = min_unresolved_sequence.min(entry.sequence);
+        }
+    }
+    let all_resolved = unresolved_ids.is_empty();
+    let completion = match early_completion {
+        Some(completion) => completion,
+        None if all_resolved => UnitCompletion::Delivered,
+        None => {
+            let unresolved_entries: Vec<OutboxEntry> = entries
+                .iter()
+                .zip(&resolved)
+                .filter(|(_, done)| !**done)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            UnitCompletion::Fallback(unresolved_entries)
+        }
+    };
+    if leaves_ok > 0 || failed_nodes > 1 {
+        tracing::info!(
+            group_id = %base_metadata.batch_id,
+            total_chunks = n,
+            leaves_delivered = leaves_ok,
+            failed_nodes,
+            unresolved_chunks = unresolved_ids.len(),
+            "merged batch adaptive partition split finished"
+        );
+    }
+    SplitTreeOutcome {
+        completion,
+        progress: SplitProgress {
+            resolved_ids,
+            unresolved_ids,
+            min_unresolved_sequence,
+        },
+    }
+}
+
+/// Одна структурная отправка узла дерева с транспортными ретраями (`retry_or_stop`) внутри узла.
+/// Кодирует тело только текущего узла (не промежуточных предков при спуске влево — один раз на узел).
+#[allow(clippy::too_many_arguments)]
+async fn send_split_node<E: Egress + ?Sized>(
+    egress: &E,
+    router: Option<&Arc<crate::router::Router>>,
+    route: Option<&crate::router::RouteHandle>,
+    entries: &[OutboxEntry],
+    layout: &SplitLayout,
+    root_body: &Bytes,
+    base_metadata: &BatchMetadata,
+    columns: Option<Arc<[String]>>,
+    insert_format: Option<InsertFormat>,
+    format_tag: &str,
+    stream: &str,
+    i: usize,
+    j: usize,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+    delivery: &OtelSpan,
+) -> NodeStep {
+    let Some(slice) = layout.slice(root_body, i, j) else {
+        return NodeStep::Unresolvable;
+    };
+    let (body, row_count) = match slice {
+        SplitSlice::Raw(bytes) => {
+            let count = if j - i == 1 {
+                entries.get(i).map_or(0, |e| e.metadata.row_count)
+            } else {
+                range_row_count(entries, i, j)
+            };
+            (bytes, count)
+        }
+        SplitSlice::Arrow(batch) => {
+            if batch.num_rows() == 0 {
+                return NodeStep::Delivered;
+            }
+            match encode_clickhouse_batch(&batch, base_metadata.format, Compression::None) {
+                Ok(encoded) => (encoded.body, encoded.rows),
+                Err(err) => {
+                    tracing::warn!(error = %err, "кодирование подкуска Arrow не удалось; кадры уходят в одиночный fallback");
+                    return NodeStep::Unresolvable;
+                }
+            }
+        }
+    };
+
+    let mut metadata = base_metadata.clone();
+    let columns_slice = columns.as_deref();
+    metadata.batch_id = split_subset_batch_id(&entries[i..j], stream, format_tag, columns_slice);
+    metadata.row_count = row_count;
+    metadata.uncompressed_bytes = body.len() as u64;
+
+    let telemetry = observers.telemetry;
+    let delivery_ctx = delivery.context();
+    #[cfg(not(feature = "otel"))]
+    let _ = &delivery_ctx;
+    let mut attempt = 0u32;
+    loop {
+        if cancel.is_cancelled() {
+            return NodeStep::Cancelled;
+        }
+        let batch = EgressBatch::new(
+            metadata.clone(),
+            body.clone(),
+            attempt,
+            EgressTarget::DirectHttp,
+        )
+        .with_pinned_insert_block();
+        let batch = match &columns {
+            Some(cols) => batch.with_columns(cols.clone()),
+            None => batch,
+        };
+        let batch = match insert_format {
+            Some(format) => batch.with_insert_format(format),
+            None => batch,
+        };
+        #[cfg(feature = "otel")]
+        let batch = batch.with_trace(
+            delivery_ctx.clone(),
+            route.map(|route| route.pool_id.clone()),
+        );
+        let attempt_started = std::time::Instant::now();
+        let send_result = match (router, route) {
+            (Some(router), Some(route)) => router.send(route, batch).await,
+            _ => egress.send(batch).await,
+        };
+        if let Some(t) = telemetry {
+            t.observe_delivery_attempt(attempt_started.elapsed());
+        }
+        match send_result {
+            Ok(ack) => match ack.status {
+                AckStatus::Delivered => return NodeStep::Delivered,
+                AckStatus::Permanent => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                    }
+                    return NodeStep::Unresolvable;
+                }
+                AckStatus::Cancelled => return NodeStep::Cancelled,
+                AckStatus::Retryable => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Transient);
+                    }
+                    match retry_or_stop(
+                        attempt,
+                        config,
+                        cancel,
+                        observers,
+                        None,
+                        delivery,
+                        "retryable_ack",
+                    )
+                    .await
+                    {
+                        RetryDecision::Continue => {}
+                        RetryDecision::Cancelled => return NodeStep::Cancelled,
+                        RetryDecision::Exhausted => {
+                            return NodeStep::Exhausted { retry_after: None };
+                        }
+                    }
+                }
+            },
+            Err(EgressError::Permanent { .. }) => {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                return NodeStep::Unresolvable;
+            }
+            Err(EgressError::Config(_)) => return NodeStep::Unresolvable,
+            Err(EgressError::Cancelled) => return NodeStep::Cancelled,
+            Err(err) if err.is_too_many_partitions_block() => {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                }
+                return NodeStep::Split252;
+            }
+            Err(err @ (EgressError::Backpressure { .. } | EgressError::Transient(_))) => {
+                let error_type = err.error_type();
+                let retry_after = match &err {
+                    EgressError::Backpressure { retry_after, .. } => {
+                        if let Some(t) = telemetry {
+                            t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                        }
+                        Some(*retry_after)
+                    }
+                    EgressError::Transient(_) => {
+                        if let Some(t) = telemetry {
+                            t.inc_delivery_ch_error(ChErrorClass::Transient);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                match retry_or_stop(
+                    attempt,
+                    config,
+                    cancel,
+                    observers,
+                    retry_after,
+                    delivery,
+                    error_type,
+                )
+                .await
+                {
+                    RetryDecision::Continue => {}
+                    RetryDecision::Cancelled => return NodeStep::Cancelled,
+                    RetryDecision::Exhausted => return NodeStep::Exhausted { retry_after },
                 }
             }
         }
@@ -3364,7 +3906,7 @@ mod tests {
             &mut fallback,
             Some(Ok((
                 tid1,
-                (vec![cancelled_id], 7, UnitCompletion::Cancelled),
+                (vec![cancelled_id], Vec::new(), 7, UnitCompletion::Cancelled),
             ))),
         );
         assert_eq!(
@@ -3424,5 +3966,1388 @@ mod tests {
             "мета-инфо задачи B сохранено"
         );
         assert!(!task_units.contains_key(&tid_a));
+    }
+
+    // --- Тесты адаптивного сплиттера Code 252 (Too many partitions) ---
+
+    fn err_252_partitions() -> EgressError {
+        EgressError::Backpressure {
+            retry_after: Duration::from_millis(1),
+            reason: "CH http=500 code=Some(252): Code: 252. DB::Exception: Too many partitions for single INSERT block (more than 100). The limit is controlled by 'max_partitions_per_insert_block' setting. (TOO_MANY_PARTS)".to_owned(),
+        }
+    }
+
+    fn make_raw_entry(id: BatchId, seq: u64, k: usize, part: usize) -> OutboxEntry {
+        OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: id,
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::RawBytes,
+                compression: Compression::None,
+                row_count: 1,
+                uncompressed_bytes: 0,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from(format!("({k},{part})")),
+            sequence: seq,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: vec!["k".to_owned(), "p".to_owned()],
+            body_kind: BodyKind::ValuesTuples,
+        }
+    }
+
+    fn encode_values_group(entries: &[OutboxEntry]) -> MergedUnitData {
+        let cfg = crate::config::BatchingConfig {
+            enabled: true,
+            max_rows: 100_000,
+            max_bytes: 64 << 20,
+            max_wait_ms: 1000,
+            ..Default::default()
+        };
+        let eff = EffectiveBatching::from_global(&cfg);
+        let mut buffer = CoalesceBuffer::default();
+        for entry in entries {
+            let res = buffer.add(entry.clone(), &cfg, eff, PayloadFormat::Native, None);
+            assert!(
+                matches!(res, CoalesceAdd::Buffered(ref v) if v.is_empty()),
+                "кадр должен попасть в открытую группу без преждевременного флаша"
+            );
+        }
+        let flushed = buffer.flush_all();
+        assert_eq!(flushed.len(), 1, "все кадры склеились в одну группу");
+        flushed[0]
+            .encode(PayloadFormat::Native)
+            .expect("кодирование merged группы")
+    }
+
+    fn parse_values_frames(body: &[u8]) -> Vec<usize> {
+        let s = std::str::from_utf8(body).expect("utf8 Values");
+        let inner = s
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("срез не начинается с ( и не кончается ): {s:?}"));
+        inner
+            .split("),(")
+            .map(|pair| {
+                let (k, _) = pair
+                    .split_once(',')
+                    .unwrap_or_else(|| panic!("кортеж без запятой: {pair:?} в {s:?}"));
+                k.parse::<usize>().expect("номер кадра")
+            })
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct SplitMockRules {
+        limit: usize,
+        force_252_frames: Vec<usize>,
+        perm_frames: Vec<usize>,
+        transient_frames: Vec<usize>,
+        too_many_parts_times: usize,
+        transient_times: usize,
+        always_252_multi: bool,
+    }
+
+    impl Default for SplitMockRules {
+        fn default() -> Self {
+            Self {
+                limit: usize::MAX,
+                force_252_frames: Vec::new(),
+                perm_frames: Vec::new(),
+                transient_frames: Vec::new(),
+                too_many_parts_times: 0,
+                transient_times: 0,
+                always_252_multi: false,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct SplitCall {
+        batch_id: BatchId,
+        token: String,
+        query_id: String,
+        attempt: u32,
+        pin: bool,
+        frame_ids: Vec<usize>,
+    }
+
+    struct SplitMockEgress {
+        rules: Mutex<SplitMockRules>,
+        calls: Mutex<Vec<SplitCall>>,
+        ok_frames: Mutex<Vec<usize>>,
+    }
+
+    impl SplitMockEgress {
+        fn new(rules: SplitMockRules) -> Self {
+            Self {
+                rules: Mutex::new(rules),
+                calls: Mutex::new(Vec::new()),
+                ok_frames: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().unwrap().len()
+        }
+    }
+
+    impl Egress for SplitMockEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            let mut rules = self.rules.lock().unwrap();
+            let s = std::str::from_utf8(&batch.payload).unwrap();
+            let frame_ids = parse_values_frames(&batch.payload);
+            let mut parts = HashSet::new();
+            for pair in s[1..s.len() - 1].split("),(") {
+                let p: usize = pair.split_once(',').unwrap().1.parse().unwrap();
+                parts.insert(p);
+            }
+            self.calls.lock().unwrap().push(SplitCall {
+                batch_id: batch.metadata.batch_id,
+                token: batch.dedup_token.clone(),
+                query_id: batch.query_id.clone(),
+                attempt: batch.attempt,
+                pin: batch.pin_single_insert_block,
+                frame_ids: frame_ids.clone(),
+            });
+
+            if rules.too_many_parts_times > 0 {
+                rules.too_many_parts_times -= 1;
+                return Err(EgressError::Backpressure {
+                    retry_after: Duration::from_millis(1),
+                    reason: "Code: 252. DB::Exception: Too many parts (300 with average size of 1 KiB) in table 'db.parts'".into(),
+                });
+            }
+            if rules.transient_times > 0 {
+                rules.transient_times -= 1;
+                return Err(EgressError::Transient("mock http timeout".into()));
+            }
+            let has_force_252 = frame_ids.iter().any(|k| rules.force_252_frames.contains(k));
+            if (rules.always_252_multi && frame_ids.len() >= 2)
+                || parts.len() > rules.limit
+                || has_force_252
+            {
+                return Err(err_252_partitions());
+            }
+            if frame_ids.iter().any(|k| rules.perm_frames.contains(k)) {
+                return Err(EgressError::Permanent {
+                    http_status: Some(400),
+                    code: Some(6),
+                    message: "CANNOT_PARSE_INPUT_ASSERTION_FAILED".into(),
+                });
+            }
+            if frame_ids.iter().any(|k| rules.transient_frames.contains(k)) {
+                return Err(EgressError::Transient("injected transient outage".into()));
+            }
+            self.ok_frames.lock().unwrap().extend(&frame_ids);
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                frame_ids.len() as u64,
+            ))
+        }
+    }
+
+    async fn append_entries(outbox: &InMemoryOutbox, entries: &[OutboxEntry]) {
+        for e in entries {
+            outbox
+                .append(NewOutboxEntry {
+                    metadata: e.metadata.clone(),
+                    payload: e.payload.clone(),
+                    durability: Durability::Relaxed,
+                    table_quota: TableQuota::default(),
+                    #[cfg(feature = "otel")]
+                    trace_context: None,
+                    columns: e.columns.clone(),
+                    body_kind: e.body_kind,
+                })
+                .await
+                .expect("append в InMemoryOutbox");
+        }
+    }
+
+    fn test_delivery_config() -> DeliveryConfig {
+        DeliveryConfig {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            compression: Compression::None,
+            ..Default::default()
+        }
+    }
+
+    fn test_observers<'a>(stats: &'a DeliveryStats) -> DeliveryObservers<'a> {
+        DeliveryObservers {
+            stats,
+            telemetry: None,
+        }
+    }
+
+    #[test]
+    fn split_subset_tokens_are_deterministic_distinct_and_set_addressed() {
+        let n = 128usize;
+        let entries: Vec<OutboxEntry> = (0..n)
+            .map(|k| make_raw_entry(BatchId::from_bytes([(k * 2) as u8; 16]), k as u64 + 1, k, k))
+            .collect();
+        let cols: Vec<String> = vec!["k".into(), "p".into()];
+        let cols_opt = Some(cols.as_slice());
+
+        let subset = &entries[10..30];
+        let id_a = split_subset_batch_id(subset, "db.parts", "Values", cols_opt);
+        let mut reordered: Vec<OutboxEntry> = subset.iter().rev().cloned().collect();
+        reordered.rotate_left(7);
+        let id_b = split_subset_batch_id(&reordered, "db.parts", "Values", cols_opt);
+        assert_eq!(
+            id_a, id_b,
+            "токен подкуска не зависит от порядка кадров внутри хеша"
+        );
+        let mut tokens = HashSet::new();
+        let mut query_ids = HashSet::new();
+        for attempt in 0..5 {
+            let b = EgressBatch::new(
+                {
+                    let mut m = subset[0].metadata.clone();
+                    m.batch_id = id_a;
+                    m
+                },
+                Bytes::from_static(b"payload"),
+                attempt,
+                EgressTarget::DirectHttp,
+            );
+            tokens.insert(b.dedup_token);
+            query_ids.insert(b.query_id);
+        }
+        assert_eq!(tokens.len(), 1, "retry подкуска сохраняет токен");
+        assert_eq!(query_ids.len(), 5, "каждый retry имеет новый query_id");
+
+        let single = split_subset_batch_id(&entries[7..8], "db.parts", "Values", cols_opt);
+        assert_eq!(single, entries[7].metadata.batch_id);
+        assert_eq!(
+            single.dedup_token(),
+            entries[7].metadata.batch_id.dedup_token()
+        );
+
+        let original_tokens: HashSet<String> = entries
+            .iter()
+            .map(|e| e.metadata.batch_id.dedup_token())
+            .collect();
+        let mut all_multi_tokens = HashSet::new();
+        let mut state = 0x9E3779B97F4A7C15u64;
+        for _ in 0..10_000 {
+            let mut next_rand = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let a_start = (next_rand() as usize) % n;
+            let a_len = 1 + (next_rand() as usize) % 16;
+            let a_end = (a_start + a_len).min(n);
+            let b_start = (next_rand() as usize) % n;
+            let b_end = (b_start + 5).min(n);
+            if a_start >= a_end || b_start >= b_end {
+                continue;
+            }
+            let ta =
+                split_subset_batch_id(&entries[a_start..a_end], "db.parts", "Values", cols_opt);
+            let tb =
+                split_subset_batch_id(&entries[b_start..b_end], "db.parts", "Values", cols_opt);
+            if a_start != b_start || a_end != b_end {
+                assert_ne!(ta.dedup_token(), tb.dedup_token());
+            }
+            let t_sub = ta.dedup_token();
+            if a_end - a_start >= 2 {
+                assert!(!original_tokens.contains(&t_sub));
+                all_multi_tokens.insert(t_sub);
+            }
+        }
+        assert!(all_multi_tokens.len() > 1_000);
+    }
+
+    struct ScenarioResult {
+        completion_kind: &'static str,
+        all_ids: Vec<BatchId>,
+        progress_resolved: Vec<BatchId>,
+        pending_ids_after: HashSet<BatchId>,
+        fallback_after: Vec<BatchId>,
+        reread_from_zero: Vec<BatchId>,
+        cursor_after: u64,
+        stranded_after: HashSet<BatchId>,
+        ok_frames: Vec<usize>,
+        node_sends: usize,
+        max_interval_depth: usize,
+        root_call_count: usize,
+        min_unresolved_sequence: u64,
+        tokens_used: Vec<String>,
+        query_ids: HashSet<String>,
+        root_attempts: Vec<u32>,
+    }
+
+    async fn run_deliver_merged_scenario(
+        part_of_frame: &[usize],
+        rules: SplitMockRules,
+        cfg: DeliveryConfig,
+    ) -> ScenarioResult {
+        let n = part_of_frame.len();
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entries: Vec<OutboxEntry> = (0..n)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, part_of_frame[k]))
+            .collect();
+        append_entries(&outbox, &entries).await;
+        let data = encode_values_group(&entries);
+        let root_id = data.metadata.batch_id;
+        let mock = Arc::new(SplitMockEgress::new(rules));
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: &entries,
+                pre_encoded: Some(data),
+                is_merged: true,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+
+        let all_ids: Vec<BatchId> = entries.iter().map(|e| e.metadata.batch_id).collect();
+        let (progress_resolved, progress_unresolved, min_seq) = match split_out {
+            Some(p) => (p.resolved_ids, p.unresolved_ids, p.min_unresolved_sequence),
+            None if matches!(completion, UnitCompletion::Delivered) => {
+                (all_ids.clone(), Vec::new(), u64::MAX)
+            }
+            None => (Vec::new(), all_ids.clone(), entries[0].sequence),
+        };
+        let completion_kind = match &completion {
+            UnitCompletion::Delivered => "delivered",
+            UnitCompletion::Fallback(_) => "fallback",
+            UnitCompletion::Pending { .. } => "pending",
+            UnitCompletion::Dlq => "dlq",
+            UnitCompletion::Cancelled => "cancelled",
+            UnitCompletion::OutboxRetry => "outbox_retry",
+            UnitCompletion::Stopped => "stopped",
+        };
+
+        // Полный проход учёта задачи в run_coalescing: resolved_ids вычитаются pre-step'ом.
+        let mut cursor = rouse_store::OutboxCursor {
+            from_sequence: (n as u64).saturating_add(100),
+        };
+        let mut pending_ids: HashSet<BatchId> =
+            entries.iter().map(|e| e.metadata.batch_id).collect();
+        let mut task_units = HashMap::new();
+        let mut active = 1usize;
+        let mut reread = PendingReread::default();
+        let mut fallback_queue = VecDeque::new();
+        let done_handle = tokio::spawn(async {});
+        let done_tid = done_handle.id();
+        done_handle.await.unwrap();
+        on_unit_task_finished(
+            &mut cursor,
+            &mut pending_ids,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue,
+            Some(Ok((
+                done_tid,
+                (
+                    progress_unresolved.clone(),
+                    progress_resolved.clone(),
+                    min_seq,
+                    completion,
+                ),
+            ))),
+        );
+        let reread_from_zero = outbox
+            .read(
+                rouse_store::OutboxCursor { from_sequence: 0 },
+                ReadLimits {
+                    max_entries: 10_000,
+                    max_bytes: 1 << 24,
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.metadata.batch_id)
+            .collect::<Vec<_>>();
+
+        let calls = mock.calls.lock().unwrap().clone();
+        let mut intervals: Vec<(usize, usize)> = calls
+            .iter()
+            .map(|c| {
+                let lo = *c.frame_ids.iter().min().unwrap();
+                let hi = *c.frame_ids.iter().max().unwrap();
+                assert_eq!(
+                    hi - lo + 1,
+                    c.frame_ids.len(),
+                    "узел — непрерывный диапазон индексов кадров"
+                );
+                (lo, hi + 1)
+            })
+            .collect();
+        intervals.sort_unstable();
+        intervals.dedup();
+        let mut max_depth = 0usize;
+        for k in 0..n {
+            let depth = intervals
+                .iter()
+                .filter(|(lo, hi)| *lo <= k && k < *hi)
+                .count();
+            max_depth = max_depth.max(depth);
+        }
+        let root_call_count = calls.iter().filter(|c| c.batch_id == root_id).count();
+        let root_attempts: Vec<u32> = calls
+            .iter()
+            .filter(|c| c.batch_id == root_id)
+            .map(|c| c.attempt)
+            .collect();
+        assert!(
+            calls.iter().all(|c| c.pin),
+            "каждый INSERT в дереве пинит один блок"
+        );
+
+        ScenarioResult {
+            completion_kind,
+            all_ids,
+            progress_resolved,
+            pending_ids_after: pending_ids,
+            fallback_after: fallback_queue.iter().map(|e| e.metadata.batch_id).collect(),
+            reread_from_zero,
+            cursor_after: cursor.from_sequence,
+            stranded_after: reread.stranded.keys().copied().collect(),
+            ok_frames: mock.ok_frames.lock().unwrap().clone(),
+            node_sends: calls.len(),
+            max_interval_depth: max_depth,
+            root_call_count,
+            min_unresolved_sequence: min_seq,
+            tokens_used: calls.iter().map(|c| c.token.clone()).collect(),
+            query_ids: calls.iter().map(|c| c.query_id.clone()).collect(),
+            root_attempts,
+        }
+    }
+
+    #[test]
+    fn prop_split_tree_covers_every_frame_once_with_wal_and_fallback_consistency() {
+        let strategy = (
+            proptest::collection::vec(0usize..200, 2..80usize),
+            1usize..40,
+            proptest::option::of(0usize..79),
+        );
+        let config = proptest::test_runner::Config {
+            cases: 96,
+            failure_persistence: None,
+            ..Default::default()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runner
+            .run(&strategy, |(part_ids, limit_raw, perm_seed)| {
+                let n = part_ids.len();
+                let limit = limit_raw.max(1);
+                let mut rules = SplitMockRules {
+                    limit,
+                    ..Default::default()
+                };
+                if let Some(seed) = perm_seed {
+                    rules.perm_frames.push(seed % n);
+                }
+                let cfg = test_delivery_config();
+                let r = rt.block_on(run_deliver_merged_scenario(&part_ids, rules, cfg));
+
+                // Множества кадров не пересекаются: Delivered в WAL == ровно принятым мок-CH кадрам.
+                let ok_set: HashSet<usize> = r.ok_frames.iter().copied().collect();
+                assert_eq!(
+                    ok_set.len(),
+                    r.ok_frames.len(),
+                    "ни один кадр не вставлен дважды"
+                );
+                let ok_batch_ids: HashSet<BatchId> = ok_set.iter().map(|&k| r.all_ids[k]).collect();
+                let resolved_set: HashSet<BatchId> = r.progress_resolved.iter().copied().collect();
+                assert_eq!(
+                    resolved_set, ok_batch_ids,
+                    "кадры, помеченные Delivered в WAL, в точности равны вставленным в CH"
+                );
+
+                // При limit >= 1, N < 80 и отсутствии транспортных ошибок завершается дерево
+                // (Delivered при полном успехе или Fallback с остатком poison-кадров).
+                assert!(r.completion_kind == "delivered" || r.completion_kind == "fallback");
+                assert!(
+                    r.reread_from_zero
+                        .iter()
+                        .all(|id| !resolved_set.contains(id))
+                );
+                let fallback_set: HashSet<BatchId> = r.fallback_after.iter().copied().collect();
+                assert_eq!(fallback_set.len(), r.fallback_after.len());
+                assert!(resolved_set.is_disjoint(&fallback_set));
+                assert_eq!(resolved_set.len() + fallback_set.len(), n);
+
+                // Каждый исходный кадр входит ровно в одно из множеств: вставленный лист или Fallback.
+                let mut union_ids: HashSet<BatchId> = resolved_set.clone();
+                union_ids.extend(fallback_set.iter().copied());
+                assert_eq!(
+                    union_ids,
+                    r.all_ids.iter().copied().collect::<HashSet<_>>(),
+                    "Resolved ∪ Unresolved(Fallback) = все исходные кадры"
+                );
+                assert_eq!(r.reread_from_zero.len(), fallback_set.len());
+                assert_eq!(
+                    r.reread_from_zero.iter().collect::<HashSet<_>>(),
+                    fallback_set.iter().collect(),
+                    "Outbox.read возвращает ровно кадры, оставшиеся в fallback"
+                );
+                assert_eq!(
+                    r.pending_ids_after.iter().collect::<HashSet<_>>(),
+                    fallback_set.iter().collect(),
+                    "pending_ids содержит только id кадров в fallback_queue (нет утечек)"
+                );
+                if r.completion_kind == "delivered" {
+                    assert!(fallback_set.is_empty());
+                    assert_eq!(ok_set.len(), n);
+                    assert!(r.reread_from_zero.is_empty());
+                    assert!(r.pending_ids_after.is_empty());
+                } else if let Some(seed) = perm_seed {
+                    let poison_id = r.all_ids[seed % n];
+                    assert!(fallback_set.contains(&poison_id));
+                    assert!(!ok_batch_ids.contains(&poison_id));
+                }
+
+                assert_eq!(
+                    r.root_call_count, 1,
+                    "корень не повторяется тем же составом"
+                );
+                let ceil_log2 = usize::BITS as usize - (n - 1).leading_zeros() as usize;
+                assert!(
+                    r.max_interval_depth <= ceil_log2 + 1,
+                    "глубина {} <= ceil(log2 N) + 1 ({}) при N={}",
+                    r.max_interval_depth,
+                    ceil_log2 + 1,
+                    n
+                );
+                assert!(
+                    r.node_sends < 2 * n,
+                    "HTTP отправок узлов {} < 2N ({})",
+                    r.node_sends,
+                    2 * n
+                );
+                Ok(())
+            })
+            .expect("proptest партиционного дробления");
+    }
+
+    #[tokio::test]
+    async fn split_budget_exhaustion_keeps_resolved_leaves_out_of_fallback() {
+        // N=32, limit=8: левое поддерево из 2 листьев по 8 кадров успевает, затем бюджет
+        // неудачных узлов (max_failed_nodes=3 включая корень) исчерпывается — правая часть
+        // целиком уходит в Fallback один раз, левая уже Delivered и не повторяется.
+        let n = 32usize;
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entries: Vec<OutboxEntry> = (0..n)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, k))
+            .collect();
+        append_entries(&outbox, &entries).await;
+        let data = encode_values_group(&entries);
+        let root_body = data.payload.clone();
+        let layout = data.split_layout.expect("split layout");
+        let cfg = test_delivery_config();
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mock = SplitMockEgress::new(SplitMockRules {
+            limit: 8,
+            ..Default::default()
+        });
+        let delivery = otel_span!(
+            OtelSpanKind::Internal,
+            "rouse.delivery",
+            Option::<&rouse_core::TraceContext>::None
+        );
+        let outcome = run_split_tree(
+            &*outbox,
+            &mock,
+            None,
+            None,
+            SplitTreeInput {
+                entries: &entries,
+                root_body,
+                layout,
+                base_metadata: &data.metadata,
+                columns: data.columns.clone(),
+                insert_format: data.insert_format,
+                max_failed_nodes: 3,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &delivery,
+        )
+        .await;
+
+        assert!(matches!(outcome.completion, UnitCompletion::Fallback(_)));
+        assert_eq!(
+            mock.call_count(),
+            4,
+            "в дереве отправлено ровно 2 неудачных узла + 2 успешных листа, после failed_nodes=3 остановка"
+        );
+        assert_eq!(
+            outcome.progress.resolved_ids,
+            entries[0..16]
+                .iter()
+                .map(|e| e.metadata.batch_id)
+                .collect::<Vec<_>>()
+        );
+        let unresolved_ids: HashSet<BatchId> =
+            outcome.progress.unresolved_ids.iter().copied().collect();
+        assert_eq!(unresolved_ids.len(), 16);
+        assert!(
+            unresolved_ids.is_disjoint(
+                &outcome
+                    .progress
+                    .resolved_ids
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>()
+            )
+        );
+        if let UnitCompletion::Fallback(rem) = &outcome.completion {
+            let rem_ids: Vec<BatchId> = rem.iter().map(|e| e.metadata.batch_id).collect();
+            assert_eq!(
+                rem_ids,
+                entries[16..32]
+                    .iter()
+                    .map(|e| e.metadata.batch_id)
+                    .collect::<Vec<_>>(),
+                "Fallback содержит ровно нерешённые правые 16 кадров в исходном порядке"
+            );
+            assert!(rem_ids.iter().all(|id| unresolved_ids.contains(id)));
+        }
+        // Все 16 кадров левого поддерева уже Delivered в WAL и не читаются повторно.
+        let pending_in_wal = outbox
+            .read(
+                rouse_store::OutboxCursor { from_sequence: 0 },
+                ReadLimits {
+                    max_entries: 1000,
+                    max_bytes: 1 << 24,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_in_wal.len(), 16);
+        assert!(
+            pending_in_wal
+                .iter()
+                .all(|e| unresolved_ids.contains(&e.metadata.batch_id))
+        );
+        let ok_frames = mock.ok_frames.lock().unwrap().clone();
+        assert_eq!(
+            ok_frames.len(),
+            16,
+            "каждый кадр левых листьев вставлен в CH ровно 1 раз"
+        );
+        assert!(ok_frames.iter().all(|k| *k < 16));
+    }
+
+    #[tokio::test]
+    async fn split_left_delivered_right_transient_exhausted_pending_reads_only_right() {
+        let part_of_frame: Vec<usize> = (0..8).collect();
+        let mut cfg = test_delivery_config();
+        cfg.max_attempts = 3;
+        let r = run_deliver_merged_scenario(
+            &part_of_frame,
+            SplitMockRules {
+                limit: 4,
+                transient_frames: vec![4, 5, 6, 7],
+                ..Default::default()
+            },
+            cfg,
+        )
+        .await;
+
+        assert_eq!(r.completion_kind, "pending");
+        assert_eq!(
+            r.progress_resolved,
+            r.all_ids[0..4].to_vec(),
+            "левая половина инкрементально подтверждена Delivered"
+        );
+        assert!(
+            r.fallback_after.is_empty(),
+            "transient-остаток не уходит в fallback_queue"
+        );
+        assert!(
+            r.pending_ids_after.is_empty(),
+            "Pending снимает unresolved из pending_ids"
+        );
+        let right_set: HashSet<BatchId> = r.all_ids[4..8].iter().copied().collect();
+        assert_eq!(
+            r.stranded_after, right_set,
+            "reread.stranded содержит только правые кадры"
+        );
+        assert_eq!(
+            r.reread_from_zero.iter().copied().collect::<HashSet<_>>(),
+            right_set,
+            "Outbox.read возвращает только недоставленный правый остаток (левый Delivered пропускается)"
+        );
+        assert_eq!(
+            r.cursor_after, 5,
+            "курсор откатился на min sequence правого остатка"
+        );
+        assert_eq!(
+            r.min_unresolved_sequence, 5,
+            "min sequence нерешённых кадров = sequence кадра 4"
+        );
+        let mut ok_sorted = r.ok_frames.clone();
+        ok_sorted.sort_unstable();
+        assert_eq!(
+            ok_sorted,
+            vec![0, 1, 2, 3],
+            "CH успешно получил только левые кадры и по 1 разу"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_left_delivered_right_permanent_fallback_only_right_and_no_left_resend() {
+        let n = 8usize;
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entries: Vec<OutboxEntry> = (0..n)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, k))
+            .collect();
+        append_entries(&outbox, &entries).await;
+        let data = encode_values_group(&entries);
+        let mock = Arc::new(SplitMockEgress::new(SplitMockRules {
+            limit: 4,
+            perm_frames: vec![4],
+            ..Default::default()
+        }));
+        let cfg = test_delivery_config();
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: &entries,
+                pre_encoded: Some(data),
+                is_merged: true,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        let progress = split_out.expect("частичный прогресс записан");
+        let UnitCompletion::Fallback(rem) = completion else {
+            panic!("ожидался Fallback, получено {completion:?}");
+        };
+        let rem_ids: Vec<BatchId> = rem.iter().map(|e| e.metadata.batch_id).collect();
+        assert_eq!(
+            rem_ids,
+            entries[4..8]
+                .iter()
+                .map(|e| e.metadata.batch_id)
+                .collect::<Vec<_>>(),
+            "Fallback содержит только правый остаток"
+        );
+        assert_eq!(
+            progress.resolved_ids,
+            entries[0..4]
+                .iter()
+                .map(|e| e.metadata.batch_id)
+                .collect::<Vec<_>>()
+        );
+
+        let mut cursor2 = rouse_store::OutboxCursor { from_sequence: 100 };
+        let mut pending_ids2: HashSet<BatchId> =
+            entries.iter().map(|e| e.metadata.batch_id).collect();
+        let mut reread = PendingReread::default();
+        let mut task_units = HashMap::new();
+        let mut active = 1usize;
+        let mut fallback_queue2 = VecDeque::new();
+        let h = tokio::spawn(async {});
+        let tid = h.id();
+        h.await.unwrap();
+        on_unit_task_finished(
+            &mut cursor2,
+            &mut pending_ids2,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue2,
+            Some(Ok((
+                tid,
+                (
+                    progress.unresolved_ids.clone(),
+                    progress.resolved_ids.clone(),
+                    progress.min_unresolved_sequence,
+                    UnitCompletion::Fallback(rem.clone()),
+                ),
+            ))),
+        );
+        let expected_right_ids: HashSet<BatchId> =
+            entries[4..8].iter().map(|e| e.metadata.batch_id).collect();
+        assert_eq!(
+            pending_ids2, expected_right_ids,
+            "после pre-step resolved удалены из pending_ids, остались только id правого fallback"
+        );
+        assert_eq!(fallback_queue2.len(), 4);
+
+        // Дофлашиваем fallback одиночным путём (как run_coalescing делает через UnitJob::Single).
+        mock.rules.lock().unwrap().perm_frames.clear();
+        for entry in fallback_queue2 {
+            let mut entry_split = None;
+            let one = deliver_unit(
+                &*outbox,
+                &*mock,
+                None,
+                DeliverUnitBatch {
+                    entries: std::slice::from_ref(&entry),
+                    pre_encoded: None,
+                    is_merged: false,
+                },
+                &cfg,
+                &cancel,
+                test_observers(&stats),
+                &mut entry_split,
+            )
+            .await;
+            assert!(matches!(one, UnitCompletion::Delivered));
+            pending_ids2.remove(&entry.metadata.batch_id);
+        }
+        assert!(pending_ids2.is_empty());
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+        // Левые кадры 0..4 присутствуют только в двух вызовах: корне и левом листе (ни одной повторной отправки).
+        let left_resend_calls = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                c.frame_ids.iter().any(|k| *k < 4)
+                    && !(c.frame_ids.len() == n) // корень
+                    && !(c.frame_ids.len() == 4 && c.frame_ids[0] == 0) // левый лист
+            })
+            .count();
+        assert_eq!(
+            left_resend_calls, 0,
+            "кадры левого листа ни разу не отправлены в Egress повторно"
+        );
+        let mut all_ok = mock.ok_frames.lock().unwrap().clone();
+        all_ok.sort_unstable();
+        assert_eq!(
+            all_ok,
+            (0..8).collect::<Vec<usize>>(),
+            "все 8 кадров в итоге в CH по 1 разу"
+        );
+    }
+
+    struct PanicRightAfterLeftEgress {
+        left_done: AtomicU64,
+        panicked: AtomicU64,
+        left_resent: std::sync::atomic::AtomicBool,
+        accepted: Mutex<Vec<usize>>,
+    }
+
+    impl Egress for PanicRightAfterLeftEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            let frame_ids = parse_values_frames(&batch.payload);
+            let left_done = self.left_done.load(Ordering::SeqCst) == 1;
+            if left_done && frame_ids.iter().any(|k| *k < 4) {
+                self.left_resent.store(true, Ordering::SeqCst);
+            }
+            if !left_done && frame_ids.iter().any(|k| *k >= 4) {
+                return Err(err_252_partitions());
+            }
+            if left_done {
+                if self.panicked.swap(1, Ordering::SeqCst) == 0 {
+                    panic!("injected right subtree panic");
+                }
+                self.accepted.lock().unwrap().extend(&frame_ids);
+                return Ok(rouse_core::DeliveryAck::delivered(
+                    batch.metadata.batch_id,
+                    frame_ids.len() as u64,
+                ));
+            }
+            self.accepted.lock().unwrap().extend(&frame_ids);
+            self.left_done.store(1, Ordering::SeqCst);
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                frame_ids.len() as u64,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn split_panic_after_left_ack_does_not_redeliver_left_from_wal() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entries: Vec<OutboxEntry> = (0..8)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, k))
+            .collect();
+        append_entries(&outbox, &entries).await;
+
+        let mock = Arc::new(PanicRightAfterLeftEgress {
+            left_done: AtomicU64::new(0),
+            panicked: AtomicU64::new(0),
+            left_resent: std::sync::atomic::AtomicBool::new(false),
+            accepted: Mutex::new(Vec::new()),
+        });
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            mock.clone(),
+            DeliveryConfig {
+                max_concurrency: 1,
+                initial_backoff: Duration::from_millis(2),
+                max_backoff: Duration::from_millis(5),
+                idle_poll_interval: Duration::from_millis(2),
+                compression: Compression::None,
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(crate::config::BatchingConfig {
+            enabled: true,
+            max_rows: 8,
+            max_wait_ms: 25,
+            ..Default::default()
+        });
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+        for _ in 0..400 {
+            if stats.delivered() == 8 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        handle.await.unwrap();
+
+        assert_eq!(
+            stats.delivered(),
+            8,
+            "4 левых листом + 4 правых после перечитывания"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert!(
+            !mock.left_resent.load(Ordering::SeqCst),
+            "ни один кадр левого листа НЕ отправлен повторно после его подтверждения в WAL"
+        );
+        let mut accepted = mock.accepted.lock().unwrap().clone();
+        accepted.sort_unstable();
+        assert_eq!(
+            accepted,
+            (0..8).collect::<Vec<usize>>(),
+            "мок-CH принял каждый из 8 кадров ровно один раз (нет дублей при панике правой ветви)"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        assert!(
+            outbox
+                .read(
+                    rouse_store::OutboxCursor { from_sequence: 0 },
+                    ReadLimits {
+                        max_entries: 100,
+                        max_bytes: 1 << 20
+                    }
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "Outbox.read не возвращает уже доставленные кадры"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_single_oversized_partition_frame_hits_dlq_once_via_single_fallback() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entries: Vec<OutboxEntry> = (0..8)
+            .map(|k| make_raw_entry(BatchId::new(), k as u64 + 1, k, k))
+            .collect();
+        append_entries(&outbox, &entries).await;
+        let mock = Arc::new(SplitMockEgress::new(SplitMockRules {
+            limit: 4,
+            force_252_frames: vec![3],
+            ..Default::default()
+        }));
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            mock.clone(),
+            DeliveryConfig {
+                max_concurrency: 2,
+                initial_backoff: Duration::from_millis(2),
+                max_backoff: Duration::from_millis(5),
+                idle_poll_interval: Duration::from_millis(2),
+                compression: Compression::None,
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(crate::config::BatchingConfig {
+            enabled: true,
+            max_rows: 8,
+            max_wait_ms: 25,
+            ..Default::default()
+        });
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+        for _ in 0..400 {
+            if stats.dlq() == 1 && stats.delivered() == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        handle.await.unwrap();
+
+        assert_eq!(stats.delivered(), 7);
+        assert_eq!(stats.dlq(), 1);
+        assert_eq!(
+            stats.retries(),
+            0,
+            "252 partitions никогда не идёт в retry_or_stop"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        let dlq = outbox.dlq_entries().unwrap();
+        assert_eq!(dlq.len(), 1);
+        assert_eq!(dlq[0].reason.clickhouse_code, Some(252));
+        let mut ok = mock.ok_frames.lock().unwrap().clone();
+        ok.sort_unstable();
+        assert_eq!(ok, vec![0, 1, 2, 4, 5, 6, 7]);
+        let single_frame3_calls = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.frame_ids == vec![3])
+            .count();
+        assert_eq!(
+            single_frame3_calls, 2,
+            "1 раз как лист дерева (не разделился, не DLQ внутри дерева) и 1 раз в одиночном fallback перед DLQ"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_triggers_strictly_only_on_partitions_252() {
+        // 1) Too many parts (тот же 252, другой текст): обычный retry того же merged без деления.
+        let parts: Vec<usize> = (0..6).collect();
+        let r_ok = run_deliver_merged_scenario(
+            &parts,
+            SplitMockRules {
+                limit: 10,
+                too_many_parts_times: 2,
+                ..Default::default()
+            },
+            test_delivery_config(),
+        )
+        .await;
+        assert_eq!(r_ok.completion_kind, "delivered");
+        assert_eq!(
+            r_ok.root_call_count, 3,
+            "повторялся сам merged с его batch_id/токеном"
+        );
+        assert_eq!(r_ok.root_attempts, vec![0, 1, 2]);
+        assert_eq!(
+            r_ok.tokens_used.iter().collect::<HashSet<_>>().len(),
+            1,
+            "один и тот же merged dedup_token на ретраях Too many parts"
+        );
+        assert_eq!(r_ok.query_ids.len(), 3, "query_id ротируется на ретраях");
+        assert_eq!(r_ok.node_sends, 3);
+        assert_eq!(r_ok.fallback_after.len(), 0);
+
+        // 2) Too many parts до исчерпания попыток -> Pending, без Fallback и без mark_delivered.
+        let r_bp = run_deliver_merged_scenario(
+            &parts,
+            SplitMockRules {
+                limit: 10,
+                too_many_parts_times: 10,
+                ..Default::default()
+            },
+            test_delivery_config(),
+        )
+        .await;
+        assert_eq!(r_bp.completion_kind, "pending");
+        assert_eq!(
+            r_bp.root_call_count, 3,
+            "max_attempts=3 попытки корня, деления не было"
+        );
+        assert_eq!(r_bp.root_attempts, vec![0, 1, 2]);
+        assert_eq!(r_bp.tokens_used.iter().collect::<HashSet<_>>().len(), 1);
+        assert!(r_bp.progress_resolved.is_empty());
+        assert!(r_bp.fallback_after.is_empty());
+        assert_eq!(
+            r_bp.reread_from_zero.len(),
+            6,
+            "все 6 кадров остались Pending в WAL"
+        );
+
+        // 3) Transient/таймаут сети -> обычный retry merged, не дробление.
+        let r_tr = run_deliver_merged_scenario(
+            &parts,
+            SplitMockRules {
+                limit: 10,
+                transient_times: 10,
+                ..Default::default()
+            },
+            test_delivery_config(),
+        )
+        .await;
+        assert_eq!(r_tr.completion_kind, "pending");
+        assert_eq!(r_tr.root_call_count, 3);
+        assert_eq!(r_tr.tokens_used.iter().collect::<HashSet<_>>().len(), 1);
+        assert!(r_tr.progress_resolved.is_empty());
+
+        // 4) Permanent code 6 на корне merged -> немедленный Fallback всех N кадров, без сплиттера.
+        let r_perm = run_deliver_merged_scenario(
+            &parts,
+            SplitMockRules {
+                limit: 10,
+                perm_frames: (0..6).collect(),
+                ..Default::default()
+            },
+            test_delivery_config(),
+        )
+        .await;
+        assert_eq!(r_perm.completion_kind, "fallback");
+        assert_eq!(
+            r_perm.node_sends, 1,
+            "только 1 HTTP запрос корня, никакого дерева"
+        );
+        assert_eq!(
+            r_perm.fallback_after, r_perm.all_ids,
+            "Fallback получает все исходные кадры в исходном порядке"
+        );
+        assert!(r_perm.progress_resolved.is_empty());
+        assert_eq!(
+            r_perm.pending_ids_after.iter().collect::<HashSet<_>>(),
+            r_perm.all_ids.iter().collect::<HashSet<_>>()
+        );
+
+        // 5) Одиночный кадр с 252 partitions НЕ запускает дерево и уходит в DLQ ровно один раз.
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let one_entry = vec![make_raw_entry(BatchId::new(), 1, 0, 0)];
+        append_entries(&outbox, &one_entry).await;
+        let mock = Arc::new(SplitMockEgress::new(SplitMockRules {
+            limit: 0, // 0 лимита: любая партиция превышает — но проверяем guard is_merged=false
+            ..Default::default()
+        }));
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: &one_entry,
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(matches!(completion, UnitCompletion::Dlq));
+        assert_eq!(
+            mock.call_count(),
+            1,
+            "одиночный 252 partitions не ретраится"
+        );
+        assert!(split_out.is_none());
+        assert_eq!(outbox.dlq_entries().unwrap().len(), 1);
+    }
+
+    struct Root252ArrowEgress {
+        calls: Mutex<Vec<(BatchId, u64, bool, Compression)>>,
+    }
+
+    impl Egress for Root252ArrowEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((
+                batch.metadata.batch_id,
+                batch.metadata.row_count,
+                batch.pin_single_insert_block,
+                batch.metadata.compression,
+            ));
+            if calls.len() == 1 {
+                return Err(err_252_partitions());
+            }
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                batch.metadata.row_count,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn split_arrow_merged_encodes_only_leaf_blocks_and_acks_constituent_ids() {
+        use arrow_array::UInt64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        let mut schema_meta = std::collections::HashMap::new();
+        schema_meta.insert(
+            rouse_codec::ch_type::CH_TYPE_METADATA_KEY.to_owned(),
+            "UInt64".to_owned(),
+        );
+        let field = Field::new("p", DataType::UInt64, false).with_metadata(schema_meta);
+        let schema = std::sync::Arc::new(Schema::new(vec![field]));
+
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let mut entries = Vec::new();
+        for k in 0..6usize {
+            let vals: Vec<u64> = (0..10).map(|r| (k * 100 + r) as u64).collect();
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![std::sync::Arc::new(UInt64Array::from(vals))],
+            )
+            .unwrap();
+            let payload = encode_arrow_ipc(&batch).unwrap();
+            let id = BatchId::new();
+            let mut metadata = BatchMetadata {
+                batch_id: id,
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.arrow_parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::ArrowIpc,
+                compression: Compression::None,
+                row_count: 10,
+                uncompressed_bytes: payload.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            };
+            metadata.format = PayloadFormat::ArrowIpc;
+            let entry = OutboxEntry {
+                metadata,
+                payload,
+                sequence: k as u64 + 1,
+                #[cfg(feature = "otel")]
+                trace_context: None,
+                columns: vec!["p".to_owned()],
+                body_kind: BodyKind::Standard,
+            };
+            outbox
+                .append(NewOutboxEntry {
+                    metadata: entry.metadata.clone(),
+                    payload: entry.payload.clone(),
+                    durability: Durability::Relaxed,
+                    table_quota: TableQuota::default(),
+                    #[cfg(feature = "otel")]
+                    trace_context: None,
+                    columns: entry.columns.clone(),
+                    body_kind: entry.body_kind,
+                })
+                .await
+                .unwrap();
+            entries.push(entry);
+        }
+
+        let bcfg = crate::config::BatchingConfig {
+            enabled: true,
+            max_rows: 1000,
+            max_bytes: 64 << 20,
+            max_wait_ms: 1000,
+            ..Default::default()
+        };
+        let eff = EffectiveBatching::from_global(&bcfg);
+        let mut buffer = CoalesceBuffer::default();
+        for e in &entries {
+            let _ = buffer.add(e.clone(), &bcfg, eff, PayloadFormat::Native, None);
+        }
+        let flushed = buffer.flush_all();
+        assert_eq!(flushed.len(), 1);
+        let group_entries = flushed[0].entries().to_vec();
+        let data = flushed[0].encode(PayloadFormat::Native).unwrap();
+        assert!(data.split_layout.is_some());
+        let root_id = data.metadata.batch_id;
+        let constituent_ids: Vec<BatchId> =
+            group_entries.iter().map(|e| e.metadata.batch_id).collect();
+
+        let mock = Root252ArrowEgress {
+            calls: Mutex::new(Vec::new()),
+        };
+        let cfg = DeliveryConfig {
+            output_format: PayloadFormat::Native,
+            compression: Compression::Zstd { level: 3 },
+            ..test_delivery_config()
+        };
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &mock,
+            None,
+            DeliverUnitBatch {
+                entries: &group_entries,
+                pre_encoded: Some(data),
+                is_merged: true,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(matches!(completion, UnitCompletion::Delivered));
+        let progress = split_out.expect("прогресс дерева записан");
+        assert!(progress.unresolved_ids.is_empty());
+        assert_eq!(
+            progress.resolved_ids, constituent_ids,
+            "в mark_delivered_many уходят только исходные constituent batch_id в исходном порядке"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "корень 252 + 2 успешных листа без лишних запросов"
+        );
+        assert_eq!(calls[0].0, root_id);
+        assert_ne!(
+            calls[1].0, calls[2].0,
+            "у разных листьев разные dedup-токены/batch_id"
+        );
+        for c in calls.iter() {
+            assert!(
+                c.2,
+                "все merged попытки включая корень имеют pin_single_insert_block"
+            );
+            assert_eq!(
+                c.3,
+                Compression::Zstd { level: 3 },
+                "лист наследует compression маршрута (кодируется с None внутри дерева)"
+            );
+        }
+        assert_eq!(
+            calls[1].1 + calls[2].1,
+            60,
+            "row_count листьев = число строк среза"
+        );
+        assert_eq!(calls[1].1, 30);
+        assert_eq!(calls[2].1, 30);
     }
 }

@@ -57,6 +57,10 @@ pub struct EgressBatch {
     /// Явный формат `FORMAT ...` в SQL: имеет приоритет над `metadata.format` и означает,
     /// что `payload` уже содержит готовые сырые байты этого формата (Arrow-кодер не вызывается).
     pub insert_format: Option<InsertFormat>,
+    /// Фиксирует склейку всего INSERT в ровно один блок на стороне sink ClickHouse
+    /// (`min_insert_block_size_rows`/`bytes` в SQL `SETTINGS`): ошибка 252 проверяется до записи
+    /// любого part'а, исключая частичный коммит ранних блоков большого merged батча.
+    pub pin_single_insert_block: bool,
     /// Стабильный `insert_deduplication_token`.
     pub dedup_token: String,
     /// Номер попытки доставки (0 — первая).
@@ -88,6 +92,7 @@ impl EgressBatch {
             payload,
             columns: None,
             insert_format: None,
+            pin_single_insert_block: false,
             dedup_token,
             attempt,
             query_id,
@@ -108,6 +113,12 @@ impl EgressBatch {
     /// Задаёт явный `FORMAT ...` для уже готового сырого `payload`.
     pub fn with_insert_format(mut self, format: InsertFormat) -> Self {
         self.insert_format = Some(format);
+        self
+    }
+
+    /// Включает SQL `SETTINGS` склейку одного блока INSERT для атомарного отказа по лимиту партиций.
+    pub fn with_pinned_insert_block(mut self) -> Self {
+        self.pin_single_insert_block = true;
         self
     }
 
@@ -300,5 +311,28 @@ mod tests {
             }
             .is_permanent()
         );
+        assert!(!first.pin_single_insert_block);
+        assert!(first.with_pinned_insert_block().pin_single_insert_block);
+    }
+
+    #[test]
+    fn too_many_partitions_block_is_strictly_partition_limit_backpressure() {
+        let parts = EgressError::Backpressure {
+            retry_after: Duration::from_millis(10),
+            reason: "CH http=500 code=Some(252): Code: 252. Too many parts (301 with average size)"
+                .into(),
+        };
+        assert!(!parts.is_too_many_partitions_block());
+        let partitions = EgressError::Backpressure {
+            retry_after: Duration::from_millis(10),
+            reason: "CH http=500 code=Some(252): Too many partitions for single INSERT block (more than 100)".into(),
+        };
+        assert!(partitions.is_too_many_partitions_block());
+        let permanent = EgressError::Permanent {
+            http_status: Some(500),
+            code: Some(252),
+            message: "Too many partitions for single INSERT block".into(),
+        };
+        assert!(!permanent.is_too_many_partitions_block());
     }
 }
