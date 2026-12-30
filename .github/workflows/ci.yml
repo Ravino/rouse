@@ -10,6 +10,7 @@
 #
 # Имена релизных архивов: <bin>-<version>-<target-triple>.tar.gz и .sha256 рядом
 # (docs/release.md формат архивов не задаёт; бинарники уже stripped через [profile.release]).
+# OpenSSL и Cyrus SASL во всех 4 целях слинкованы статически (musl — полностью статический ELF).
 
 name: CI
 
@@ -109,29 +110,42 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [lint, test]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
+          # cc-prefix/configure-host: префиксы компилятора и --host для cyrus-sasl в образах cross:0.2.5.
+          # У cross:0.2.5 musl тулчейн называется x86_64-linux-musl-gcc / aarch64-linux-musl-gcc
+          # (в /usr/local/bin, без каталога /x-tools). Rust target triple остаётся *-unknown-linux-musl.
           - target: x86_64-unknown-linux-gnu
             builder: cargo
             musl: false
+            cc-prefix: ''
+            configure-host: x86_64-unknown-linux-gnu
+            openssl-platform: linux-x86_64
+            deps-prefix: /tmp/rouse-deps
           - target: aarch64-unknown-linux-gnu
             builder: cross
             musl: false
             cc-prefix: aarch64-linux-gnu-
+            configure-host: aarch64-unknown-linux-gnu
             openssl-platform: linux-aarch64
+            deps-prefix: /opt/rouse-deps
           - target: x86_64-unknown-linux-musl
             builder: cross
             musl: true
-            cc-prefix: x86_64-unknown-linux-musl-
+            cc-prefix: x86_64-linux-musl-
+            configure-host: x86_64-linux-musl
             openssl-platform: linux-x86_64
+            deps-prefix: /opt/rouse-deps
           - target: aarch64-unknown-linux-musl
             builder: cross
             musl: true
-            cc-prefix: aarch64-unknown-linux-musl-
+            cc-prefix: aarch64-linux-musl-
+            configure-host: aarch64-linux-musl
             openssl-platform: linux-aarch64
+            deps-prefix: /opt/rouse-deps
     env:
       TARGET_TRIPLE: ${{ matrix.target }}
 
@@ -149,20 +163,95 @@ jobs:
       - name: Compute package version from tag
         run: echo "PKG_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
+      # Все 4 платформы линкуют OpenSSL и Cyrus SASL СТАТИЧЕСКИ из одной и той же сборки исходников
+      # (системная libsasl2.a в Ubuntu собрана с LDAP/gssapi и требует цепочку krb5/ldap .a).
+      # cyrus-sasl собирается с --with-dblib=none и статическими PLAIN+SCRAM (объекты plain.o и
+      # scram.o проверяются в архиве), без GSSAPI/LDAP/SQL. Для libcrypto.a статически на старых
+      # glibc sysroot нужны -ldl -lpthread -lm — они добавлены и в LIBS configure, и в хвост RUSTFLAGS.
+      - name: Build static OpenSSL + cyrus-sasl and export link env
+        env:
+          DEPS_PREFIX: ${{ matrix.deps-prefix }}
+          CC_PREFIX: ${{ matrix.cc-prefix }}
+          CONFIGURE_HOST: ${{ matrix.configure-host }}
+          OPENSSL_PLATFORM: ${{ matrix.openssl-platform }}
+          BUILDER_KIND: ${{ matrix.builder }}
+        run: |
+          set -euo pipefail
+          script="$(cat <<EOF
+          set -eux
+          mkdir -p ${DEPS_PREFIX}/src
+          cd ${DEPS_PREFIX}/src
+          curl -fsSL --retry 3 https://github.com/openssl/openssl/releases/download/openssl-3.3.3/openssl-3.3.3.tar.gz -o openssl.tar.gz
+          echo "712590fd20aaa60ec75d778fe5b810d6b829ca7fb1e530577917a131f9105539  openssl.tar.gz" | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          curl -fsSL --retry 3 https://github.com/cyrusimap/cyrus-sasl/releases/download/cyrus-sasl-2.1.28/cyrus-sasl-2.1.28.tar.gz -o cyrus-sasl.tar.gz
+          echo "7ccfc6abd01ed67c1a0924b353e526f1b766b21f42d4562ee635a8ebfc5bb38c  cyrus-sasl.tar.gz" | sha256sum -c -
+          tar -xzf cyrus-sasl.tar.gz
+          cd openssl-3.3.3
+          ./Configure ${OPENSSL_PLATFORM} CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib --prefix=${DEPS_PREFIX} --libdir=lib --openssldir=${DEPS_PREFIX}/ssl no-shared no-module no-apps no-docs no-tests -fPIC
+          make -j4
+          make install_sw
+          cd ../cyrus-sasl-2.1.28
+          export CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib
+          export CFLAGS="-O2 -fPIC" CPPFLAGS="-I${DEPS_PREFIX}/include" LDFLAGS="-L${DEPS_PREFIX}/lib" LIBS="-ldl -lpthread -lm"
+          ./configure --host=${CONFIGURE_HOST} --prefix=${DEPS_PREFIX} --libdir=${DEPS_PREFIX}/lib --with-openssl=${DEPS_PREFIX} --enable-static --disable-shared --enable-plain --enable-scram --disable-gssapi --disable-cram --disable-digest --disable-otp --disable-anon --disable-checkapop --disable-login --disable-ntlm --disable-passdss --disable-srp --disable-sql --without-pam --without-saslauthd --without-authdaemond --with-dblib=none
+          install -Dm644 libsasl2.pc ${DEPS_PREFIX}/lib/pkgconfig/libsasl2.pc
+          for d in include common lib; do make -C "\$d" -j4 && make -C "\$d" install; done
+          test -f ${DEPS_PREFIX}/lib/libsasl2.a
+          test -f ${DEPS_PREFIX}/lib/libssl.a
+          test -f ${DEPS_PREFIX}/lib/libcrypto.a
+          \${AR} t ${DEPS_PREFIX}/lib/libsasl2.a | grep -q '^plain.o$'
+          \${AR} t ${DEPS_PREFIX}/lib/libsasl2.a | grep -q '^scram.o$'
+          rm -f ${DEPS_PREFIX}/lib/*.la
+          chmod -R a+rX ${DEPS_PREFIX}
+          EOF
+          )"
+          {
+            echo "OPENSSL_LIB_DIR=${DEPS_PREFIX}/lib"
+            echo "OPENSSL_INCLUDE_DIR=${DEPS_PREFIX}/include"
+            echo "OPENSSL_STATIC=1"
+            echo "SASL2_LIB_DIR=${DEPS_PREFIX}/lib"
+            echo "SASL2_INCLUDE_DIR=${DEPS_PREFIX}/include"
+            echo "SASL2_STATIC=1"
+            echo "PKG_CONFIG_PATH=${DEPS_PREFIX}/lib/pkgconfig"
+            echo "PKG_CONFIG_LIBDIR=${DEPS_PREFIX}/lib/pkgconfig"
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "CFLAGS=-O2 -fPIC"
+            echo "CPPFLAGS=-I${DEPS_PREFIX}/include"
+            echo "LDFLAGS=-L${DEPS_PREFIX}/lib"
+            echo "LIBS=-ldl -lpthread -lm"
+            # -L native=... попадает в rustc до -l флагов; хвостовые -lssl/-lcrypto закрывают
+            # символы OpenSSL из libsasl2.a/librdkafka.a независимо от порядка архивов от Cargo.
+            echo "RUSTFLAGS=-L native=${DEPS_PREFIX}/lib -C link-arg=-L${DEPS_PREFIX}/lib -C link-arg=-lssl -C link-arg=-lcrypto -C link-arg=-ldl -C link-arg=-lpthread -C link-arg=-lm"
+          } >> "$GITHUB_ENV"
+
+          if [ "$BUILDER_KIND" = "cross" ]; then
+            # pre_build в cross:0.2.5 передаёт в docker build только CROSS_CMD (docker run env туда не попадает).
+            {
+              echo "CROSS_BUILD_PRE_BUILD<<ROUSE_PRE_BUILD_EOF"
+              printf '%s\n' "$script"
+              echo "ROUSE_PRE_BUILD_EOF"
+            } >> "$GITHUB_ENV"
+          else
+            if [ "$(id -u)" -eq 0 ]; then SUDO=''; else SUDO='sudo'; fi
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends build-essential file curl ca-certificates perl m4 make pkg-config cmake
+            bash -c "$script"
+          fi
+
       - name: Build x86_64-gnu natively (cargo)
         if: matrix.builder == 'cargo'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
-          cargo build --release --locked -p rouse-edge -p rouse-control
-          cargo build --release --locked -p rouse-agent --no-default-features \
-            --features clickhouse,kafka,vrl,control-nats
+          # Явный --target нужен, чтобы бинарники легли в target/<triple>/release (как у cross),
+          # а RUSTFLAGS применялись только к целевой сборке, не к host build-скриптам.
+          cargo build --release --locked --target "$TARGET_TRIPLE" -p rouse-edge -p rouse-control
+          cargo build --release --locked --target "$TARGET_TRIPLE" -p rouse-agent \
+            --no-default-features --features clickhouse,kafka,vrl,control-nats
 
-      # cross v0.2.5 ставится готовым бинарником (быстрее cargo install и не трогает Cargo.lock).
-      # CROSS_BUILD_PRE_BUILD собирает в контейнере статические libssl.a/libcrypto.a (OpenSSL 3.3.3)
-      # и libsasl2.a с встроенными статически PLAIN и SCRAM (cyrus-sasl 2.1.28, --disable-shared).
-      # Это исключает динамическую линковку libsasl2.so/libssl.so в musl и лишние .so в aarch64-gnu.
+      # cross v0.2.5 ставится готовым бинарником с запиненным sha256.
+      # В cross:0.2.5 работают CROSS_BUILD_ENV_PASSTHROUGH (пробрасывает имена через docker run -e VAR)
+      # и RUSTFLAGS (cross передаёт сам, а Cargo конвертирует в флаги rustc). Cross.toml не требуется.
       - name: Install cross v0.2.5 (pinned sha256)
         if: matrix.builder == 'cross'
         run: |
@@ -176,68 +265,17 @@ jobs:
           chmod +x "$RUNNER_TEMP/cross-bin/cross" "$RUNNER_TEMP/cross-bin/cross-util"
           echo "$RUNNER_TEMP/cross-bin" >> "$GITHUB_PATH"
 
-      - name: Configure cross static OpenSSL + cyrus-sasl pre-build
-        if: matrix.builder == 'cross'
-        env:
-          CC_PREFIX: ${{ matrix.cc-prefix }}
-          OPENSSL_PLATFORM: ${{ matrix.openssl-platform }}
-        run: |
-          set -euo pipefail
-          script="$(cat <<EOF
-          set -eux
-          export PATH=/x-tools/${TARGET_TRIPLE}/bin:\$PATH
-          mkdir -p /opt/rouse-deps/src
-          cd /opt/rouse-deps/src
-          curl -fsSL --retry 3 https://github.com/openssl/openssl/releases/download/openssl-3.3.3/openssl-3.3.3.tar.gz -o openssl.tar.gz
-          echo "712590fd20aaa60ec75d778fe5b810d6b829ca7fb1e530577917a131f9105539  openssl.tar.gz" | sha256sum -c -
-          tar -xzf openssl.tar.gz
-          curl -fsSL --retry 3 https://github.com/cyrusimap/cyrus-sasl/releases/download/cyrus-sasl-2.1.28/cyrus-sasl-2.1.28.tar.gz -o cyrus-sasl.tar.gz
-          echo "7ccfc6abd01ed67c1a0924b353e526f1b766b21f42d4562ee635a8ebfc5bb38c  cyrus-sasl.tar.gz" | sha256sum -c -
-          tar -xzf cyrus-sasl.tar.gz
-          cd openssl-3.3.3
-          ./Configure ${OPENSSL_PLATFORM} CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib --prefix=/opt/rouse-deps --libdir=lib --openssldir=/opt/rouse-deps/ssl no-shared no-module no-apps no-docs no-tests -fPIC
-          make -j\$(nproc)
-          make install_sw
-          cd ../cyrus-sasl-2.1.28
-          export CC=${CC_PREFIX}gcc AR=${CC_PREFIX}ar RANLIB=${CC_PREFIX}ranlib
-          export CFLAGS="-O2 -fPIC" CPPFLAGS="-I/opt/rouse-deps/include" LDFLAGS="-L/opt/rouse-deps/lib" LIBS="-lm -lpthread"
-          ./configure --host=${TARGET_TRIPLE} --prefix=/opt/rouse-deps --libdir=/opt/rouse-deps/lib --with-openssl=/opt/rouse-deps --enable-static --disable-shared --enable-plain --enable-scram --disable-gssapi --disable-cram --disable-digest --disable-otp --disable-anon --disable-checkapop --disable-login --disable-ntlm --disable-passdss --disable-srp --disable-sql --without-pam --without-saslauthd --without-authdaemond --with-dblib=none
-          install -Dm644 libsasl2.pc /opt/rouse-deps/lib/pkgconfig/libsasl2.pc
-          for d in include common lib; do make -C "\$d" -j\$(nproc) && make -C "\$d" install; done
-          test -f /opt/rouse-deps/lib/libsasl2.a
-          test -f /opt/rouse-deps/lib/libssl.a
-          test -f /opt/rouse-deps/lib/libcrypto.a
-          rm -f /opt/rouse-deps/lib/*.la
-          chmod -R a+rX /opt/rouse-deps
-          EOF
-          )"
-          {
-            echo "CROSS_BUILD_PRE_BUILD<<ROUSE_PRE_BUILD_EOF"
-            printf '%s\n' "$script"
-            echo "ROUSE_PRE_BUILD_EOF"
-          } >> "$GITHUB_ENV"
-
       - name: Build cross target (cross)
         if: matrix.builder == 'cross'
         env:
-          CROSS_BUILD_ENV_PASSTHROUGH: OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR OPENSSL_STATIC SASL2_LIB_DIR SASL2_INCLUDE_DIR SASL2_STATIC PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_ALLOW_CROSS CFLAGS CPPFLAGS LDFLAGS LIBS RUSTFLAGS
-          OPENSSL_LIB_DIR: /opt/rouse-deps/lib
-          OPENSSL_INCLUDE_DIR: /opt/rouse-deps/include
-          OPENSSL_STATIC: '1'
-          SASL2_LIB_DIR: /opt/rouse-deps/lib
-          SASL2_INCLUDE_DIR: /opt/rouse-deps/include
-          SASL2_STATIC: '1'
-          PKG_CONFIG_PATH: /opt/rouse-deps/lib/pkgconfig
-          PKG_CONFIG_LIBDIR: /opt/rouse-deps/lib/pkgconfig
-          PKG_CONFIG_SYSROOT_DIR: /
-          PKG_CONFIG_ALLOW_CROSS: '1'
-          CFLAGS: -O2 -fPIC
-          CPPFLAGS: -I/opt/rouse-deps/include
-          LDFLAGS: -L/opt/rouse-deps/lib
-          LIBS: -lm
-          # Хвостовые -lssl -lcrypto гарантируют разрешение символов OpenSSL из статических
-          # libsasl2.a/librdkafka.a независимо от порядка -l флагов, выставленного Cargo.
-          RUSTFLAGS: -C link-arg=-lssl -C link-arg=-lcrypto -C link-arg=-lm
+          # Явные CC/CXX/AR/RANLIB нужны librdkafka (mklove): он не читает CC_<target> и без них берёт host gcc.
+          CC: ${{ matrix.cc-prefix }}gcc
+          CXX: ${{ matrix.cc-prefix }}g++
+          AR: ${{ matrix.cc-prefix }}ar
+          RANLIB: ${{ matrix.cc-prefix }}ranlib
+          CROSS_BUILD_ENV_PASSTHROUGH: CC CXX AR RANLIB OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR OPENSSL_STATIC SASL2_LIB_DIR SASL2_INCLUDE_DIR SASL2_STATIC PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_ALLOW_CROSS CFLAGS CPPFLAGS LDFLAGS LIBS
+          CROSS_BUILD_OPTS: --network=host
+          CROSS_CONTAINER_OPTS: --network host
         run: |
           set -euo pipefail
           cross build --release --locked --target "$TARGET_TRIPLE" -p rouse-edge -p rouse-control
