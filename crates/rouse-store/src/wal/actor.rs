@@ -2003,14 +2003,20 @@ fn run_actor_loop(mut actor: WalActor, rx: Receiver<Command>, stopped: Arc<Atomi
                 }
             }
         }
-        let sync_res: Option<Result<(), OutboxError>> = if has_group_sync {
+        let sync_res: Option<Result<(), OutboxError>> = {
+            // Перемещаем владение спаном во внутренний блок: спан завершается и попадает в
+            // SpanExporter до `publish_checkpoint` и до отправки ACK клиентам.
             #[cfg(feature = "otel")]
-            let res = sync_group(&actor, &group_sync_span);
-            #[cfg(not(feature = "otel"))]
-            let res = sync_group(&actor);
-            Some(res)
-        } else {
-            None
+            let group_sync_span = group_sync_span;
+            if has_group_sync {
+                #[cfg(feature = "otel")]
+                let res = sync_group(&actor, &group_sync_span);
+                #[cfg(not(feature = "otel"))]
+                let res = sync_group(&actor);
+                Some(res)
+            } else {
+                None
+            }
         };
         // Общий `fdatasync` группы сбрасывает и все предшествующие `Relaxed` записи этого файла.
         if matches!(sync_res, Some(Ok(()))) {
