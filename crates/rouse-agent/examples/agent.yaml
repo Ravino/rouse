@@ -128,3 +128,11 @@ routes:
 # Переопределяется переменной окружения ROUSE_TRANSPORT.
 clickhouse:
   transport: "http"
+
+# Политика отброса ошибок схемы ClickHouse ПОСЛЕ маршрутизации (кадр уже принят в WAL):
+# true (дефолт) — выброс в «/dev/null» без ретрая и DLQ.
+batching:
+  # true: UNKNOWN_TABLE (код 60) выбрасывается; false — экспоненциальный отложенный ретрай.
+  drop_missing_table: true
+  # true: No such column (код 16) выбрасывается; false — прежний путь Permanent в durable DLQ.
+  drop_missing_column: true

@@ -387,6 +387,8 @@ fn batching_cfg(max_wait_ms: u64) -> BatchingConfig {
         max_wait_ms,
         max_buffered_bytes: 128 << 20,
         max_open_groups: 64,
+        drop_missing_table: true,
+        drop_missing_column: true,
     }
 }
 

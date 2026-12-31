@@ -51,8 +51,13 @@ static NATIVE_DROP_LOG_WINDOW_SEC: [AtomicU64; 4] = [
 ];
 
 /// Окна rate-limit логов выброшенных в «/dev/null» мусорных пакетов доставки: 1 строка/с на `reason`.
-static VALUE_DROP_LOG_WINDOW_SEC: [AtomicU64; 3] =
-    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static VALUE_DROP_LOG_WINDOW_SEC: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 struct DroppedNative {
     batch_id: BatchId,
@@ -124,6 +129,12 @@ pub struct DeliveryConfig {
     pub initial_backoff: Duration,
     /// Верхний предел экспоненциального backoff (до добавления джиттера).
     pub max_backoff: Duration,
+    /// `true` (дефолт): код 60 `UNKNOWN_TABLE` после маршрутизации выбрасывается в «/dev/null»
+    /// без ретрая и DLQ; `false` — отложенный экспоненциальный ретрай через reread.
+    pub drop_missing_table: bool,
+    /// `true` (дефолт): код 16 `No such column` выбрасывается в «/dev/null» без ретрая и DLQ;
+    /// `false` — прежний путь `Permanent` → DLQ (одиночно или через Fallback для merged).
+    pub drop_missing_column: bool,
     /// Период опроса Outbox в простое.
     pub idle_poll_interval: Duration,
     /// Время ожидания завершения in-flight батчей при shutdown (по умолчанию 5 с — с запасом до
@@ -141,6 +152,8 @@ impl Default for DeliveryConfig {
             max_attempts: 8,
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(30),
+            drop_missing_table: true,
+            drop_missing_column: true,
             idle_poll_interval: Duration::from_millis(50),
             shutdown_timeout: Duration::from_secs(5),
         }
@@ -440,6 +453,9 @@ where
 
     /// Задаёт параметры post-WAL склейки батчей для цикла доставки.
     pub fn with_coalesce(mut self, config: crate::config::BatchingConfig) -> Self {
+        // Пробрасываем флаги политики из секции [batching] конфига в DeliveryConfig обоих режимов.
+        self.config.drop_missing_table = config.drop_missing_table;
+        self.config.drop_missing_column = config.drop_missing_column;
         self.coalesce_config = config;
         self
     }
@@ -1789,7 +1805,31 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     match send_result {
         Ok(ack) => {
             if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
-                // Стрим Edge передаёт 60/242/Max query size с AckStatus::Permanent: не DLQ, а отложенный ретрай.
+                if let Some(drop_reason) = missing_drop_reason(
+                    ack.clickhouse_code,
+                    config.drop_missing_table,
+                    config.drop_missing_column,
+                ) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                    }
+                    delivery.set_error("missing_schema_drop_ack");
+                    let seq = entries.first().map_or(0, |e| e.sequence);
+                    return from_entry_completion(
+                        drop_missing_entries(
+                            outbox,
+                            &constituent_ids,
+                            seq,
+                            drop_reason,
+                            ack.clickhouse_code,
+                            config,
+                            cancel,
+                            observers,
+                        )
+                        .await,
+                    );
+                }
+                // Стрим Edge передаёт 242/Max query size с AckStatus::Permanent: не DLQ, а отложенный ретрай.
                 if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Transient);
@@ -1863,6 +1903,28 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
             code,
             message,
         }) => {
+            if let Some(drop_reason) =
+                missing_drop_reason(code, config.drop_missing_table, config.drop_missing_column)
+            {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                delivery.set_error("missing_schema_drop");
+                let seq = entries.first().map_or(0, |e| e.sequence);
+                return from_entry_completion(
+                    drop_missing_entries(
+                        outbox,
+                        &constituent_ids,
+                        seq,
+                        drop_reason,
+                        code,
+                        config,
+                        cancel,
+                        observers,
+                    )
+                    .await,
+                );
+            }
             if is_deferred_retry_ch_error(code, &message) {
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Transient);
@@ -2069,22 +2131,37 @@ async fn ack_dropped_value_ids<O: Outbox + ?Sized>(
 /// Учёт выброшенного кадра СТРОГО после успешного `mark_delivered_many` (не дублируется при ретраях ack).
 fn record_value_drop(
     observers: DeliveryObservers<'_>,
+    reason: ValueDropReason,
     batch_id: BatchId,
     sequence: u64,
+    count: u64,
     code: Option<u32>,
 ) {
-    let reason = ValueDropReason::from_ch_code(code);
     if let Some(t) = observers.telemetry {
-        t.inc_delivery_value_dropped(reason);
+        t.inc_delivery_dropped_by(reason, count);
     }
     if should_log_value_drop(reason) {
         tracing::warn!(
             batch_id = %batch_id,
             sequence,
             reason = reason.as_str(),
+            dropped_count = count,
             clickhouse_code = ?code,
-            "пакет признан мусорным по ошибке разбора ClickHouse и снят с Outbox без DLQ"
+            "пакеты выброшены без DLQ по политике ошибок доставки и сняты с Outbox"
         );
+    }
+}
+
+/// Причина выброса отсутствующей таблицы/колонки при включённом соответствующем флаге.
+fn missing_drop_reason(
+    code: Option<u32>,
+    drop_missing_table: bool,
+    drop_missing_column: bool,
+) -> Option<ValueDropReason> {
+    match code {
+        Some(60) if drop_missing_table => Some(ValueDropReason::UnknownTable),
+        Some(16) if drop_missing_column => Some(ValueDropReason::UnknownColumn),
+        _ => None,
     }
 }
 
@@ -2131,7 +2208,16 @@ async fn handle_unit_value_parse<O: Outbox + ?Sized, E: Egress + ?Sized>(
     if !is_merged || entries.len() == 1 {
         // Одиночный кадр с ошибкой разбора доказанно мусорен — без повторных попыток и без DLQ.
         return from_entry_completion(
-            drop_single_value_entry(outbox, first, code, config, cancel, observers).await,
+            drop_single_value_entry(
+                outbox,
+                first,
+                code,
+                ValueDropReason::from_ch_code(code),
+                config,
+                cancel,
+                observers,
+            )
+            .await,
         );
     }
     if let Some(layout) = split_layout {
@@ -2165,14 +2251,43 @@ async fn drop_single_value_entry<O: Outbox + ?Sized>(
     outbox: &O,
     entry: &OutboxEntry,
     code: Option<u32>,
+    reason: ValueDropReason,
     config: &DeliveryConfig,
     cancel: &CancellationToken,
     observers: DeliveryObservers<'_>,
 ) -> EntryCompletion {
     let batch_id = entry.metadata.batch_id;
-    let completion = ack_dropped_value_ids(outbox, &[batch_id], config, cancel, observers).await;
-    if completion == EntryCompletion::Delivered {
-        record_value_drop(observers, batch_id, entry.sequence, code);
+    drop_missing_entries(
+        outbox,
+        &[batch_id],
+        entry.sequence,
+        reason,
+        code,
+        config,
+        cancel,
+        observers,
+    )
+    .await
+}
+
+/// Терминальный выброс списка кадров через `mark_delivered_many` (ретраится только запись WAL).
+/// Метрика растёт на число выброшенных кадров ровно один раз — только после успешного ack Outbox.
+#[allow(clippy::too_many_arguments)]
+async fn drop_missing_entries<O: Outbox + ?Sized>(
+    outbox: &O,
+    batch_ids: &[BatchId],
+    first_sequence: u64,
+    reason: ValueDropReason,
+    code: Option<u32>,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+) -> EntryCompletion {
+    let completion = ack_dropped_value_ids(outbox, batch_ids, config, cancel, observers).await;
+    if completion == EntryCompletion::Delivered && !batch_ids.is_empty() {
+        let first_id = batch_ids.first().copied().unwrap_or_else(BatchId::new);
+        let count = u64::try_from(batch_ids.len()).unwrap_or(u64::MAX);
+        record_value_drop(observers, reason, first_id, first_sequence, count, code);
     }
     completion
 }
@@ -2193,16 +2308,25 @@ enum WindowStep {
         retry_after: Option<Duration>,
         class: ChErrorClass,
     },
+    DropMissing(ValueDropReason, Option<u32>),
     FallbackPermanent,
     Cancelled,
 }
 
-fn classify_window_result(res: &Result<DeliveryAck, EgressError>) -> WindowStep {
+fn classify_window_result(
+    res: &Result<DeliveryAck, EgressError>,
+    drop_table: bool,
+    drop_col: bool,
+) -> WindowStep {
     match res {
         Ok(ack) => match ack.status {
             AckStatus::Delivered => WindowStep::Delivered,
             AckStatus::Cancelled => WindowStep::Cancelled,
             AckStatus::Permanent | AckStatus::Retryable => {
+                if let Some(reason) = missing_drop_reason(ack.clickhouse_code, drop_table, drop_col)
+                {
+                    return WindowStep::DropMissing(reason, ack.clickhouse_code);
+                }
                 if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
                     return WindowStep::Retry {
                         retry_after: None,
@@ -2229,6 +2353,9 @@ fn classify_window_result(res: &Result<DeliveryAck, EgressError>) -> WindowStep 
             class: ChErrorClass::Backpressure,
         },
         Err(EgressError::Permanent { code, message, .. }) => {
+            if let Some(reason) = missing_drop_reason(*code, drop_table, drop_col) {
+                return WindowStep::DropMissing(reason, *code);
+            }
             if is_deferred_retry_ch_error(*code, message) {
                 WindowStep::Retry {
                     retry_after: None,
@@ -2362,7 +2489,11 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
             t.observe_delivery_attempt(attempt_started.elapsed());
         }
 
-        match classify_window_result(&send_result) {
+        match classify_window_result(
+            &send_result,
+            config.drop_missing_table,
+            config.drop_missing_column,
+        ) {
             WindowStep::Delivered => {
                 if let Some(done) =
                     ack_delivered_window_ids(outbox, entries, pos, end, config, cancel, observers)
@@ -2382,7 +2513,16 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     continue;
                 }
                 let entry = &entries[pos];
-                match drop_single_value_entry(outbox, entry, code, config, cancel, observers).await
+                match drop_single_value_entry(
+                    outbox,
+                    entry,
+                    code,
+                    ValueDropReason::from_ch_code(code),
+                    config,
+                    cancel,
+                    observers,
+                )
+                .await
                 {
                     EntryCompletion::Delivered => {
                         resolved[pos] = true;
@@ -2422,6 +2562,49 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
                 );
                 early_completion = Some(UnitCompletion::Pending { retry_after: delay });
                 break;
+            }
+            WindowStep::DropMissing(reason, code) => {
+                delivery.set_error("missing_schema_drop_window");
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                let mut rem_ids = Vec::new();
+                let mut rem_idx = Vec::new();
+                let mut first_seq = entries.first().map_or(0, |e| e.sequence);
+                for (k, done) in resolved.iter().enumerate() {
+                    if !*done {
+                        if rem_idx.is_empty() {
+                            first_seq = entries[k].sequence;
+                        }
+                        rem_idx.push(k);
+                        rem_ids.push(entries[k].metadata.batch_id);
+                    }
+                }
+                match drop_missing_entries(
+                    outbox, &rem_ids, first_seq, reason, code, config, cancel, observers,
+                )
+                .await
+                {
+                    EntryCompletion::Delivered => {
+                        for k in rem_idx {
+                            resolved[k] = true;
+                        }
+                        resolved_ids.extend(rem_ids);
+                        break;
+                    }
+                    EntryCompletion::Cancelled => {
+                        early_completion = Some(UnitCompletion::Cancelled);
+                        break;
+                    }
+                    EntryCompletion::Stopped => {
+                        early_completion = Some(UnitCompletion::Stopped);
+                        break;
+                    }
+                    _ => {
+                        early_completion = Some(UnitCompletion::OutboxRetry);
+                        break;
+                    }
+                }
             }
             WindowStep::FallbackPermanent => {
                 delivery.set_error("permanent");
@@ -3117,6 +3300,25 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
     match send_result {
         Ok(ack) => {
             if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
+                if let Some(drop_reason) = missing_drop_reason(
+                    ack.clickhouse_code,
+                    config.drop_missing_table,
+                    config.drop_missing_column,
+                ) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                    }
+                    return drop_single_value_entry(
+                        outbox,
+                        &entry,
+                        ack.clickhouse_code,
+                        drop_reason,
+                        config,
+                        cancel,
+                        observers,
+                    )
+                    .await;
+                }
                 if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Transient);
@@ -3133,6 +3335,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         outbox,
                         &entry,
                         ack.clickhouse_code,
+                        ValueDropReason::from_ch_code(ack.clickhouse_code),
                         config,
                         cancel,
                         observers,
@@ -3172,6 +3375,23 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
             code,
             message,
         }) => {
+            if let Some(drop_reason) =
+                missing_drop_reason(code, config.drop_missing_table, config.drop_missing_column)
+            {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                return drop_single_value_entry(
+                    outbox,
+                    &entry,
+                    code,
+                    drop_reason,
+                    config,
+                    cancel,
+                    observers,
+                )
+                .await;
+            }
             if is_deferred_retry_ch_error(code, &message) {
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Transient);
@@ -3183,8 +3403,16 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Permanent);
                 }
-                return drop_single_value_entry(outbox, &entry, code, config, cancel, observers)
-                    .await;
+                return drop_single_value_entry(
+                    outbox,
+                    &entry,
+                    code,
+                    ValueDropReason::from_ch_code(code),
+                    config,
+                    cancel,
+                    observers,
+                )
+                .await;
             }
             delivery.set_error("permanent");
             if let Some(t) = telemetry {
@@ -3716,8 +3944,8 @@ mod tests {
             if self.permanent.load(Ordering::Relaxed) {
                 return Err(EgressError::Permanent {
                     http_status: Some(400),
-                    code: Some(16),
-                    message: "no such column (unit-test permanent fixture)".into(),
+                    code: Some(20),
+                    message: "generic permanent fixture (non-16/60)".into(),
                 });
             }
             if n > 0 {
@@ -5118,10 +5346,10 @@ mod tests {
             if frame_ids.iter().any(|k| rules.perm_frames.contains(k)) {
                 return Err(EgressError::Permanent {
                     http_status: Some(400),
-                    // Код 16 — непарсинговый Permanent: сохраняет проверку пути Permanent->Fallback
-                    // в дереве 252 без перехода в дробление ошибок разбора данных (код 6).
-                    code: Some(16),
-                    message: "No such column (unit-test permanent fixture)".into(),
+                    // Код 20 — generic Permanent вне флагов 16/60 и парсинга: сохраняет проверку
+                    // пути Permanent->Fallback в дереве 252 и прочих fallback-тестов.
+                    code: Some(20),
+                    message: "generic permanent fixture".into(),
                 });
             }
             if frame_ids.iter().any(|k| rules.transient_frames.contains(k)) {
@@ -6060,20 +6288,27 @@ mod tests {
 
     #[tokio::test]
     async fn edge_stream_ok_ack_codes_route_to_deferred_retry_or_value_drop() {
-        // 60/242/Max query size в Ok(Ack) от стрима Edge -> Pending без DLQ и без выброса, 1 попытка в задаче.
-        for (code, msg, status) in [
-            (Some(60u32), "Table does not exist", AckStatus::Permanent),
+        // Отложенный ретрай (Pending) для 242, Max query size, generic Retryable и для 60 при drop_missing_table=false.
+        for (code, msg, status, drop_table) in [
+            (
+                Some(60u32),
+                "Table does not exist",
+                AckStatus::Permanent,
+                false,
+            ),
             (
                 Some(242u32),
                 "Table is in readonly mode",
                 AckStatus::Permanent,
+                true,
             ),
             (
                 Some(62u32),
                 "Code: 62. DB::Exception: Max query size exceeded",
                 AckStatus::Permanent,
+                true,
             ),
-            (None, "retryable transport", AckStatus::Retryable),
+            (None, "retryable transport", AckStatus::Retryable, true),
         ] {
             let outbox = InMemoryOutbox::new(1 << 20);
             let id = BatchId::new();
@@ -6083,6 +6318,85 @@ mod tests {
                 message: msg,
                 status,
                 failures: AtomicU64::new(u64::MAX - 1),
+                seen: AtomicU64::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let stats = DeliveryStats::default();
+            let telemetry = Telemetry::new();
+            let observers = DeliveryObservers {
+                stats: &stats,
+                telemetry: Some(&telemetry),
+            };
+            let entries = outbox
+                .read(
+                    rouse_store::OutboxCursor::default(),
+                    ReadLimits {
+                        max_entries: 1,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut split_out = None;
+            let dcfg = DeliveryConfig {
+                drop_missing_table: drop_table,
+                ..Default::default()
+            };
+            let c = deliver_unit(
+                &outbox,
+                &egress,
+                None,
+                DeliverUnitBatch {
+                    entries: &entries,
+                    pre_encoded: None,
+                    is_merged: false,
+                },
+                &dcfg,
+                &cancel,
+                observers,
+                &mut split_out,
+            )
+            .await;
+            assert!(
+                matches!(c, UnitCompletion::Pending { .. }),
+                "code {code:?} status {status:?} -> Pending, получено {c:?}"
+            );
+            assert_eq!(
+                egress.seen.load(Ordering::Relaxed),
+                1,
+                "ровно 1 попытка внутри задачи без сна"
+            );
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+            assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
+            assert_eq!(telemetry.delivery_dropped(ValueDropReason::UnknownTable), 0);
+        }
+
+        // Дефолтные флаги (true): 60 и 16 из Ok(Ack) стрима Edge (в т.ч. 16 по числовому коду на любом status) -> выброс без DLQ/ретрая.
+        for (code, status, reason) in [
+            (
+                Some(60u32),
+                AckStatus::Permanent,
+                ValueDropReason::UnknownTable,
+            ),
+            (
+                Some(60u32),
+                AckStatus::Retryable,
+                ValueDropReason::UnknownTable,
+            ),
+            (
+                Some(16u32),
+                AckStatus::Permanent,
+                ValueDropReason::UnknownColumn,
+            ),
+        ] {
+            let outbox = InMemoryOutbox::new(1 << 20);
+            let id = BatchId::new();
+            append_test_entry(&outbox, id).await;
+            let egress = StreamAckMockEgress {
+                code,
+                message: "missing schema object",
+                status,
+                failures: AtomicU64::new(10),
                 seen: AtomicU64::new(0),
             };
             let cancel = CancellationToken::new();
@@ -6119,23 +6433,20 @@ mod tests {
             )
             .await;
             assert!(
-                matches!(c, UnitCompletion::Pending { .. }),
-                "code {code:?} status {status:?} -> Pending, получено {c:?}"
+                matches!(c, UnitCompletion::Delivered),
+                "drop single -> Delivered completion учёта"
             );
             assert_eq!(
                 egress.seen.load(Ordering::Relaxed),
                 1,
-                "ровно 1 попытка внутри задачи без сна"
+                "1 INSERT попытка и ни одного повтора"
             );
-            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
             assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
-            assert_eq!(
-                telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-                0
-            );
+            assert_eq!(telemetry.delivery_dropped(reason), 1);
         }
 
-        // code 32 от стрима Edge приходит с AckStatus::Permanent (HTTP 500) либо Retryable — всё равно мусор одиночного кадра.
+        // code 32 от стрима Edge -> выброс одиночного мусора (не влияется флагами 60/16).
         for status in [AckStatus::Permanent, AckStatus::Retryable] {
             let outbox = InMemoryOutbox::new(1 << 20);
             let id = BatchId::new();
@@ -6180,22 +6491,64 @@ mod tests {
                 &mut split_out,
             )
             .await;
-            assert!(
-                matches!(c, UnitCompletion::Delivered),
-                "code 32 одиночный -> Delivered-снятие, получено {c:?}"
-            );
-            assert_eq!(
-                egress.seen.load(Ordering::Relaxed),
-                1,
-                "мусор не повторяется INSERT"
-            );
+            assert!(matches!(c, UnitCompletion::Delivered));
+            assert_eq!(egress.seen.load(Ordering::Relaxed), 1);
             assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
             assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
             assert_eq!(
-                telemetry.delivery_value_dropped(ValueDropReason::TruncatedBinary),
+                telemetry.delivery_dropped(ValueDropReason::TruncatedBinary),
                 1
             );
         }
+    }
+
+    #[test]
+    fn drop_missing_flags_serde_defaults_and_with_coalesce_propagation() {
+        use crate::config::BatchingConfig;
+        // Дефолты serde без ключей (TOML и YAML): оба true.
+        let b_toml_def: BatchingConfig = toml::from_str("").unwrap();
+        assert!(b_toml_def.drop_missing_table && b_toml_def.drop_missing_column);
+        let b_yaml_def: BatchingConfig = serde_yaml::from_str("{}").unwrap();
+        assert!(b_yaml_def.drop_missing_table && b_yaml_def.drop_missing_column);
+        assert!(
+            BatchingConfig::default().drop_missing_table
+                && BatchingConfig::default().drop_missing_column
+        );
+        assert!(
+            DeliveryConfig::default().drop_missing_table
+                && DeliveryConfig::default().drop_missing_column
+        );
+
+        let b_toml_false: BatchingConfig =
+            toml::from_str("drop_missing_table = false\ndrop_missing_column = false\n").unwrap();
+        assert!(!b_toml_false.drop_missing_table && !b_toml_false.drop_missing_column);
+        let b_yaml_false: BatchingConfig =
+            serde_yaml::from_str("drop_missing_table: false\ndrop_missing_column: false\n")
+                .unwrap();
+        assert!(!b_yaml_false.drop_missing_table && !b_yaml_false.drop_missing_column);
+        // Односторонние комбинации.
+        let b_only_col: BatchingConfig = toml::from_str("drop_missing_column = false\n").unwrap();
+        assert!(b_only_col.drop_missing_table && !b_only_col.drop_missing_column);
+
+        let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox,
+            Arc::new(MockEgress::default()),
+            DeliveryConfig::default(),
+            cancel,
+        )
+        .unwrap();
+        assert!(loop_.config.drop_missing_table && loop_.config.drop_missing_column);
+        let loop_false = loop_.with_coalesce(b_toml_false);
+        assert!(!loop_false.config.drop_missing_table && !loop_false.config.drop_missing_column);
+        assert!(!loop_false.coalesce_config.drop_missing_table);
+        let loop_mixed = loop_false.with_coalesce(b_only_col);
+        assert!(loop_mixed.config.drop_missing_table && !loop_mixed.config.drop_missing_column);
+        let loop_def_again = loop_mixed.with_coalesce(BatchingConfig::default());
+        assert!(
+            loop_def_again.config.drop_missing_table && loop_def_again.config.drop_missing_column
+        );
     }
 
     #[tokio::test]

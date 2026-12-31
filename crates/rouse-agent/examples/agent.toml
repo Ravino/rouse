@@ -141,3 +141,11 @@ weight = 100
 # Переопределяется одной переменной окружения ROUSE_TRANSPORT (auto|grpc|meow|http).
 [clickhouse]
 transport = "http"
+
+# Политика отброса ошибок схемы ClickHouse ПОСЛЕ маршрутизации (кадр уже принят в WAL):
+# true (дефолт) — выброс в «/dev/null» без ретрая и DLQ; false — иное поведение ниже.
+[batching]
+# drop_missing_table = true: UNKNOWN_TABLE (код 60) выбрасывается; false — экспоненциальный отложенный ретрай до создания таблицы.
+drop_missing_table = true
+# drop_missing_column = true: No such column (код 16) выбрасывается; false — прежний путь Permanent в durable DLQ.
+drop_missing_column = true

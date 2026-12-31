@@ -40,8 +40,8 @@ pub enum ChErrorClass {
     Backpressure,
 }
 
-/// Причина терминального выброса одиночного мусорного пакета (`rouse_delivery_value_dropped_total`).
-/// Лейбл строго ограничен тремя статическими значениями — без кодов CH и `batch_id`.
+/// Причина терминального выброса пакета в «/dev/null» (`rouse_delivery_dropped_total`).
+/// Лейбл строго ограничен пятью статическими значениями — без кодов CH и `batch_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueDropReason {
     /// Ошибка разбора значения / синтаксиса VALUES (коды CH 6 и 62).
@@ -50,17 +50,29 @@ pub enum ValueDropReason {
     ParseJson,
     /// Обрезанный бинарный поток / чтение после EOF (коды CH 32 и 33).
     TruncatedBinary,
+    /// `UNKNOWN_TABLE` (код CH 60) при включённом `drop_missing_table`.
+    UnknownTable,
+    /// `No such column` (код CH 16) при включённом `drop_missing_column`.
+    UnknownColumn,
 }
 
 impl ValueDropReason {
     /// Все допустимые значения label `reason`.
-    pub const ALL: [Self; 3] = [Self::ParseValue, Self::ParseJson, Self::TruncatedBinary];
+    pub const ALL: [Self; 5] = [
+        Self::ParseValue,
+        Self::ParseJson,
+        Self::TruncatedBinary,
+        Self::UnknownTable,
+        Self::UnknownColumn,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
             Self::ParseValue => 0,
             Self::ParseJson => 1,
             Self::TruncatedBinary => 2,
+            Self::UnknownTable => 3,
+            Self::UnknownColumn => 4,
         }
     }
 
@@ -69,6 +81,8 @@ impl ValueDropReason {
             Self::ParseValue => "parse_value",
             Self::ParseJson => "parse_json",
             Self::TruncatedBinary => "truncated_binary",
+            Self::UnknownTable => "unknown_table",
+            Self::UnknownColumn => "unknown_column",
         }
     }
 
@@ -159,7 +173,7 @@ struct TelemetryInner {
     delivery_attempt_duration: Histogram,
     delivery_native_dropped: [Counter; 4],
     delivery_native_accepted: Counter,
-    delivery_value_dropped: [Counter; 3],
+    delivery_dropped: [Counter; 5],
 
     wal_pending_batches: Gauge,
     wal_pending_bytes: Gauge,
@@ -203,7 +217,7 @@ impl Default for TelemetryInner {
             delivery_attempt_duration: Histogram::new(DELIVERY_ATTEMPT_BUCKETS),
             delivery_native_dropped: std::array::from_fn(|_| Counter::new()),
             delivery_native_accepted: Counter::new(),
-            delivery_value_dropped: std::array::from_fn(|_| Counter::new()),
+            delivery_dropped: std::array::from_fn(|_| Counter::new()),
             wal_pending_batches: Gauge::new(),
             wal_pending_bytes: Gauge::new(),
             wal_dlq_batches: Gauge::new(),
@@ -307,14 +321,14 @@ impl Telemetry {
         self.inner.delivery_native_accepted.inc();
     }
 
-    /// Увеличивает счётчик выброшенных как мусор пакетов доставки на 1 (только после ack Outbox).
-    pub fn inc_delivery_value_dropped(&self, reason: ValueDropReason) {
-        self.inner.delivery_value_dropped[reason.index()].inc();
+    /// Увеличивает счётчик выброшенных пакетов на `count` (кадров, только после успешного ack Outbox).
+    pub fn inc_delivery_dropped_by(&self, reason: ValueDropReason, count: u64) {
+        self.inner.delivery_dropped[reason.index()].add(count);
     }
 
-    /// Текущее значение счётчика выброшенных мусорных пакетов для заданного `reason`.
-    pub fn delivery_value_dropped(&self, reason: ValueDropReason) -> u64 {
-        self.inner.delivery_value_dropped[reason.index()].get()
+    /// Текущее значение счётчика выброшенных пакетов для заданного `reason`.
+    pub fn delivery_dropped(&self, reason: ValueDropReason) -> u64 {
+        self.inner.delivery_dropped[reason.index()].get()
     }
 
     /// Учитывает флаш группы из буфера coalescer'а по индексу причины (`0..5`).
@@ -581,7 +595,7 @@ impl Telemetry {
             .map(|reason| {
                 (
                     [("reason", reason.as_str())],
-                    inner.delivery_value_dropped[reason.index()].get(),
+                    inner.delivery_dropped[reason.index()].get(),
                 )
             })
             .collect();
@@ -591,8 +605,8 @@ impl Telemetry {
             .collect();
         render_counter_family(
             &mut out,
-            "rouse_delivery_value_dropped_total",
-            "Total number of proven garbage packets dropped to /dev/null after outbox ack, by bounded reason",
+            "rouse_delivery_dropped_total",
+            "Total number of packets dropped to /dev/null after outbox ack, by bounded reason",
             &value_drop_refs,
         );
 

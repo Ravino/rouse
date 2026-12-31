@@ -357,6 +357,9 @@ async fn run_delivery<O: Outbox + 'static>(
             compression,
             initial_backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(500),
+            drop_missing_table: true,
+            // Фикстура этого файла проверяет DLQ для code 16 — явно отключаем его выброс.
+            drop_missing_column: false,
             idle_poll_interval: Duration::from_millis(5),
             ..Default::default()
         },
@@ -365,6 +368,8 @@ async fn run_delivery<O: Outbox + 'static>(
     .unwrap()
     .with_coalesce(rouse_agent::BatchingConfig {
         enabled: false,
+        drop_missing_table: true,
+        drop_missing_column: false,
         ..Default::default()
     });
     let stats = loop_.stats();

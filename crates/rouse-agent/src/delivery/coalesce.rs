@@ -1449,6 +1449,8 @@ mod tests {
             max_wait_ms: 50,
             max_buffered_bytes: 256 << 20,
             max_open_groups: 128,
+            drop_missing_table: true,
+            drop_missing_column: true,
         }
     }
 
@@ -2415,6 +2417,8 @@ mod native_tests {
             max_wait_ms: 60_000,
             max_buffered_bytes: 256 << 20,
             max_open_groups: 128,
+            drop_missing_table: true,
+            drop_missing_column: true,
         }
     }
 

@@ -574,8 +574,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
         "дедупликация по insert_deduplication_token"
     );
 
-    // Несуществующая таблица (код 60 UNKNOWN_TABLE) — повторяемая ошибка: НЕ в DLQ и не выброшена,
-    // кадр остаётся Pending в Outbox до пересоздания таблицы.
+    // Несуществующая таблица (код 60 UNKNOWN_TABLE) при дефолтном drop_missing_table=true:
+    // выброс без DLQ и без ретраев — кадр снят с Outbox (pending_count = 0).
     let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
     let (_, ipc) = sample_ipc_batch();
     outbox
@@ -613,6 +613,59 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     cancel.cancel();
     handle.await.unwrap();
-    assert_eq!(stats.dlq(), 0, "код 60 больше не переводит кадр в DLQ");
-    assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+    assert_eq!(stats.dlq(), 0, "код 60 не переводит кадр в DLQ");
+    assert_eq!(stats.delivered(), 0, "выброс — не успешная доставка в CH");
+    assert_eq!(
+        outbox.checkpoint().await.unwrap().pending_count,
+        0,
+        "при дефолте drop_missing_table=true код 60 снят с Outbox без ретрая"
+    );
+
+    // Тот же живой CH, но drop_missing_table=false -> отложенный ретрай: кадр остаётся Pending, не в DLQ.
+    let outbox2 = Arc::new(InMemoryOutbox::new(1 << 20));
+    let (_, ipc2) = sample_ipc_batch();
+    outbox2
+        .append(NewOutboxEntry {
+            metadata: test_metadata(
+                "rouse_it.missing_table",
+                PayloadFormat::ArrowIpc,
+                Compression::None,
+                2,
+            ),
+            payload: ipc2,
+            durability: Durability::Relaxed,
+            table_quota: rouse_store::TableQuota::default(),
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: Vec::new(),
+            body_kind: rouse_store::BodyKind::default(),
+        })
+        .await
+        .unwrap();
+    let mut bc_false = no_coalesce();
+    bc_false.drop_missing_table = false;
+    let cancel2 = CancellationToken::new();
+    let loop2 = DeliveryLoop::new(
+        outbox2.clone(),
+        egress.clone(),
+        DeliveryConfig {
+            drop_missing_table: false,
+            idle_poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        },
+        cancel2.clone(),
+    )
+    .unwrap()
+    .with_coalesce(bc_false);
+    let stats2 = loop2.stats();
+    let handle2 = tokio::spawn(loop2.run());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel2.cancel();
+    handle2.await.unwrap();
+    assert_eq!(stats2.dlq(), 0);
+    assert_eq!(
+        outbox2.checkpoint().await.unwrap().pending_count,
+        1,
+        "при drop_missing_table=false код 60 повторяется и остаётся Pending в Outbox"
+    );
 }

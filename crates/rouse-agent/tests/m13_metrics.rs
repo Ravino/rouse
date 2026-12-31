@@ -78,8 +78,8 @@ impl Egress for ScriptedEgress {
             }),
             _ => Err(EgressError::Permanent {
                 http_status: Some(400),
-                // Код 16 — постоянная ошибка схемы/DLQ (код 60 теперь отложенно ретраится).
-                code: Some(16),
+                // Код 20 — generic Permanent/DLQ вне флагов drop_missing_*.
+                code: Some(20),
                 message: "no such column".into(),
             }),
         }

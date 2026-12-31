@@ -43,6 +43,8 @@ use tokio_util::sync::CancellationToken;
 struct MockConfig {
     /// Подстрока имени таблицы в SQL для ошибки UNKNOWN_TABLE (60).
     missing_token: String,
+    /// Подстрока таблицы для ответа No such column (код 16 на HTTP 500).
+    col16_token: String,
     parse_code: u32,
     parse_status: u16,
     bad_marker: Vec<u8>,
@@ -52,6 +54,7 @@ impl Default for MockConfig {
     fn default() -> Self {
         Self {
             missing_token: "missing".to_owned(),
+            col16_token: String::new(),
             parse_code: 6,
             parse_status: 400,
             bad_marker: b"BAD".to_vec(),
@@ -197,6 +200,7 @@ async fn handle_mock(
     let is_missing = !st.cfg.missing_token.is_empty()
         && query.contains(&st.cfg.missing_token)
         && st.missing_active.load(Ordering::SeqCst);
+    let is_col16 = !st.cfg.col16_token.is_empty() && query.contains(&st.cfg.col16_token);
     let is_right_503 =
         st.right_503_active.load(Ordering::SeqCst) && body.windows(5).any(|w| w == b"right");
     let is_bad = !st.cfg.bad_marker.is_empty()
@@ -212,7 +216,7 @@ async fn handle_mock(
         });
         if is_missing {
             log.missing_times.push(now);
-        } else if !is_right_503 && !is_bad {
+        } else if !is_col16 && !is_right_503 && !is_bad {
             log.ok_bodies.push(body);
         }
     }
@@ -225,7 +229,15 @@ async fn handle_mock(
         return resp_with_code(
             404,
             Some(60),
-            "Code: 60. DB::Exception: Table db.missing does not exist".into(),
+            "Code: 60. DB::Exception: Table does not exist".into(),
+        );
+    }
+    if is_col16 {
+        // HTTP 500 + X-ClickHouse-Exception-Code: 16: классификация обязана идти по числовому коду.
+        return resp_with_code(
+            500,
+            Some(16),
+            "Code: 16. DB::Exception: No such column 'a' in table".into(),
         );
     }
     if is_bad {
@@ -406,6 +418,8 @@ fn batching_cfg(max_wait_ms: u64) -> BatchingConfig {
         max_wait_ms,
         max_buffered_bytes: 128 << 20,
         max_open_groups: 64,
+        drop_missing_table: true,
+        drop_missing_column: true,
     }
 }
 
@@ -533,14 +547,11 @@ async fn values_3000_two_bad_window_drops_garbage_under_200_inserts_and_survives
     let cp = wal.checkpoint().await.unwrap();
     assert_eq!(cp.dlq_count, 0, "мусор не должен попадать в DLQ");
     assert_eq!(stats.dlq(), 0);
-    assert_eq!(
-        telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-        2
-    );
+    assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 2);
     assert_eq!(
         metric_line_value(
             &telemetry.render_prometheus(),
-            "rouse_delivery_value_dropped_total",
+            "rouse_delivery_dropped_total",
             "parse_value"
         ),
         2
@@ -642,7 +653,7 @@ async fn burst_bad_prefix_suffix_window_recovers_growth_without_dlq() {
     );
     assert_eq!(ok_ids.into_iter().collect::<BTreeSet<_>>().len(), 4000);
     assert_eq!(
-        telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
+        telemetry.delivery_dropped(ValueDropReason::ParseValue),
         15,
         "15 мусорных кадров выброшены ровно по одному разу"
     );
@@ -728,13 +739,10 @@ async fn window_splitting_works_across_rowbinary_json_and_native() {
         assert_eq!(got.len(), 397);
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), expected);
         assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::TruncatedBinary),
+            telemetry.delivery_dropped(ValueDropReason::TruncatedBinary),
             3
         );
-        assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-            0
-        );
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 0);
         assert_eq!(wal.checkpoint().await.unwrap().dlq_count, 0);
         assert!(
             mock.queries()
@@ -814,10 +822,7 @@ async fn window_splitting_works_across_rowbinary_json_and_native() {
         }
         assert_eq!(cnt, 198);
         assert_eq!(got, expected);
-        assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::ParseJson),
-            2
-        );
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseJson), 2);
         assert_eq!(wal.checkpoint().await.unwrap().dlq_count, 0);
         wal.shutdown().await.unwrap();
     }
@@ -887,10 +892,7 @@ async fn window_splitting_works_across_rowbinary_json_and_native() {
         }
         assert_eq!(got.len(), 198);
         assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), expected);
-        assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-            2
-        );
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 2);
         assert_eq!(wal.checkpoint().await.unwrap().dlq_count, 0);
         wal.shutdown().await.unwrap();
     }
@@ -993,10 +995,7 @@ async fn window_left_delivered_right_503_defers_without_redelivering_left() {
         "левая половина не переотправилась, здоровые без дублей"
     );
     assert_eq!(healthy_ids.into_iter().collect::<BTreeSet<_>>(), expected);
-    assert_eq!(
-        telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-        1
-    );
+    assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 1);
     assert_eq!(wal.checkpoint().await.unwrap().dlq_count, 0);
     wal.shutdown().await.unwrap();
 }
@@ -1126,9 +1125,13 @@ async fn unknown_table_60_does_not_block_ok_batches_and_recovers_after_recreate(
     dcfg.max_concurrency = 4;
     dcfg.initial_backoff = Duration::from_millis(30);
     dcfg.max_backoff = Duration::from_millis(500);
+    // Флаг drop_missing_table=false: код 60 повторяется отложенно и доезжает после пересоздания таблицы.
+    dcfg.drop_missing_table = false;
+    let mut bc60 = batching_cfg(40);
+    bc60.drop_missing_table = false;
     let loop_ = DeliveryLoop::new_with_router(Arc::new(wal.clone()), router, dcfg, cancel.clone())
         .unwrap()
-        .with_coalesce(batching_cfg(40))
+        .with_coalesce(bc60)
         .with_telemetry(telemetry.clone());
     let handle = tokio::spawn(loop_.run());
 
@@ -1151,11 +1154,8 @@ async fn unknown_table_60_does_not_block_ok_batches_and_recovers_after_recreate(
         "ретрай/доставка не перескакивают на endpoint активного конфига вне pinned_route"
     );
     assert_eq!(wal.checkpoint().await.unwrap().dlq_count, 0);
-    assert_eq!(
-        telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
-        0,
-        "60 не выбрасывается как мусор"
-    );
+    assert_eq!(telemetry.delivery_dropped(ValueDropReason::UnknownTable), 0);
+    assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 0);
 
     // Даём отложенным повторам missing отработать ещё несколько раундов (паузы растут).
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -1244,18 +1244,21 @@ async fn memory_outbox_dropped_offsets_resolved_via_completion_listener() {
         mock.set_missing(true);
         let telemetry = Telemetry::new();
         let cancel = CancellationToken::new();
+        // drop_missing_table=false, чтобы кадр missing(60) оставался Pending со своими offsets.
+        let mut dcfg_mem = delivery_cfg(60);
+        dcfg_mem.drop_missing_table = false;
+        let mut bc_mem = batching_cfg(60);
+        bc_mem.drop_missing_table = false;
+        let mut nbc_mem = no_coalesce_cfg();
+        nbc_mem.drop_missing_table = false;
         let loop_ = DeliveryLoop::new(
             outbox.clone(),
             ch_http_egress(&mock.url),
-            delivery_cfg(60),
+            dcfg_mem,
             cancel.clone(),
         )
         .unwrap()
-        .with_coalesce(if coalesce {
-            batching_cfg(60)
-        } else {
-            no_coalesce_cfg()
-        })
+        .with_coalesce(if coalesce { bc_mem } else { nbc_mem })
         .with_telemetry(telemetry.clone());
         let handle = tokio::spawn(loop_.run());
 
@@ -1273,7 +1276,7 @@ async fn memory_outbox_dropped_offsets_resolved_via_completion_listener() {
         }
 
         assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
+            telemetry.delivery_dropped(ValueDropReason::ParseValue),
             2,
             "coalesce={coalesce}: ровно 2 мусорных кадра учтены метрикой (без дублей счётчика)"
         );
@@ -1557,7 +1560,7 @@ async fn live_clickhouse_value_window_no_duplicates_values_and_native() {
         let cp = wal.checkpoint().await.unwrap();
         assert_eq!(cp.dlq_count, 0, "live {table} dlq");
         assert_eq!(
-            telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
+            telemetry.delivery_dropped(ValueDropReason::ParseValue),
             5,
             "live {table} выброшено ровно 5 мусорных кадров"
         );
@@ -1599,4 +1602,342 @@ async fn live_clickhouse_value_window_no_duplicates_values_and_native() {
 
     let (st, _, body) = ch_http_sync(addr, &format!("DROP DATABASE {} SYNC", guard.db), b"");
     assert_eq!(st, 200, "drop db: {body}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Флаги drop_missing_table / drop_missing_column (дефолт true = выброс в «/dev/null»)
+// ---------------------------------------------------------------------------------------------
+
+fn dedup_token_from_query(q: &str) -> String {
+    let marker = "insert_deduplication_token = '";
+    let start = q.find(marker).map_or(0, |i| i + marker.len());
+    let rest = &q[start..];
+    let end = rest.find('\'').unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_flags_drop_code60_and_code16_whole_groups_on_wal_no_dlq_no_retry_no_resurrect() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal_dir = dir.path().join("wal");
+    let wal = open_wal(&wal_dir).await;
+
+    // Mock: таблица missing_table -> HTTP 404 code 60; таблица missing_col -> HTTP 500 code 16.
+    let mock = MockCh::start(MockConfig {
+        missing_token: "missing_table".to_owned(),
+        col16_token: "missing_col".to_owned(),
+        ..Default::default()
+    })
+    .await;
+    mock.set_missing(true);
+
+    // Оба потока ЕСТЬ в routes.streams (маршрут в конфиге есть), pinned_route ведёт к mock CH.
+    let mut pools = BTreeMap::new();
+    pools.insert(
+        "default".to_owned(),
+        PoolConfig {
+            replicas: vec![ReplicaConfig {
+                endpoint: mock.url.clone(),
+                weight: 1,
+            }],
+            compression: Compression::None,
+            max_in_flight: 4,
+        },
+    );
+    let mk_route = || StreamRoute {
+        storage: StorageBackend::Disk,
+        push_schema: None,
+        default_pool: "default".to_owned(),
+        policy: ShardPolicy::Explicit,
+        shards: BTreeMap::new(),
+        pools: pools.clone(),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
+        schema_validation: false,
+        batching: None,
+        durability: None,
+    };
+    let mut streams = BTreeMap::new();
+    streams.insert("db.missing_table".to_owned(), mk_route());
+    streams.insert("db.missing_col".to_owned(), mk_route());
+    let routes = RouteSnapshot {
+        generation: Generation(1),
+        streams,
+    };
+
+    // 12 пакетов на missing_table и 9 на missing_col — смешаны в потоке Outbox.
+    for i in 0..12u64 {
+        let mut e = values_entry("db.missing_table", format!("({i},'mt{i}')"));
+        e.metadata.pinned_route =
+            Some(resolve_pinned_route(&routes, &e.metadata, &e.payload).unwrap());
+        wal.append(e).await.unwrap();
+        if i < 9 {
+            let mut e2 = values_entry("db.missing_col", format!("({i},'mc{i}')"));
+            e2.metadata.pinned_route =
+                Some(resolve_pinned_route(&routes, &e2.metadata, &e2.payload).unwrap());
+            wal.append(e2).await.unwrap();
+        }
+    }
+
+    let telemetry = Telemetry::new();
+    let cancel = CancellationToken::new();
+    let loop_ = DeliveryLoop::new(
+        Arc::new(wal.clone()),
+        ch_http_egress(&mock.url),
+        // DeliveryConfig::default() содержит drop_missing_* = true, но DeliveryLoop::new берёт
+        // дефолтную структуру — явно передаём дефолтные флаги через delivery_cfg (тоже true).
+        delivery_cfg(100),
+        cancel.clone(),
+    )
+    .unwrap()
+    // Флаги не переопределяем — batching_cfg имеет drop_missing_table/column = true (как в конфиге по умолчанию).
+    .with_coalesce(batching_cfg(100))
+    .with_telemetry(telemetry.clone());
+    let handle = tokio::spawn(loop_.run());
+    assert!(wait_pending_zero(&wal, Duration::from_secs(15)).await);
+    cancel.cancel();
+    handle.await.unwrap();
+
+    let cp = wal.checkpoint().await.unwrap();
+    assert_eq!(cp.dlq_count, 0, "выброшенные 60/16 не попадают в DLQ");
+    assert_eq!(cp.pending_count, 0);
+    // Метрика считает КАДРЫ (пакеты), а не merged группы: ровно 12 и 9.
+    assert_eq!(
+        telemetry.delivery_dropped(ValueDropReason::UnknownTable),
+        12
+    );
+    assert_eq!(
+        telemetry.delivery_dropped(ValueDropReason::UnknownColumn),
+        9
+    );
+    assert_eq!(telemetry.delivery_dropped(ValueDropReason::ParseValue), 0);
+    let prom = telemetry.render_prometheus();
+    assert_eq!(
+        metric_line_value(&prom, "rouse_delivery_dropped_total", "unknown_table"),
+        12
+    );
+    assert_eq!(
+        metric_line_value(&prom, "rouse_delivery_dropped_total", "unknown_column"),
+        9
+    );
+    assert!(prom.contains("rouse_delivery_dropped_total{reason=\"parse_json\"} 0"));
+
+    // Каждая группа/одиночный INSERT отправлен РОВНО ОДИН РАЗ: все insert_deduplication_token уникальны,
+    // ни одного повторного INSERT и ни одного успешного INSERT в CH по этим таблицам.
+    let queries = mock.queries();
+    assert!(!queries.is_empty());
+    let tokens: BTreeSet<String> = queries.iter().map(|q| dedup_token_from_query(q)).collect();
+    assert_eq!(
+        tokens.len(),
+        queries.len(),
+        "каждый dedup_token отправлен один раз — ни ретраев, ни дробления 60/16"
+    );
+    assert!(
+        mock.ok_bodies().is_empty(),
+        "ни одна строка не записалась в CH"
+    );
+    let total_inserts = queries.len();
+
+    // Reopen WAL: выброшенные кадры не воскресают и ничего не пересылают.
+    wal.shutdown().await.unwrap();
+    drop(wal);
+    let wal2 = open_wal(&wal_dir).await;
+    let rec = wal2.recover().await.unwrap();
+    assert_eq!(rec.replayable_count, 0);
+    assert_eq!(wal2.checkpoint().await.unwrap().pending_count, 0);
+    let cancel2 = CancellationToken::new();
+    let loop2 = DeliveryLoop::new(
+        Arc::new(wal2.clone()),
+        ch_http_egress(&mock.url),
+        delivery_cfg(40),
+        cancel2.clone(),
+    )
+    .unwrap()
+    .with_coalesce(batching_cfg(40))
+    .with_telemetry(telemetry.clone());
+    let h2 = tokio::spawn(loop2.run());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel2.cancel();
+    h2.await.unwrap();
+    assert_eq!(
+        mock.queries().len(),
+        total_inserts,
+        "после reopen INSERT не повторяются"
+    );
+    wal2.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_drop_60_16_resolves_outbox_completion_listener_offsets() {
+    for coalesce in [false, true] {
+        let outbox = Arc::new(InMemoryOutbox::new(8 << 20));
+        let seen: Arc<Mutex<BTreeSet<BatchId>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let cb_seen = seen.clone();
+        outbox.set_completion_listener(Some(Arc::new(move |id, completion| {
+            if completion == OutboxCompletion::Delivered {
+                cb_seen.lock().unwrap().insert(id);
+            }
+        })));
+
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let e = values_entry("db.missing", format!("({i},'a')"));
+            ids.push(e.metadata.batch_id);
+            outbox.append(e).await.unwrap();
+        }
+        for i in 3..5 {
+            let e = values_entry("db.col16", format!("({i},'a')"));
+            ids.push(e.metadata.batch_id);
+            outbox.append(e).await.unwrap();
+        }
+        let mock = MockCh::start(MockConfig {
+            missing_token: "missing".to_owned(),
+            col16_token: "col16".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        mock.set_missing(true);
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            ch_http_egress(&mock.url),
+            delivery_cfg(40),
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(if coalesce {
+            batching_cfg(40)
+        } else {
+            no_coalesce_cfg()
+        });
+        let handle = tokio::spawn(loop_.run());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if seen.lock().unwrap().len() == 5 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "listener Delivered не вызван для всех 5 выброшенных кадров"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(wait_pending_zero(&*outbox, Duration::from_secs(5)).await);
+        cancel.cancel();
+        handle.await.unwrap();
+        for id in ids {
+            assert!(
+                seen.lock().unwrap().contains(&id),
+                "каждый выброшенный пакет прошёл OutboxCompletion::Delivered (Kafka offsets)"
+            );
+        }
+        assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
+        let _ = &mock;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_missing_column_false_keeps_single_code16_on_dlq_path() {
+    // drop_missing_column = false: одиночный кадр code 16 (на HTTP 500) -> прежний DLQ, без выброса.
+    {
+        let outbox = Arc::new(InMemoryOutbox::new(8 << 20));
+        let e = values_entry("db.col16", "(1,'bad')".to_owned());
+        outbox.append(e).await.unwrap();
+        let mock = MockCh::start(MockConfig {
+            missing_token: String::new(),
+            col16_token: "col16".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        let mut dcfg = delivery_cfg(20);
+        dcfg.drop_missing_column = false;
+        let mut bc = no_coalesce_cfg();
+        bc.drop_missing_column = false;
+        let telemetry = Telemetry::new();
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            ch_http_egress(&mock.url),
+            dcfg,
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(bc)
+        .with_telemetry(telemetry.clone());
+        let handle = tokio::spawn(loop_.run());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if outbox.checkpoint().await.unwrap().dlq_count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "code 16 при drop_missing_column=false должен уйти в DLQ"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        handle.await.unwrap();
+        assert_eq!(
+            telemetry.delivery_dropped(ValueDropReason::UnknownColumn),
+            0
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        assert_eq!(
+            outbox.dlq_entries().unwrap()[0].reason.clickhouse_code,
+            Some(16)
+        );
+    }
+
+    // И merged при drop_missing_column=false: Fallback -> одиночный DLQ всех 3 кадров.
+    {
+        let outbox = Arc::new(InMemoryOutbox::new(8 << 20));
+        for i in 0..3 {
+            outbox
+                .append(values_entry("db.col16", format!("({i},'b')")))
+                .await
+                .unwrap();
+        }
+        let mock = MockCh::start(MockConfig {
+            missing_token: String::new(),
+            col16_token: "col16".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        let mut dcfg = delivery_cfg(40);
+        dcfg.drop_missing_column = false;
+        let mut bc = batching_cfg(40);
+        bc.drop_missing_column = false;
+        let telemetry = Telemetry::new();
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            ch_http_egress(&mock.url),
+            dcfg,
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(bc)
+        .with_telemetry(telemetry.clone());
+        let handle = tokio::spawn(loop_.run());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if outbox.checkpoint().await.unwrap().dlq_count == 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "merged 16 при флаге false -> Fallback -> DLQ всех трёх"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        handle.await.unwrap();
+        assert_eq!(
+            telemetry.delivery_dropped(ValueDropReason::UnknownColumn),
+            0
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+    }
 }

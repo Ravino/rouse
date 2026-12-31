@@ -331,6 +331,14 @@ pub struct BatchingConfig {
     /// Максимальное число одновременно открытых групп (`> 0`).
     #[serde(default = "default_batch_max_open_groups")]
     pub max_open_groups: usize,
+    /// `true` (дефолт): `UNKNOWN_TABLE` (код 60 в CH после маршрутизации) выбрасывается без DLQ и ретрая;
+    /// `false`: код 60 повторяется отложенно с экспоненциальной паузой до создания таблицы.
+    #[serde(default = "default_true")]
+    pub drop_missing_table: bool,
+    /// `true` (дефолт): `No such column` (код 16) выбрасывается без DLQ и ретрая;
+    /// `false`: код 16 идёт прежним путём `Permanent` → DLQ (одиночно или после Fallback).
+    #[serde(default = "default_true")]
+    pub drop_missing_column: bool,
 }
 
 impl Default for BatchingConfig {
@@ -342,6 +350,8 @@ impl Default for BatchingConfig {
             max_wait_ms: default_batch_max_wait_ms(),
             max_buffered_bytes: default_batch_max_buffered_bytes(),
             max_open_groups: default_batch_max_open_groups(),
+            drop_missing_table: default_true(),
+            drop_missing_column: default_true(),
         }
     }
 }

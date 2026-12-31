@@ -274,8 +274,8 @@ impl Egress for RecordingEgress {
         if !inner.errors.is_empty() {
             return Err(EgressError::Permanent {
                 http_status: Some(400),
-                code: Some(16),
-                message: "mock schema/columns mismatch".into(),
+                code: Some(20),
+                message: "mock generic permanent error".into(),
             });
         }
         if inner.transient_budget > 0 {
@@ -287,9 +287,9 @@ impl Egress for RecordingEgress {
         {
             return Err(EgressError::Permanent {
                 http_status: Some(400),
-                // Код 16 — постоянная ошибка схемы/DLQ; код 27 (parse failure) теперь выбрасывается окном.
-                code: Some(16),
-                message: "No such column (test permanent poison fixture)".into(),
+                // Код 20 — generic Permanent вне флагов 16/60 (флаги 16/60 проверяются отдельно).
+                code: Some(20),
+                message: "generic permanent poison fixture".into(),
             });
         }
         inner.successes.push(rec);
@@ -308,6 +308,8 @@ fn batching_cfg(max_wait_ms: u64) -> BatchingConfig {
         max_wait_ms,
         max_buffered_bytes: 256 << 20,
         max_open_groups: 128,
+        drop_missing_table: true,
+        drop_missing_column: true,
     }
 }
 

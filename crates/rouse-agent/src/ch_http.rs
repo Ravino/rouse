@@ -485,8 +485,9 @@ fn parse_code_from_message(message: &str) -> Option<u32> {
 /// Классифицирует ошибку ClickHouse по HTTP-статусу и коду исключения.
 ///
 /// Известный код исключения имеет приоритет над HTTP-статусом и текстом тела:
-/// 159 (`TIMEOUT_EXCEEDED`) всегда retryable, 242 (`TABLE_IS_READ_ONLY`) и 60 (`UNKNOWN_TABLE`)
-/// относятся к временно повторяемым (`Transient`, без DLQ), `Max query size exceeded` (даже при
+/// 159 (`TIMEOUT_EXCEEDED`) и 242 (`TABLE_IS_READ_ONLY`) — повторяемые (`Transient`, без DLQ),
+/// 60 (`UNKNOWN_TABLE`) сохраняет числовой код в `Permanent` (выброс/ретрай решает флаг `delivery`),
+/// а `Max query size exceeded` (даже при
 /// коде 62) — тоже повторяемая. Коды разбора данных (`6, 26, 27, 32, 33, 62` без `Max query size`)
 /// возвращаются как `Permanent` с заполненным `code`, чтобы `delivery` отличил их предикатом
 /// `is_value_parse_failure` (в т.ч. `32`/`33` на HTTP 500) и дробил окном/выбрасывал мусор.
@@ -513,7 +514,16 @@ pub fn classify_clickhouse_error(
             message,
         };
     }
-    if matches!(code, Some(60 | 242)) {
+    if code == Some(60) {
+        // Сохраняем числовой code 60 в Permanent: `delivery` по флагу drop_missing_table выберет
+        // выброс в «/dev/null» либо отложенный ретрай (через is_deferred_retry_ch_error).
+        return EgressError::Permanent {
+            http_status: Some(http_status),
+            code,
+            message,
+        };
+    }
+    if code == Some(242) {
         return EgressError::Transient(format!(
             "CH retryable code={code:?} http={http_status}: {message}"
         ));
@@ -658,14 +668,9 @@ mod tests {
             classify_clickhouse_error(500, Some(241), "memory".into()),
             EgressError::Backpressure { .. }
         ));
-        assert!(matches!(
-            classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into()),
-            EgressError::Transient(_)
-        ));
-        assert!(
-            classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into())
-                .is_retryable()
-        );
+        let e60 = classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into());
+        assert!(matches!(e60, EgressError::Permanent { code: Some(60), .. }));
+        assert!(!e60.is_value_parse_failure());
         assert!(matches!(
             classify_clickhouse_error(400, Some(16), "no such column".into()),
             EgressError::Permanent { .. }
