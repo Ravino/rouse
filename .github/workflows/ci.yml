@@ -31,6 +31,9 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: '0'
+  # line-tables-only сохраняет file:line в паниках, но сильно уменьшает DWARF и время линковки тестов.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   lint:
@@ -39,28 +42,84 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Select affected crates (targeted PR checks)
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/ci-select.sh
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
 
       - name: Install native build dependencies (rdkafka/OpenSSL/SASL)
+        if: steps.changes.outputs.docs-only != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+          set -euo pipefail
+          # libsasl2-dev/libssl-dev нужны librdkafka/openssl-sys, cmake и pkg-config — сборке
+          # rdkafka и aws-lc-sys. Ставим только отсутствующие, без Translation-индексов apt.
+          missing_pkgs=""
+          for pkg in libsasl2-dev libssl-dev cmake pkg-config; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              missing_pkgs="$missing_pkgs $pkg"
+            fi
+          done
+          if [ -n "$missing_pkgs" ]; then
+            # shellcheck disable=SC2086
+            sudo apt-get -o Acquire::Languages=none update
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends $missing_pkgs
+          else
+            echo "All native build dependencies already installed"
+          fi
 
       - name: Check formatting (matches scripts/verify.sh)
         run: cargo fmt --all -- --check
 
-      - name: Clippy workspace all features (matches scripts/verify.sh)
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clippy all features (workspace on main/tags, affected packages on PR)
+        if: steps.changes.outputs.docs-only != 'true'
+        env:
+          FULL: ${{ steps.changes.outputs.full }}
+          AFFECTED: ${{ steps.changes.outputs.affected }}
+        run: |
+          set -euo pipefail
+          if [ "$FULL" = "true" ]; then
+            cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          else
+            PKG_FLAGS=""
+            for p in $AFFECTED; do PKG_FLAGS="$PKG_FLAGS -p $p"; done
+            echo "Clippy affected packages:$PKG_FLAGS"
+            # shellcheck disable=SC2086
+            cargo clippy $PKG_FLAGS --all-targets --all-features --locked -- -D warnings
+          fi
 
       - name: Clippy minimal agent (matches scripts/verify.sh)
-        run: cargo clippy -p rouse-agent --all-targets --no-default-features --features clickhouse --locked -- -D warnings
+        if: steps.changes.outputs.docs-only != 'true'
+        env:
+          FULL: ${{ steps.changes.outputs.full }}
+          AFFECTED: ${{ steps.changes.outputs.affected }}
+        run: |
+          set -euo pipefail
+          if [ "$FULL" != "true" ]; then
+            found=0
+            for a in $AFFECTED; do
+              if [ "$a" = "rouse-agent" ]; then found=1; fi
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "Skipped minimal-agent clippy: rouse-agent not in affected ($AFFECTED)"
+              exit 0
+            fi
+          fi
+          cargo clippy -p rouse-agent --all-targets --no-default-features --features clickhouse --locked -- -D warnings
 
   test:
     name: test (${{ matrix.name }})
@@ -70,32 +129,134 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # m14_churn, m14_churn_scale, m14_p2p (rouse-p2p), m14_live_p2p (rouse-agent) и два
+          # 10k-соединений soak-теста rouse-edge вынесены в отдельные параллельные ноги, чтобы
+          # сериализованные/долгие сюиты не держали общий прогон default/all-features.
+          # cache-key-group: только default и all-features сохраняют свои кэши (save-cache: true).
+          # Вспомогательные ноги восстанавливают близкий тёплый кэш test-default / test-all-features
+          # (save-cache: false), не перезаписывая его и собирая только локальную дельту фич/целей.
           - name: default
             package-flags: --workspace
             feature-flags: ''
+            test-filter: (not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))) and (not (test(=smoke_10k_tcp_meow_connections_without_memory_explosion) | test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)))
+            test-jobs: '4'
+            scope: workspace
+            trigger: ''
+            cache-key-group: test-default
+            save-cache: true
+          - name: all-features
+            package-flags: --workspace
+            feature-flags: --all-features
+            test-filter: (not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))) and (not (test(=smoke_10k_tcp_meow_connections_without_memory_explosion) | test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)))
+            test-jobs: '4'
+            scope: workspace
+            trigger: ''
+            cache-key-group: test-all-features
+            save-cache: true
           - name: agent-kafka
             # См. docs/release.md: полноценный Kafka pull требует clickhouse,kafka,vrl,control-nats.
             package-flags: -p rouse-agent
             feature-flags: --features clickhouse,kafka,vrl,control-nats
-          - name: all-features
-            package-flags: --workspace
+            test-filter: ''
+            test-jobs: '4'
+            scope: trigger
+            trigger: rouse-agent
+            cache-key-group: test-all-features
+            save-cache: false
+          - name: p2p-churn
+            # Один 74-секундный тест живёт на своей машине и не держит общий прогон.
+            package-flags: -p rouse-p2p
+            feature-flags: ''
+            test-filter: binary(m14_churn)
+            test-jobs: '2'
+            scope: trigger
+            trigger: rouse-p2p
+            cache-key-group: test-default
+            save-cache: false
+          - name: p2p-swarm
+            # Внутри ноги группа p2p-swarm (max-threads=1) сохраняет защиту портов между тестами.
+            package-flags: -p rouse-p2p
+            feature-flags: ''
+            test-filter: binary(m14_churn_scale) | binary(m14_p2p)
+            test-jobs: '2'
+            scope: trigger
+            trigger: rouse-p2p
+            cache-key-group: test-default
+            save-cache: false
+          - name: p2p-live
+            # m14_live_p2p требует рядом собранный бинарь rouse-control (sibling CARGO_BIN_EXE).
+            package-flags: -p rouse-agent -p rouse-control
             feature-flags: --all-features
+            test-filter: binary(m14_live_p2p)
+            test-jobs: '2'
+            scope: trigger
+            trigger: rouse-agent rouse-control
+            cache-key-group: test-all-features
+            save-cache: false
+          - name: soak-10k-smoke
+            # 10k-штурм backlog изолирован на своём раннере (117с в общем прогоне default).
+            package-flags: -p rouse-edge
+            feature-flags: ''
+            test-filter: test(=smoke_10k_tcp_meow_connections_without_memory_explosion)
+            test-jobs: '1'
+            scope: trigger
+            trigger: rouse-edge
+            cache-key-group: test-default
+            save-cache: false
+          - name: soak-10k-traffic
+            # Отдельная нога от smoke, чтобы два штурма по 10k соединений не делили backlog/порты.
+            package-flags: -p rouse-edge
+            feature-flags: ''
+            test-filter: test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)
+            test-jobs: '1'
+            scope: trigger
+            trigger: rouse-edge
+            cache-key-group: test-default
+            save-cache: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Select affected crates (targeted PR checks)
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/ci-select.sh
+
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-${{ matrix.name }}
+          shared-key: ${{ matrix.cache-key-group }}
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          save-if: ${{ matrix.save-cache }}
 
       - name: Install native build dependencies (rdkafka/OpenSSL/SASL)
+        if: steps.changes.outputs.docs-only != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+          set -euo pipefail
+          # libsasl2-dev/libssl-dev нужны librdkafka/openssl-sys, cmake и pkg-config — сборке
+          # rdkafka и aws-lc-sys. Ставим только отсутствующие, без Translation-индексов apt.
+          missing_pkgs=""
+          for pkg in libsasl2-dev libssl-dev cmake pkg-config; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              missing_pkgs="$missing_pkgs $pkg"
+            fi
+          done
+          if [ -n "$missing_pkgs" ]; then
+            # shellcheck disable=SC2086
+            sudo apt-get -o Acquire::Languages=none update
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends $missing_pkgs
+          else
+            echo "All native build dependencies already installed"
+          fi
 
       # cargo-nextest ставится готовым бинарником с запиненным sha256 (без cargo install и правок Cargo.lock).
       - name: Install cargo-nextest (pinned sha256)
+        if: steps.changes.outputs.docs-only != 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/nextest-bin"
@@ -108,17 +269,54 @@ jobs:
           echo "$RUNNER_TEMP/nextest-bin" >> "$GITHUB_PATH"
 
       # Цели --lib --bins --tests как в verify.sh --quick: Criterion-бенчмарки не запускаем.
-      # Live Docker/NATS/P2P тесты сами пропускаются при недоступности сервисов (см. docs/release.md).
+      # Live Docker/NATS тесты сами пропускаются при недоступности сервисов (см. docs/release.md).
       - name: Run tests
         env:
           PKG_FLAGS: ${{ matrix.package-flags }}
           FEATURE_FLAGS: ${{ matrix.feature-flags }}
+          TEST_FILTER: ${{ matrix.test-filter }}
+          TEST_JOBS: ${{ matrix.test-jobs }}
+          SCOPE: ${{ matrix.scope }}
+          TRIGGER: ${{ matrix.trigger }}
+          FULL: ${{ steps.changes.outputs.full }}
+          DOCS_ONLY: ${{ steps.changes.outputs.docs-only }}
+          AFFECTED: ${{ steps.changes.outputs.affected }}
         run: |
           set -euo pipefail
-          # Процессная изоляция nextest убирает общий глобальный экспортер спанов между параллельными
-          # тестами, а --retries 2 гасит разовые сетевые/тайминговые флейки; детерминированные ошибки роняют job.
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Docs-only change: skipped by change filter"
+            exit 0
+          fi
+          if [ "$FULL" != "true" ]; then
+            if [ "$SCOPE" = "workspace" ]; then
+              if [ -z "$AFFECTED" ]; then
+                echo "skipped by change filter (no affected packages)"
+                exit 0
+              fi
+              PKG_FLAGS=""
+              for p in $AFFECTED; do PKG_FLAGS="$PKG_FLAGS -p $p"; done
+            else
+              hit=0
+              for t in $TRIGGER; do
+                for a in $AFFECTED; do
+                  if [ "$t" = "$a" ]; then hit=1; fi
+                done
+              done
+              if [ "$hit" -eq 0 ]; then
+                echo "skipped by change filter (trigger [$TRIGGER] not in affected [$AFFECTED])"
+                exit 0
+              fi
+            fi
+          fi
+          FILTER_ARGS=()
+          if [ -n "$TEST_FILTER" ]; then
+            FILTER_ARGS=(-E "$TEST_FILTER")
+          fi
+          echo "nextest: PKG_FLAGS=[$PKG_FLAGS] FEATURE_FLAGS=[$FEATURE_FLAGS] FILTER=[$TEST_FILTER] JOBS=$TEST_JOBS"
+          # Процессная изоляция nextest + --retries 2 гасят сетевые/тайминговые флейки;
+          # детерминированные ошибки роняют job (--no-fail-fast гоняет всё выбранное множество).
           # shellcheck disable=SC2086
-          cargo nextest run $PKG_FLAGS --lib --bins --tests --locked $FEATURE_FLAGS --retries 2 -j 2 --no-fail-fast
+          cargo nextest run $PKG_FLAGS --lib --bins --tests --locked $FEATURE_FLAGS "${FILTER_ARGS[@]}" --retries 2 -j "$TEST_JOBS" --no-fail-fast
 
   release-build:
     name: build (${{ matrix.target }})
@@ -178,6 +376,17 @@ jobs:
       - name: Compute package version from tag
         run: echo "PKG_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
+      # Кэшируем пресобранные статические библиотеки только для нативной cargo-цели (/tmp/rouse-deps
+      # лежит на хосте). Для cross целей сборка идёт внутри docker build (CROSS_BUILD_PRE_BUILD в слой
+      # образа, /opt/rouse-deps — путь внутри контейнера), поэтому их механику не меняем.
+      - name: Cache static OpenSSL + cyrus-sasl (native gnu)
+        id: static-deps-cache
+        if: matrix.builder == 'cargo'
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.deps-prefix }}
+          key: rouse-static-deps-v1-${{ matrix.target }}-${{ matrix.openssl-platform }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
       # Все 4 платформы линкуют OpenSSL и Cyrus SASL СТАТИЧЕСКИ из одной и той же сборки исходников
       # (системная libsasl2.a в Ubuntu собрана с LDAP/gssapi и требует цепочку krb5/ldap .a).
       # cyrus-sasl собирается с --with-dblib=none и статическими PLAIN+SCRAM (объекты plain.o и
@@ -190,6 +399,7 @@ jobs:
           CONFIGURE_HOST: ${{ matrix.configure-host }}
           OPENSSL_PLATFORM: ${{ matrix.openssl-platform }}
           BUILDER_KIND: ${{ matrix.builder }}
+          DEPS_CACHE_HIT: ${{ steps.static-deps-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           script="$(cat <<EOF
@@ -218,6 +428,7 @@ jobs:
           \${AR} t ${DEPS_PREFIX}/lib/libsasl2.a | grep -q '^plain.o$'
           \${AR} t ${DEPS_PREFIX}/lib/libsasl2.a | grep -q '^scram.o$'
           rm -f ${DEPS_PREFIX}/lib/*.la
+          touch ${DEPS_PREFIX}/.rouse-deps-ok
           chmod -R a+rX ${DEPS_PREFIX}
           EOF
           )"
@@ -248,10 +459,22 @@ jobs:
               echo "ROUSE_PRE_BUILD_EOF"
             } >> "$GITHUB_ENV"
           else
-            if [ "$(id -u)" -eq 0 ]; then SUDO=''; else SUDO='sudo'; fi
-            $SUDO apt-get update
-            $SUDO apt-get install -y --no-install-recommends build-essential file curl ca-certificates perl m4 make pkg-config cmake
-            bash -c "$script"
+            if [ "${DEPS_CACHE_HIT:-false}" = "true" ] \
+              && [ -f "${DEPS_PREFIX}/.rouse-deps-ok" ] \
+              && [ -f "${DEPS_PREFIX}/lib/libssl.a" ] \
+              && [ -f "${DEPS_PREFIX}/lib/libcrypto.a" ] \
+              && [ -f "${DEPS_PREFIX}/lib/libsasl2.a" ]; then
+              echo "Static OpenSSL/SASL restored from exact-key cache, skipping source build"
+            else
+              echo "Static deps cache miss or marker missing, building from sources"
+              rm -rf "${DEPS_PREFIX}/src"
+              if [ "$(id -u)" -eq 0 ]; then SUDO=''; else SUDO='sudo'; fi
+              $SUDO apt-get update
+              $SUDO apt-get install -y --no-install-recommends build-essential file curl ca-certificates perl m4 make pkg-config cmake
+              bash -c "$script"
+              # В кэш уходят только lib/include и маркер (~15 МБ), без деревьев исходников и .o.
+              rm -rf "${DEPS_PREFIX}/src"
+            fi
           fi
 
       - name: Build x86_64-gnu natively (cargo)
@@ -260,9 +483,11 @@ jobs:
           set -euo pipefail
           # Явный --target нужен, чтобы бинарники легли в target/<triple>/release (как у cross),
           # а RUSTFLAGS применялись только к целевой сборке, не к host build-скриптам.
-          cargo build --release --locked --target "$TARGET_TRIPLE" -p rouse-edge -p rouse-control
-          cargo build --release --locked --target "$TARGET_TRIPLE" -p rouse-agent \
-            --no-default-features --features clickhouse,kafka,vrl,control-nats
+          # default-фича rouse-agent = clickhouse (нужна), поэтому единый вызов даёт тот же набор
+          # фич clickhouse,kafka,vrl,control-nats и дефолты rouse-edge/rouse-control (пустые).
+          cargo build --release --locked --target "$TARGET_TRIPLE" \
+            -p rouse-edge -p rouse-control -p rouse-agent \
+            --features rouse-agent/kafka,rouse-agent/vrl,rouse-agent/control-nats
 
       # cross v0.2.5 ставится готовым бинарником с запиненным sha256.
       # В cross:0.2.5 работают CROSS_BUILD_ENV_PASSTHROUGH (пробрасывает имена через docker run -e VAR)
@@ -293,9 +518,9 @@ jobs:
           CROSS_CONTAINER_OPTS: --network host
         run: |
           set -euo pipefail
-          cross build --release --locked --target "$TARGET_TRIPLE" -p rouse-edge -p rouse-control
-          cross build --release --locked --target "$TARGET_TRIPLE" -p rouse-agent \
-            --no-default-features --features clickhouse,kafka,vrl,control-nats
+          cross build --release --locked --target "$TARGET_TRIPLE" \
+            -p rouse-edge -p rouse-control -p rouse-agent \
+            --features rouse-agent/kafka,rouse-agent/vrl,rouse-agent/control-nats
 
       - name: Verify linkage and package artifacts
         env:
