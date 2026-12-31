@@ -165,6 +165,22 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 - **Учётные данные ClickHouse:** адреса реплик задаются в `[[routes."<table>".pools.<pool>.replicas]]`,
   а логин/пароль по умолчанию для прямого HTTP (`RouterConfig::DirectHttp`) можно переопределить
   переменными окружения `ROUSE_CLICKHOUSE_USER` и `ROUSE_CLICKHOUSE_PASSWORD`.
+- **Транспорт выхода ClickHouse/Edge (`startup-only` переменные окружения):**
+  `ROUSE_CLICKHOUSE_TRANSPORT` принимает `auto_edge` (по умолчанию) или `http` (чистый прямой HTTP
+  `DirectHttp` без discovery). В `auto_edge` для каждого `replica.endpoint` выполняется
+  `GET /.well-known/rouse-edge`: если endpoint не является `rouse-edge` (не-200, не JSON или другой
+  `product`) либо discovery недоступен, результат кэшируется на negative TTL (15 с), повторных
+  discovery GET внутри окна нет, батчи сразу уходят классическим HTTP POST на тот же `replica.endpoint`.
+  Лестница стримов при подтверждённом Edge управляется `ROUSE_EDGE_TRANSPORT`:
+  - `auto` (по умолчанию): `Meow` → при ошибке подключения/handshake `gRPC` → при недоступности обоих HTTP;
+  - `grpc` (алиас `grpc-http2`): только `gRPC` → при недоступности HTTP (никогда не `Meow`);
+  - `meow` (алиас `tcp-meow`): только `Meow` → при недоступности HTTP (никогда не `gRPC`).
+  Транспорт, не открывший соединение/handshake, ставится в cooldown (`transport_cooldown`, по умолчанию
+  15 с): внутри cooldown батчи идут по HTTP без повторных попыток мёртвого стрима, после cooldown
+  лестница снова проверяется с верхней доступной ступени. Повторные попытки после разрыва сохраняют
+  `columns`, `insert_format`, пин блока и `insert_deduplication_token`. Пока кадр стрима не несёт
+  `sql_query`/`columns`, сырые `Values`/`RawBytes` и сырые `RowBinary`/`JSONEachRow` с явным списком
+  колонок отправляются по HTTP (с `FORMAT` и `(cols)` в SQL), а `FORMAT Native` продолжает идти в стрим.
 - **Защита от ACK storm в Control plane:** отчёты `ApplyReport` складываются в bounded-очередь
   (64 элемента) с coalescing по `(agent_id, cohort, generation)`. Перед первой попыткой `Activated`
   выполняется случайная пауза `0..=500 мс`, а любой временный сбой отправки (всех состояний)

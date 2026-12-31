@@ -34,16 +34,18 @@ const STREAM_QUEUE: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EdgeTransportPreference {
-    /// Автоматически выбрать по capability-ответу (приоритет `tcp-meow`, затем `grpc-http2`).
+    /// Автоматически выбрать по лестнице `Meow` → `gRPC` → `HTTP` (с cooldown проблемных ступеней).
     Auto,
-    /// Только bidirectional gRPC поверх HTTP/2.
+    /// Предпочесть bidirectional gRPC поверх HTTP/2, при недоступности — HTTP (никогда не `tcp-meow`).
+    #[serde(alias = "grpc")]
     GrpcHttp2,
-    /// Только постоянный бинарный TCP `tcp-meow` (опционально TLS).
+    /// Предпочесть постоянный бинарный TCP `tcp-meow` (опционально TLS), при недоступности — HTTP (никогда не gRPC).
+    #[serde(alias = "meow")]
     TcpMeow,
 }
 
 /// Конкретный выбранный транспорт.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeTransport {
     /// Bidirectional gRPC поверх HTTP/2.
     GrpcHttp2,
@@ -87,6 +89,9 @@ pub struct EdgeEgressConfig {
     pub failures_before_fallback: u32,
     /// Время удержания fallback-режима перед повторной проверкой Edge.
     pub fallback_cooldown: Duration,
+    /// Cooldown транспорта после ошибки подключения/handshake, чтобы не перебирать мёртвый
+    /// Meow/gRPC на каждом батче. По окончании cooldown лестница пробуется снова с верхней ступени.
+    pub transport_cooldown: Duration,
     /// Клиентский TLS.
     pub tls: Option<EdgeClientTlsConfig>,
 }
@@ -107,6 +112,7 @@ impl EdgeEgressConfig {
             reconnect_max: Duration::from_secs(5),
             failures_before_fallback: 3,
             fallback_cooldown: Duration::from_secs(30),
+            transport_cooldown: Duration::from_secs(15),
             tls: None,
         }
     }
@@ -119,6 +125,7 @@ pub struct EdgeDiscovery {
     positive_ttl: Duration,
     negative_ttl: Duration,
     cache: Mutex<HashMap<String, CacheEntry>>,
+    probe_lock: Mutex<()>,
 }
 
 struct CacheEntry {
@@ -156,12 +163,15 @@ impl EdgeDiscovery {
             positive_ttl,
             negative_ttl,
             cache: Mutex::new(HashMap::new()),
+            probe_lock: Mutex::new(()),
         }
     }
 
     /// Проверяет origin (с кэшированием) и возвращает возможности Edge или `None`.
     pub async fn discover(&self, origin: &str) -> Option<Arc<EdgeCapabilitiesInfo>> {
         let key = origin.trim_end_matches('/').to_owned();
+        // Single-flight: параллельные батчи на холодном кэше делают ровно один discovery GET.
+        let _probe_guard = self.probe_lock.lock().await;
         {
             let cache = self.cache.lock().await;
             if let Some(entry) = cache.get(&key) {
@@ -242,26 +252,21 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    /// Пересоздаёт батч для следующей попытки после разрыва или ошибки отправки:
-    /// сохраняет `batch_id`/`dedup_token` и исходный delivery-parent с пулом,
-    /// увеличивает `attempt` и генерирует новый per-attempt `query_id`.
-    fn into_retry(self) -> Self {
-        let batch = self.batch;
-        let next_attempt = batch.attempt.saturating_add(1);
-        let delivery_parent = batch.trace_context().cloned();
-        let trace_pool = batch.trace_pool().map(str::to_owned);
-        let batch = EgressBatch::new(
-            batch.metadata,
-            batch.payload,
-            next_attempt,
-            EgressTarget::RouseEdge,
-        )
-        .with_trace(delivery_parent, trace_pool);
-        Self {
-            batch,
-            raw_payload: self.raw_payload,
-            reply: self.reply,
-        }
+    /// Переводит батч на следующую попытку на месте: сохраняет весь `EgressBatch`
+    /// (`columns`, `insert_format`, `pin_single_insert_block`, `compression`, `dedup_token`,
+    /// `batch_id`, trace context/pool и исходный payload), меняя только `attempt`, `target`
+    /// и per-attempt `query_id`.
+    fn into_retry(mut self) -> Self {
+        self.batch.attempt = self.batch.attempt.saturating_add(1);
+        self.batch.target = EgressTarget::RouseEdge;
+        let nonce = BatchId::new().dedup_token();
+        self.batch.query_id = format!(
+            "rouse-{}-{}-{}",
+            self.batch.dedup_token,
+            self.batch.attempt,
+            &nonce[..8]
+        );
+        self
     }
 }
 
@@ -402,13 +407,33 @@ impl AutoEgress {
 
 impl Egress for AutoEgress {
     async fn send(&self, mut batch: EgressBatch) -> Result<DeliveryAck, EgressError> {
-        if self.edge.discover().await.is_some() {
+        if stream_supports_batch(&batch) && self.edge.discover().await.is_some() {
             batch.target = EgressTarget::RouseEdge;
             self.edge.send(batch).await
         } else {
             batch.target = EgressTarget::DirectHttp;
             self.direct.send(batch).await
         }
+    }
+}
+
+/// Пока кадр стрима не несёт `sql_query`/`columns`, старый SQL-билдер Edge умеет безопасно
+/// принимать только `FORMAT Native` (шапка колонок внутри блока) и сырые `RowBinary`/`JSONEachRow`
+/// без явного подмножества `columns`. Всё остальное (`Values`/`RawBytes`, любые raw с `columns`
+/// или с несовпадающим `insert_format`) обязано идти по HTTP с корректным списком колонок и `FORMAT`.
+fn stream_supports_batch(batch: &EgressBatch) -> bool {
+    if let Some(insert_format) = batch.insert_format
+        && insert_format != crate::egress::InsertFormat::Native
+    {
+        return false;
+    }
+    match batch.metadata.format {
+        rouse_core::PayloadFormat::Native => true,
+        rouse_core::PayloadFormat::RowBinary | rouse_core::PayloadFormat::JsonEachRow => {
+            batch.insert_format.is_none() && batch.columns.is_none()
+        }
+        rouse_core::PayloadFormat::ArrowIpc => batch.insert_format.is_none(),
+        rouse_core::PayloadFormat::RawBytes => false,
     }
 }
 
@@ -483,12 +508,16 @@ impl ActiveStream {
                 if let Some(ctx) = stream_span.context() {
                     rouse_telemetry::otel::inject_into_grpc_request(&mut request, &ctx);
                 }
-                let response = client
-                    .stream(request)
+                let response = tokio::time::timeout(config.connect_timeout, client.stream(request))
                     .await
+                    .map_err(|_| EgressError::Transient("gRPC stream open timeout".into()))?
                     .map_err(|e| EgressError::Transient(format!("gRPC stream open: {e}")))?;
                 let mut incoming = response.into_inner();
-                let grant = match incoming.message().await {
+                let first_message =
+                    tokio::time::timeout(config.connect_timeout, incoming.message())
+                        .await
+                        .map_err(|_| EgressError::Transient("gRPC grant timeout".into()))?;
+                let grant = match first_message {
                     Ok(Some(frame)) => match EdgeResponse::try_from(frame) {
                         Ok(EdgeResponse::Credits(grant)) => grant,
                         Ok(_) => {
@@ -530,7 +559,8 @@ impl ActiveStream {
                     .map_err(|_| EgressError::Transient("tcp-meow connect timeout".into()))?
                     .map_err(|e| EgressError::Transient(format!("tcp-meow connect: {e}")))?;
                 let _ = tcp.set_nodelay(true);
-                if config.origin.starts_with("https://") {
+                let (out_tx, mut resp_rx, reader, writer) = if config.origin.starts_with("https://")
+                {
                     let tls_cfg = build_rustls_client_config(config.tls.as_ref())?;
                     let connector = TlsConnector::from(Arc::new(tls_cfg));
                     let server_name = config
@@ -545,37 +575,36 @@ impl ActiveStream {
                             .await
                             .map_err(|_| EgressError::Transient("tcp-meow TLS timeout".into()))?
                             .map_err(|e| EgressError::Transient(format!("tcp-meow TLS: {e}")))?;
-                    let (out_tx, resp_rx, reader, writer) =
-                        spawn_meow_io(tls_stream, config.connect_timeout).await?;
-                    Ok((
-                        Self::Meow {
-                            out_tx,
-                            resp_rx,
-                            _reader: reader,
-                            _writer: writer,
-                        },
-                        CreditGrant {
-                            max_in_flight_batches: caps.max_in_flight_batches.max(1),
-                            max_in_flight_bytes: caps.max_in_flight_bytes.max(1),
-                            sequence: 1,
-                        },
-                    ))
+                    spawn_meow_io(tls_stream, config.connect_timeout).await?
                 } else {
-                    let (out_tx, resp_rx, reader, writer) =
-                        spawn_meow_io(tcp, config.connect_timeout).await?;
-                    Ok((
+                    spawn_meow_io(tcp, config.connect_timeout).await?
+                };
+                // Подтверждение handshake — первый кадр `Grant` от сервера. Без него открытый
+                // TCP-порт не считается живым Meow-транспортом.
+                let first = tokio::time::timeout(config.connect_timeout, resp_rx.recv()).await;
+                match first {
+                    Ok(Some(MeowFrame::Grant(grant))) => Ok((
                         Self::Meow {
                             out_tx,
                             resp_rx,
                             _reader: reader,
                             _writer: writer,
                         },
-                        CreditGrant {
-                            max_in_flight_batches: caps.max_in_flight_batches.max(1),
-                            max_in_flight_bytes: caps.max_in_flight_bytes.max(1),
-                            sequence: 1,
-                        },
-                    ))
+                        grant,
+                    )),
+                    other => {
+                        reader.abort();
+                        writer.abort();
+                        Err(match other {
+                            Ok(Some(_)) => EgressError::Transient(
+                                "tcp-meow handshake: ожидался начальный Grant".into(),
+                            ),
+                            Ok(None) => EgressError::Transient(
+                                "tcp-meow закрыт до выдачи кредитного гранта".into(),
+                            ),
+                            Err(_) => EgressError::Transient("tcp-meow grant timeout".into()),
+                        })
+                    }
                 }
             }
         }
@@ -775,6 +804,7 @@ impl StreamActor {
         let mut pending: VecDeque<PendingBatch> = VecDeque::new();
         let mut consecutive_failures = 0u32;
         let mut fallback_until: Option<Instant> = None;
+        let mut transport_blocked_until: HashMap<EdgeTransport, Instant> = HashMap::new();
 
         loop {
             if self.cancel.is_cancelled() {
@@ -790,61 +820,108 @@ impl StreamActor {
                 consecutive_failures = 0;
             }
 
+            // Фоновый актор не подключается к Edge «вхолостую»: пока нет батчей, ждём команду.
+            while let Ok(item) = self.cmd_rx.try_recv() {
+                pending.push_back(item);
+            }
+            self.drain_http_only_items(&mut pending).await;
+            if pending.is_empty() {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    cmd = self.cmd_rx.recv() => match cmd {
+                        Some(item) => {
+                            pending.push_back(item);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+            }
+
             let caps = match self.discovery.discover(&self.origin).await {
                 Some(caps) => caps,
                 None => {
-                    consecutive_failures += 1;
-                    if let Some(until) = self.maybe_enter_fallback(&mut consecutive_failures) {
-                        fallback_until = Some(until);
-                        continue;
+                    // «Не Edge» или discovery не отвечает: никаких попыток Meow/gRPC до конца negative TTL.
+                    if self.fallback.is_some() {
+                        let wait = self.config.negative_ttl.max(Duration::from_millis(20));
+                        self.drain_fallback(&mut pending, wait).await;
+                    } else {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        self.backoff(consecutive_failures).await;
                     }
-                    self.backoff(consecutive_failures).await;
-                    continue;
-                }
-            };
-            let transport = match choose_transport(self.config.transport, &caps) {
-                Ok(t) => t,
-                Err(err) => {
-                    self.fail_all(&mut pending, err).await;
-                    consecutive_failures += 1;
-                    self.backoff(consecutive_failures).await;
                     continue;
                 }
             };
 
-            let connected = ActiveStream::connect(&self.config, transport, &caps).await;
-            let (mut stream, grant) = match connected {
-                Ok(ok) => {
-                    consecutive_failures = 0;
-                    ok
-                }
-                Err(err) => {
-                    debug!(error = %err, "не удалось подключиться к Rouse Edge");
-                    consecutive_failures += 1;
-                    if let Some(until) = self.maybe_enter_fallback(&mut consecutive_failures) {
-                        fallback_until = Some(until);
-                        continue;
+            let candidates = candidate_transports(
+                self.config.transport,
+                &caps,
+                &transport_blocked_until,
+                Instant::now(),
+            );
+            let mut connected = None;
+            for transport in candidates {
+                match ActiveStream::connect(&self.config, transport, &caps).await {
+                    Ok((stream, grant)) => {
+                        connected = Some((transport, stream, grant));
+                        break;
                     }
-                    self.backoff(consecutive_failures).await;
-                    continue;
+                    Err(err) => {
+                        debug!(?transport, error = %err, "не удалось подключиться к Rouse Edge, следующая ступень лестницы");
+                        if self.fallback.is_some()
+                            || self.config.transport == EdgeTransportPreference::Auto
+                        {
+                            transport_blocked_until.insert(
+                                transport,
+                                Instant::now()
+                                    + self
+                                        .config
+                                        .transport_cooldown
+                                        .max(Duration::from_millis(10)),
+                            );
+                        }
+                    }
                 }
-            };
-            info!(?transport, "установлено постоянное соединение с Rouse Edge");
-
-            let SessionExit::Disconnected(disconnect_err) =
-                self.run_session(&mut stream, grant, &mut pending).await
-            else {
-                return;
-            };
-
-            self.discovery.invalidate(&self.origin).await;
-            consecutive_failures += 1;
-            warn!(error = %disconnect_err, count = pending.len(), "соединение с Edge разорвано, батчи поставлены на повтор");
-            if let Some(until) = self.maybe_enter_fallback(&mut consecutive_failures) {
-                fallback_until = Some(until);
-                continue;
             }
-            self.backoff(consecutive_failures).await;
+
+            if let Some((transport, mut stream, grant)) = connected {
+                info!(?transport, "установлено постоянное соединение с Rouse Edge");
+                consecutive_failures = 0;
+                match self.run_session(&mut stream, grant, &mut pending).await {
+                    SessionExit::Shutdown => break,
+                    SessionExit::Disconnected(disconnect_err) => {
+                        warn!(?transport, error = %disconnect_err, count = pending.len(), "соединение с Edge разорвано, неподтверждённые батчи поставлены на повтор");
+                        if self.config.transport == EdgeTransportPreference::Auto {
+                            // В `auto` разрыв Meow переводит очередь на gRPC (не на параллельную
+                            // живую сессию, а после закрытия старой), не штурмуя мёртвый Meow.
+                            transport_blocked_until.insert(
+                                transport,
+                                Instant::now()
+                                    + self
+                                        .config
+                                        .transport_cooldown
+                                        .max(Duration::from_millis(10)),
+                            );
+                        } else {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if let Some(until) =
+                                self.maybe_enter_fallback(&mut consecutive_failures)
+                            {
+                                fallback_until = Some(until);
+                                continue;
+                            }
+                            self.backoff(consecutive_failures).await;
+                        }
+                    }
+                }
+            } else if self.fallback.is_some() {
+                // Нужный транспорт не заявлен в capabilities или все ступени в cooldown: сразу HTTP.
+                let wait = cooldown_wait(&transport_blocked_until, self.config.fallback_cooldown);
+                self.drain_fallback(&mut pending, wait).await;
+            } else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                self.backoff(consecutive_failures).await;
+            }
         }
 
         self.fail_all(&mut pending, EgressError::Cancelled).await;
@@ -864,7 +941,7 @@ impl StreamActor {
         let mut in_flight_bytes = 0u64;
         let mut next_seq = 1u64;
 
-        let disconnect_err = loop {
+        let disconnect_err = 'session: loop {
             if self.cancel.is_cancelled() {
                 for (_, item) in in_flight {
                     item.attempt_span.set_error("cancelled");
@@ -874,6 +951,12 @@ impl StreamActor {
             }
             // Отправляем столько батчей из очереди, сколько позволяют прикладные кредиты.
             while let Some(front) = pending.front() {
+                if !stream_supports_batch(&front.batch) {
+                    if let Some(item) = pending.pop_front() {
+                        self.send_item_direct(item).await;
+                    }
+                    continue;
+                }
                 let size = front.batch.payload.len() as u64;
                 if (in_flight.len() as u32) >= grant.max_in_flight_batches
                     || in_flight_bytes.saturating_add(size) > grant.max_in_flight_bytes
@@ -890,10 +973,10 @@ impl StreamActor {
                 let sent = attempt_span
                     .instrument(stream.send(seq, &item.batch, trace_context.as_ref()))
                     .await;
-                if sent.is_err() {
+                if let Err(err) = sent {
                     attempt_span.set_error("transport");
                     pending.push_front(item.into_retry());
-                    break;
+                    break 'session err;
                 }
                 in_flight_bytes += size;
                 in_flight.insert(
@@ -1052,7 +1135,7 @@ impl StreamActor {
                 }
                 continue;
             };
-            let mut direct_batch = item.batch.clone();
+            let mut direct_batch = item.batch;
             direct_batch.target = EgressTarget::DirectHttp;
             // Fallback получает исходный несжатый payload: `ClickHouseHttpEgress` сожмёт его один раз.
             direct_batch.payload = item.raw_payload;
@@ -1067,6 +1150,39 @@ impl StreamActor {
         }
     }
 
+    async fn send_item_direct(&self, item: PendingBatch) {
+        let Some(direct) = &self.fallback else {
+            let _ = item.reply.send(Err(EgressError::Config(
+                "формат батча не поддерживается стрим-кадром Edge, а HTTP fallback не настроен"
+                    .into(),
+            )));
+            return;
+        };
+        let mut direct_batch = item.batch;
+        direct_batch.target = EgressTarget::DirectHttp;
+        direct_batch.payload = item.raw_payload;
+        let result = direct.send(direct_batch).await;
+        let _ = item.reply.send(result);
+    }
+
+    async fn drain_http_only_items(&self, pending: &mut VecDeque<PendingBatch>) {
+        if pending
+            .iter()
+            .all(|item| stream_supports_batch(&item.batch))
+        {
+            return;
+        }
+        let mut kept = VecDeque::with_capacity(pending.len());
+        while let Some(item) = pending.pop_front() {
+            if stream_supports_batch(&item.batch) {
+                kept.push_back(item);
+            } else {
+                self.send_item_direct(item).await;
+            }
+        }
+        *pending = kept;
+    }
+
     async fn fail_all(&self, pending: &mut VecDeque<PendingBatch>, err: EgressError) {
         while let Some(item) = pending.pop_front() {
             let _ = item.reply.send(Err(match &err {
@@ -1079,32 +1195,54 @@ impl StreamActor {
     }
 }
 
-fn choose_transport(
+fn candidate_transports(
     pref: EdgeTransportPreference,
     caps: &EdgeCapabilitiesInfo,
-) -> Result<EdgeTransport, EgressError> {
+    blocked_until: &HashMap<EdgeTransport, Instant>,
+    now: Instant,
+) -> Vec<EdgeTransport> {
     let has = |name: &str| caps.transports.iter().any(|t| t == name);
+    let ready = |t: EdgeTransport| blocked_until.get(&t).is_none_or(|until| *until <= now);
     match pref {
-        EdgeTransportPreference::GrpcHttp2 if has("grpc-http2") => Ok(EdgeTransport::GrpcHttp2),
-        EdgeTransportPreference::TcpMeow if has("tcp-meow") => Ok(EdgeTransport::TcpMeow),
         EdgeTransportPreference::Auto => {
-            if has("tcp-meow") {
-                Ok(EdgeTransport::TcpMeow)
-            } else if has("grpc-http2") {
-                Ok(EdgeTransport::GrpcHttp2)
+            let mut out = Vec::with_capacity(2);
+            if has("tcp-meow") && ready(EdgeTransport::TcpMeow) {
+                out.push(EdgeTransport::TcpMeow);
+            }
+            if has("grpc-http2") && ready(EdgeTransport::GrpcHttp2) {
+                out.push(EdgeTransport::GrpcHttp2);
+            }
+            out
+        }
+        EdgeTransportPreference::GrpcHttp2 => {
+            if has("grpc-http2") && ready(EdgeTransport::GrpcHttp2) {
+                vec![EdgeTransport::GrpcHttp2]
             } else {
-                Err(EgressError::Config(
-                    "Edge не поддерживает ни grpc-http2, ни tcp-meow".into(),
-                ))
+                Vec::new()
             }
         }
-        EdgeTransportPreference::GrpcHttp2 => Err(EgressError::Config(
-            "Edge не поддерживает grpc-http2".into(),
-        )),
         EdgeTransportPreference::TcpMeow => {
-            Err(EgressError::Config("Edge не поддерживает tcp-meow".into()))
+            if has("tcp-meow") && ready(EdgeTransport::TcpMeow) {
+                vec![EdgeTransport::TcpMeow]
+            } else {
+                Vec::new()
+            }
         }
     }
+}
+
+fn cooldown_wait(
+    blocked_until: &HashMap<EdgeTransport, Instant>,
+    default_wait: Duration,
+) -> Duration {
+    let now = Instant::now();
+    blocked_until
+        .values()
+        .filter(|until| **until > now)
+        .map(|until| until.saturating_duration_since(now))
+        .min()
+        .unwrap_or_else(|| default_wait.max(Duration::from_millis(20)))
+        .max(Duration::from_millis(10))
 }
 
 fn resolve_meow_addr(
@@ -1257,20 +1395,65 @@ mod tests {
             max_in_flight_bytes: 4096,
             features: HashMap::new(),
         };
+        let blocked = HashMap::new();
+        let now = Instant::now();
+        let pick = |pref, caps: &EdgeCapabilitiesInfo| {
+            candidate_transports(pref, caps, &blocked, now)
+                .first()
+                .copied()
+        };
         assert_eq!(
-            choose_transport(EdgeTransportPreference::Auto, &caps).unwrap(),
-            EdgeTransport::TcpMeow
+            pick(EdgeTransportPreference::Auto, &caps),
+            Some(EdgeTransport::TcpMeow)
         );
         assert_eq!(
-            choose_transport(EdgeTransportPreference::GrpcHttp2, &caps).unwrap(),
-            EdgeTransport::GrpcHttp2
+            pick(EdgeTransportPreference::GrpcHttp2, &caps),
+            Some(EdgeTransport::GrpcHttp2)
         );
         caps.transports.retain(|t| t != "tcp-meow");
         assert_eq!(
-            choose_transport(EdgeTransportPreference::Auto, &caps).unwrap(),
-            EdgeTransport::GrpcHttp2
+            pick(EdgeTransportPreference::Auto, &caps),
+            Some(EdgeTransport::GrpcHttp2)
         );
-        assert!(choose_transport(EdgeTransportPreference::TcpMeow, &caps).is_err());
+        // Явный `meow` при отсутствии транспорта в caps даёт пустой список кандидатов → HTTP fallback,
+        // а НЕ попытку gRPC.
+        assert_eq!(pick(EdgeTransportPreference::TcpMeow, &caps), None);
+        caps.transports = vec!["tcp-meow".into()];
+        assert_eq!(pick(EdgeTransportPreference::GrpcHttp2, &caps), None);
+
+        let mut blocked_meow =
+            HashMap::from([(EdgeTransport::TcpMeow, now + Duration::from_secs(5))]);
+        assert_eq!(
+            candidate_transports(EdgeTransportPreference::Auto, &caps, &blocked_meow, now),
+            Vec::<EdgeTransport>::new()
+        );
+        blocked_meow.insert(EdgeTransport::TcpMeow, now - Duration::from_millis(1));
+        assert_eq!(
+            candidate_transports(EdgeTransportPreference::Auto, &caps, &blocked_meow, now),
+            vec![EdgeTransport::TcpMeow]
+        );
+    }
+
+    #[test]
+    fn transport_preference_serde_aliases_keep_legacy_names() {
+        for (raw, expected) in [
+            ("\"auto\"", EdgeTransportPreference::Auto),
+            ("\"grpc\"", EdgeTransportPreference::GrpcHttp2),
+            ("\"grpc-http2\"", EdgeTransportPreference::GrpcHttp2),
+            ("\"meow\"", EdgeTransportPreference::TcpMeow),
+            ("\"tcp-meow\"", EdgeTransportPreference::TcpMeow),
+        ] {
+            let parsed: EdgeTransportPreference = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        assert_eq!(
+            serde_json::to_string(&EdgeTransportPreference::GrpcHttp2).unwrap(),
+            "\"grpc-http2\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EdgeTransportPreference::TcpMeow).unwrap(),
+            "\"tcp-meow\""
+        );
     }
 
     #[test]
@@ -1585,5 +1768,301 @@ mod tests {
             attr(attempt0, "error.type"),
             Some(&Value::from("transport"))
         );
+    }
+
+    fn retry_test_meta(format: rouse_core::PayloadFormat) -> rouse_core::BatchMetadata {
+        use rouse_core::{
+            BatchMetadata, BundleHash, Compression, Generation, RouteTarget, SchemaId,
+        };
+        BatchMetadata {
+            batch_id: BatchId::new(),
+            bundle_hash: BundleHash::ZERO,
+            schema_id: SchemaId(1),
+            schema_generation: Generation::INITIAL,
+            route_generation: Generation::INITIAL,
+            stream: "db.events".into(),
+            target: RouteTarget::DefaultPool,
+            format,
+            compression: Compression::Zstd { level: 3 },
+            row_count: 2,
+            uncompressed_bytes: 64,
+            created_at_unix_ms: 7,
+            pinned_route: None,
+        }
+    }
+
+    #[test]
+    fn into_retry_preserves_builder_fields_compression_and_trace() {
+        use crate::egress::InsertFormat;
+        use rouse_core::PayloadFormat;
+
+        let parent = TraceContext::from_w3c(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .unwrap();
+        let cols: std::sync::Arc<[String]> = vec!["id".to_owned(), "v".to_owned()].into();
+        let batch = EgressBatch::new(
+            retry_test_meta(PayloadFormat::RowBinary),
+            Bytes::from_static(b"compressed"),
+            0,
+            EgressTarget::RouseEdge,
+        )
+        .with_columns(std::sync::Arc::clone(&cols))
+        .with_insert_format(InsertFormat::RowBinary)
+        .with_pinned_insert_block()
+        .with_trace(Some(parent.clone()), Some("pool-a".to_owned()));
+        let dedup = batch.dedup_token.clone();
+        let query_id = batch.query_id.clone();
+        let batch_id = batch.metadata.batch_id;
+        let pool_before = batch.trace_pool().map(str::to_owned);
+        let (reply, _rx) = oneshot::channel();
+        let item = PendingBatch {
+            batch,
+            raw_payload: Bytes::from_static(b"raw-uncompressed"),
+            reply,
+        }
+        .into_retry();
+
+        assert_eq!(item.batch.attempt, 1);
+        assert_ne!(item.batch.query_id, query_id);
+        assert_eq!(item.batch.dedup_token, dedup);
+        assert_eq!(item.batch.metadata.batch_id, batch_id);
+        assert_eq!(item.batch.columns.as_deref(), Some(&*cols));
+        assert_eq!(item.batch.insert_format, Some(InsertFormat::RowBinary));
+        assert!(item.batch.pin_single_insert_block);
+        assert_eq!(item.batch.target, EgressTarget::RouseEdge);
+        assert_eq!(item.batch.payload, Bytes::from_static(b"compressed"));
+        assert_eq!(item.raw_payload, Bytes::from_static(b"raw-uncompressed"));
+        assert_eq!(item.batch.trace_pool(), pool_before.as_deref());
+        if cfg!(feature = "otel") {
+            assert_eq!(item.batch.trace_context(), Some(&parent));
+        }
+    }
+
+    #[test]
+    fn stream_guard_allows_only_native_or_full_raw_formats() {
+        use crate::egress::InsertFormat;
+        use rouse_core::PayloadFormat;
+
+        let cols: std::sync::Arc<[String]> = vec!["id".to_owned()].into();
+        let make = |fmt: PayloadFormat| {
+            EgressBatch::new(
+                retry_test_meta(fmt),
+                Bytes::from_static(b"x"),
+                0,
+                EgressTarget::RouseEdge,
+            )
+        };
+        assert!(stream_supports_batch(&make(PayloadFormat::Native)));
+        assert!(stream_supports_batch(
+            &make(PayloadFormat::Native).with_columns(std::sync::Arc::clone(&cols))
+        ));
+        assert!(stream_supports_batch(&make(PayloadFormat::RowBinary)));
+        assert!(stream_supports_batch(&make(PayloadFormat::JsonEachRow)));
+        assert!(!stream_supports_batch(
+            &make(PayloadFormat::RowBinary).with_columns(std::sync::Arc::clone(&cols))
+        ));
+        assert!(!stream_supports_batch(
+            &make(PayloadFormat::JsonEachRow).with_columns(std::sync::Arc::clone(&cols))
+        ));
+        assert!(!stream_supports_batch(&make(PayloadFormat::RawBytes)));
+        assert!(!stream_supports_batch(
+            &make(PayloadFormat::Native).with_insert_format(InsertFormat::Values)
+        ));
+        assert!(stream_supports_batch(&make(PayloadFormat::ArrowIpc)));
+    }
+
+    #[tokio::test]
+    async fn retried_items_via_http_fallback_keep_sql_columns_format_dedup_and_pin() {
+        use crate::egress::InsertFormat;
+        use rouse_core::PayloadFormat;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+            let mut buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return String::new();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let mut remaining = content_len.saturating_sub(buf.len() - header_end);
+            while remaining > 0 {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                remaining -= n;
+            }
+            head.lines().next().unwrap_or_default().to_owned()
+        }
+
+        fn decode_component(raw: &str) -> String {
+            let bytes = raw.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && let Ok(hex) = u8::from_str_radix(&raw[i + 1..i + 3], 16)
+                {
+                    out.push(hex);
+                    i += 3;
+                    continue;
+                }
+                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let queries_srv = Arc::clone(&queries);
+        let server =
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let queries = Arc::clone(&queries_srv);
+                    tokio::spawn(async move {
+                        let line = read_http_request(&mut stream).await;
+                        let query =
+                            line.split_whitespace()
+                                .nth(1)
+                                .and_then(|target| {
+                                    target.split('?').nth(1)?.split('&').find_map(|kv| {
+                                        kv.strip_prefix("query=").map(decode_component)
+                                    })
+                                })
+                                .unwrap_or_default();
+                        queries.lock().unwrap().push(query);
+                        let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOk",
+                        )
+                        .await;
+                    });
+                }
+            });
+
+        let config = EdgeEgressConfig::new("http://127.0.0.1:1");
+        let mut http_cfg = ClickHouseHttpConfig::new(format!("http://{addr}"), "default", "");
+        http_cfg.connect_timeout = Duration::from_secs(2);
+        let discovery = Arc::new(EdgeDiscovery::new(
+            config.discovery_timeout,
+            config.positive_ttl,
+            config.negative_ttl,
+        ));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        drop(cmd_tx);
+        let mut actor = StreamActor {
+            config,
+            origin: "http://127.0.0.1:1".into(),
+            discovery,
+            fallback: Some(ClickHouseHttpEgress::new(http_cfg).unwrap()),
+            cmd_rx,
+            cancel: CancellationToken::new(),
+        };
+
+        let cases = [
+            (
+                PayloadFormat::RawBytes,
+                InsertFormat::Values,
+                b"(1,'a'),(2,'b')".as_slice(),
+                "Values",
+            ),
+            (
+                PayloadFormat::RowBinary,
+                InsertFormat::RowBinary,
+                b"\x01\x00\x00\x00".as_slice(),
+                "RowBinary",
+            ),
+            (
+                PayloadFormat::JsonEachRow,
+                InsertFormat::JsonEachRow,
+                b"{\"id\":1}\n".as_slice(),
+                "JSONEachRow",
+            ),
+        ];
+        let mut pending = VecDeque::new();
+        let mut receivers = Vec::new();
+        let mut expected = Vec::new();
+        let cols: std::sync::Arc<[String]> = vec!["id".to_owned(), "v".to_owned()].into();
+        for (fmt, insert_fmt, payload, sql_fmt) in cases {
+            let batch = EgressBatch::new(
+                retry_test_meta(fmt),
+                Bytes::from(payload.to_vec()),
+                0,
+                EgressTarget::RouseEdge,
+            )
+            .with_columns(std::sync::Arc::clone(&cols))
+            .with_insert_format(insert_fmt)
+            .with_pinned_insert_block();
+            let token = batch.dedup_token.clone();
+            let (tx, rx) = oneshot::channel();
+            let raw = batch.payload.clone();
+            pending.push_back(
+                PendingBatch {
+                    batch,
+                    raw_payload: raw,
+                    reply: tx,
+                }
+                .into_retry(),
+            );
+            receivers.push(rx);
+            expected.push((token, sql_fmt.to_owned()));
+        }
+
+        actor
+            .drain_fallback(&mut pending, Duration::from_millis(150))
+            .await;
+        assert!(pending.is_empty(), "все батчи должны уйти в HTTP fallback");
+        for rx in receivers {
+            let ack = rx
+                .await
+                .expect("sender жив")
+                .expect("HTTP доставка успешна");
+            assert_eq!(ack.status, AckStatus::Delivered);
+        }
+        server.abort();
+
+        let recorded = queries.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "SQL: {recorded:?}");
+        for ((token, sql_fmt), sql) in expected.iter().zip(recorded.iter()) {
+            assert!(
+                sql.contains("(`id`,`v`)"),
+                "в SQL должен быть список колонок: {sql}"
+            );
+            assert!(
+                sql.contains(&format!("FORMAT {sql_fmt}")),
+                "ожидался FORMAT {sql_fmt}: {sql}"
+            );
+            assert!(
+                sql.contains(&format!("insert_deduplication_token = '{token}'")),
+                "потерян dedup token: {sql}"
+            );
+            assert!(
+                sql.contains("min_insert_block_size_rows = 1000000000"),
+                "потерян пин блока: {sql}"
+            );
+        }
     }
 }

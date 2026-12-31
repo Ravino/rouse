@@ -470,16 +470,87 @@ async fn wait_any_delivery(tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> anyh
 
 #[cfg(feature = "clickhouse")]
 fn clickhouse_router_config() -> RouterConfig {
-    let mut cfg = RouterConfig::default();
-    if let rouse_agent::ReplicaClientConfig::DirectHttp(ch) = &mut cfg.replica_client {
-        if let Ok(user) = std::env::var("ROUSE_CLICKHOUSE_USER") {
-            ch.username = user;
-        }
-        if let Ok(password) = std::env::var("ROUSE_CLICKHOUSE_PASSWORD") {
-            ch.password = password;
-        }
+    clickhouse_router_config_from(
+        std::env::var("ROUSE_CLICKHOUSE_TRANSPORT").ok().as_deref(),
+        std::env::var("ROUSE_EDGE_TRANSPORT").ok().as_deref(),
+        std::env::var("ROUSE_CLICKHOUSE_USER").ok(),
+        std::env::var("ROUSE_CLICKHOUSE_PASSWORD").ok(),
+    )
+}
+
+#[cfg(feature = "clickhouse")]
+fn clickhouse_router_config_from(
+    client_mode: Option<&str>,
+    edge_transport: Option<&str>,
+    user: Option<String>,
+    password: Option<String>,
+) -> RouterConfig {
+    use rouse_agent::edge::{EdgeEgressConfig, EdgeTransportPreference};
+    use rouse_agent::{ClickHouseHttpConfig, ReplicaClientConfig};
+
+    let mut ch = ClickHouseHttpConfig::new("http://127.0.0.1:8123", "default", "");
+    if let Some(user) = user {
+        ch.username = user;
     }
-    cfg
+    if let Some(password) = password {
+        ch.password = password;
+    }
+
+    let use_auto_edge = match client_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(v)
+            if v.eq_ignore_ascii_case("auto_edge")
+                || v.eq_ignore_ascii_case("auto-edge")
+                || v.eq_ignore_ascii_case("auto") =>
+        {
+            true
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("http")
+                || v.eq_ignore_ascii_case("direct_http")
+                || v.eq_ignore_ascii_case("direct-http") =>
+        {
+            false
+        }
+        Some(other) => {
+            warn!(
+                value = other,
+                "неизвестный ROUSE_CLICKHOUSE_TRANSPORT, используется auto_edge"
+            );
+            true
+        }
+    };
+    if !use_auto_edge {
+        return RouterConfig {
+            replica_client: ReplicaClientConfig::DirectHttp(ch),
+            ..RouterConfig::default()
+        };
+    }
+
+    let transport = match edge_transport.map(str::trim).filter(|s| !s.is_empty()) {
+        None => EdgeTransportPreference::Auto,
+        Some(raw) => match serde_json::from_value::<EdgeTransportPreference>(
+            serde_json::Value::String(raw.to_owned()),
+        ) {
+            Ok(pref) => pref,
+            Err(_) => {
+                warn!(
+                    value = raw,
+                    "неизвестный ROUSE_EDGE_TRANSPORT, используется auto"
+                );
+                EdgeTransportPreference::Auto
+            }
+        },
+    };
+    let mut edge_cfg = EdgeEgressConfig::new(ch.url.clone());
+    edge_cfg.transport = transport;
+    // `build_default_factory` подставит `replica.endpoint` и в `origin`, и в `fallback.url`,
+    // сохраняя логин/пароль ClickHouse из `fallback`.
+    edge_cfg.fallback = Some(ch);
+    RouterConfig {
+        replica_client: ReplicaClientConfig::AutoEdge(Box::new(edge_cfg)),
+        ..RouterConfig::default()
+    }
 }
 
 #[cfg(all(feature = "kafka", feature = "arrow", feature = "schemas"))]
@@ -1010,6 +1081,41 @@ mod tests {
     use super::*;
     #[cfg(feature = "clickhouse")]
     use rouse_store::Outbox;
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn clickhouse_router_config_selects_auto_edge_or_direct_http() {
+        use rouse_agent::EdgeTransportPreference;
+        use rouse_agent::ReplicaClientConfig;
+
+        let default_cfg =
+            clickhouse_router_config_from(None, None, Some("u".into()), Some("p".into()));
+        let ReplicaClientConfig::AutoEdge(edge) = default_cfg.replica_client else {
+            panic!("по умолчанию ожидался AutoEdge");
+        };
+        assert_eq!(edge.transport, EdgeTransportPreference::Auto);
+        let fb = edge.fallback.as_ref().expect("fallback HTTP");
+        assert_eq!(fb.username, "u");
+        assert_eq!(fb.password, "p");
+
+        let direct = clickhouse_router_config_from(Some("http"), None, None, None);
+        assert!(matches!(
+            direct.replica_client,
+            ReplicaClientConfig::DirectHttp(_)
+        ));
+
+        for (raw, expected) in [
+            ("auto", EdgeTransportPreference::Auto),
+            ("grpc", EdgeTransportPreference::GrpcHttp2),
+            ("meow", EdgeTransportPreference::TcpMeow),
+        ] {
+            let cfg = clickhouse_router_config_from(Some("auto_edge"), Some(raw), None, None);
+            let ReplicaClientConfig::AutoEdge(edge) = cfg.replica_client else {
+                panic!("ожидался AutoEdge для {raw}");
+            };
+            assert_eq!(edge.transport, expected);
+        }
+    }
 
     #[cfg(feature = "clickhouse")]
     #[tokio::test]
