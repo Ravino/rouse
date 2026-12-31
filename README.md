@@ -588,14 +588,18 @@ Rouse склеивает кадры **после** записи в очеред�
   в Arrow; группа из одного кадра сохраняет исходные байты и `batch_id`/`dedup_token`.
 - **Поддерживаемые сканером типы** (ширины и layout подтверждены побайтовыми golden-блоками ClickHouse 26.12):
   `Int8/16/32/64/128/256`, `UInt8/16/32/64/128/256`, `Bool`, `Float32/64`, `BFloat16`, `Decimal(P,S)` (P ≤ 76) и
-  `Decimal32/64/128/256`, `Date`, `DateTime` (4 байта, также `DateTime('TZ')`), `DateTime64` (8 байт), `UUID`,
-  `IPv4`, `Enum8`, `Enum16`, `FixedString(N)`, `String`, `Nothing`, `Nullable(T)`, `Array(T)` — где `T` из этого
+  `Decimal32/64/128/256`, `Date`, `Date32` (4 байта), `DateTime` (4 байта, также `DateTime('TZ')`), `DateTime64`
+  (8 байт), `Time` (4 байта), `Time64` (8 байт), `UUID`, `IPv4`, `IPv6` (16 байт), `Enum8`, `Enum16`, `FixedString(N)`,
+  `String`, `Nothing`, `Nullable(T)`, `Array(T)` — где `T` из этого
   же набора. Всё остальное (`LowCardinality`, `Tuple`, `Map`, `Nested`, `Variant`, `Float16`, неизвестные типы)
   — `unsupported_type` и отбрасывается post-WAL до ClickHouse.
 - **Метрики и логи.** `rouse_delivery_native_dropped_total{reason="truncated"|"bad_varint"|"trailing_bytes"|"unsupported_type"}`
   (только этот один лейбл, все 4 значения всегда экспортируются; инкремент после успешного снятия из Outbox, на
   каждый отброшенный пакет) и `rouse_delivery_native_accepted_total` без лейблов (кадры, прошедшие фильтр в
-  склейку или `Direct`). Структурный `warn!` с `batch_id`, `stream`, `reason`, `offset`, `payload_bytes` (без
+  склейку или `Direct`). `dropped_total` инкрементируется строго после подтверждённого снятия кадра из очереди
+  (`mark_delivered_many` Ok), поэтому повторные перечитывания/ретраи сканирования его не задваивают; а
+  `accepted_total` при перечитывании из Outbox после рестарта или отката курсора может учесть один и тот же кадр
+  повторно (счётчик попыток фильтрации, а не уникальных батчей). Структурный `warn!` с `batch_id`, `stream`, `reason`, `offset`, `payload_bytes` (без
   сырых байтов) ограничен 1 строкой в секунду на `reason` на процесс. Примеры PromQL-алертов:
   всплеск `sum by (reason) (rate(rouse_delivery_native_dropped_total[5m])) > 0.5` и доля потерь
   `sum(rate(rouse_delivery_native_dropped_total[5m])) / (sum(rate(rouse_delivery_native_dropped_total[5m])) + sum(rate(rouse_delivery_native_accepted_total[5m]))) > 0.01`.

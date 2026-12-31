@@ -335,9 +335,9 @@ fn parse_layout(type_str: &str, depth: usize) -> Result<Layout, ()> {
     let fixed_no_args = match ident {
         "Int8" | "UInt8" | "Bool" | "Boolean" => Some(1),
         "Int16" | "UInt16" | "BFloat16" | "Date" => Some(2),
-        "Int32" | "UInt32" | "Float32" | "IPv4" => Some(4),
+        "Int32" | "UInt32" | "Float32" | "IPv4" | "Date32" | "Time" => Some(4),
         "Int64" | "UInt64" | "Float64" => Some(8),
-        "Int128" | "UInt128" | "UUID" => Some(16),
+        "Int128" | "UInt128" | "UUID" | "IPv6" => Some(16),
         "Int256" | "UInt256" => Some(32),
         "Nothing" => Some(0),
         _ => None,
@@ -362,6 +362,7 @@ fn parse_layout(type_str: &str, depth: usize) -> Result<Layout, ()> {
         {
             Ok(Layout::Fixed(8))
         }
+        "Time64" if a.len() == 1 && parse_u32(a[0]).is_some_and(|p| p <= 9) => Ok(Layout::Fixed(8)),
         "Decimal" if a.len() == 2 => {
             let p = parse_u32(a[0]).ok_or(())?;
             let s = parse_u32(a[1]).ok_or(())?;

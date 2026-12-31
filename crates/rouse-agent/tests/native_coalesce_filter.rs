@@ -1382,3 +1382,116 @@ async fn live_clickhouse_5000_pushes_and_code_252_split() {
         Err(err) => panic!("live ClickHouse test failed (БД {db} удалена): {err}"),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Тест: Date32 + IPv6 идут в склейку без drop/unsupported_type (ревью Блока 5)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn date32_and_ipv6_packets_coalesce_without_drop() {
+    fn build_packet(rows: &[(i32, [u8; 16])], date_first: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_varint(&mut out, 2);
+        put_varint(&mut out, rows.len() as u64);
+        let push_d = |out: &mut Vec<u8>| {
+            push_col_hdr(out, "d", "Date32");
+            for (d, _) in rows {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+        };
+        let push_ip = |out: &mut Vec<u8>| {
+            push_col_hdr(out, "ip", "IPv6");
+            for (_, ip) in rows {
+                out.extend_from_slice(ip);
+            }
+        };
+        if date_first {
+            push_d(&mut out);
+            push_ip(&mut out);
+        } else {
+            push_ip(&mut out);
+            push_d(&mut out);
+        }
+        out
+    }
+
+    let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
+    let mut expected: Vec<(i32, [u8; 16])> = Vec::new();
+    for i in 0..6i32 {
+        let d = -20_000 + i * 777;
+        let mut ip = [0u8; 16];
+        ip[0..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        ip[15] = (i + 1) as u8;
+        expected.push((d, ip));
+        let pkt = build_packet(&[(d, ip)], i % 2 == 0);
+        outbox
+            .append(make_new_entry("db.d32t", PayloadFormat::Native, pkt))
+            .await
+            .unwrap();
+    }
+
+    let mock = MockChHttp::start(None).await;
+    let telemetry = Telemetry::new();
+    let cancel = CancellationToken::new();
+    let loop_ = DeliveryLoop::new(
+        outbox.clone(),
+        ch_http_egress(&mock.url),
+        delivery_cfg_no_compression(),
+        cancel.clone(),
+    )
+    .unwrap()
+    .with_coalesce(batching_cfg(60))
+    .with_telemetry(telemetry.clone());
+    let handle = tokio::spawn(loop_.run());
+    assert!(wait_pending_zero(&*outbox, Duration::from_secs(5)).await);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    cancel.cancel();
+    handle.await.unwrap();
+
+    let prom = telemetry.render_prometheus();
+    for reason in rouse_codec::native_scan::NativeRejectReason::ALL {
+        assert_eq!(
+            metric_value(
+                &prom,
+                "rouse_delivery_native_dropped_total",
+                Some(("reason", reason.as_str()))
+            ),
+            0,
+            "Date32/IPv6 не должны отбрасываться ({reason:?})"
+        );
+    }
+    assert_eq!(
+        metric_value(&prom, "rouse_delivery_native_accepted_total", None),
+        6
+    );
+    assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+    let reqs = mock.snapshot();
+    assert!(
+        !reqs.is_empty() && reqs.len() < 6,
+        "пакеты должны склеиться: {} INSERT",
+        reqs.len()
+    );
+    let mut got: Vec<(i32, [u8; 16])> = Vec::new();
+    for (sql, body) in &reqs {
+        assert!(sql.contains("FORMAT Native"));
+        assert!(!sql.split("SETTINGS").next().unwrap_or("").contains('('));
+        let scan = scan_native(body).unwrap();
+        assert_eq!(scan.blocks.len(), 1);
+        let cols = &scan.blocks[0].columns;
+        assert_eq!(&body[cols[0].ch_type.clone()], b"Date32");
+        assert_eq!(&body[cols[1].ch_type.clone()], b"IPv6");
+        let ds: Vec<i32> = body[cols[0].data_range()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let ips: Vec<[u8; 16]> = body[cols[1].data_range()].as_chunks::<16>().0.to_vec();
+        assert_eq!(cols[1].data_range().end, body.len());
+        got.extend(ds.into_iter().zip(ips));
+    }
+    got.sort_by_key(|r| r.0);
+    expected.sort_by_key(|r| r.0);
+    assert_eq!(got, expected);
+}

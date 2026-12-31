@@ -627,3 +627,94 @@ fn fuzz_prefixes_and_mutations_never_panic_or_oom() {
     eprintln!("fuzz 20k mutations elapsed: {elapsed:?}, ok={ok_count}");
     assert!(elapsed.as_secs() < 10, "fuzz too slow: {elapsed:?}");
 }
+
+#[test]
+fn date32_ipv6_extra_golden_widths_and_byte_equal_assembly() {
+    assert!(DATE32_IPV6_6_ROWS_SQL.contains("FORMAT Native"));
+    for (label, rows, hex) in EXTRA_WIDTH_GOLDEN {
+        let bytes = hex_to_bytes(hex);
+        let scan = scan_native(&bytes).unwrap_or_else(|e| panic!("{label} scan failed: {e:?}"));
+        assert_eq!(scan.blocks.len(), 1, "{label}");
+        assert_eq!(scan.total_rows, *rows, "{label}");
+        assert_eq!(scan.disposition, NativeDisposition::Coalesce, "{label}");
+        assert_eq!(
+            scan.blocks[0].columns[0].data_range().end,
+            bytes.len(),
+            "{label}: data slice end != EOF"
+        );
+    }
+
+    // Полный мультиблочный эталон с Date32 (включая отрицательные дни до 1970), IPv6 и Nullable(Date32).
+    let big = hex_to_bytes(DATE32_IPV6_6_ROWS_HEX);
+    let big_scan = scan_native(&big).unwrap();
+    assert_eq!(big_scan.blocks.len(), 1);
+    assert_eq!(big_scan.total_rows, 6);
+    assert_eq!(big_scan.disposition, NativeDisposition::Coalesce);
+    let cols = &big_scan.blocks[0].columns;
+    let names: Vec<&[u8]> = cols.iter().map(|c| &big[c.name.clone()]).collect();
+    assert_eq!(
+        names,
+        vec![b"d32".as_slice(), b"ip6".as_slice(), b"nd32".as_slice()]
+    );
+    assert_eq!(&big[cols[0].ch_type.clone()], b"Date32");
+    assert_eq!(&big[cols[1].ch_type.clone()], b"IPv6");
+    assert_eq!(&big[cols[2].ch_type.clone()], b"Nullable(Date32)");
+    assert_eq!(cols[0].data_range().len(), 6 * 4);
+    assert_eq!(cols[1].data_range().len(), 6 * 16);
+    assert_eq!(cols[2].data_range().len(), 6 + 6 * 4);
+    assert_eq!(cols[2].data_range().end, big.len());
+
+    // Режем на три мини-пакета с разным порядком шапок и собираем обратно в два прохода: по половинам и целиком.
+    let ranges = [(0u64, 2u64), (2, 4), (4, 6)];
+    let orders = [vec![2usize, 0, 1], vec![1, 2, 0], vec![0, 2, 1]];
+    let mut minis = Vec::new();
+    for i in 0..3 {
+        let (r0, r1) = ranges[i];
+        let pkt = make_mini_packet(&big, &big_scan, &orders[i], r0, r1);
+        let ms = scan_native(&pkt).unwrap();
+        assert_eq!(ms.disposition, NativeDisposition::Coalesce);
+        assert_eq!(ms.total_rows, r1 - r0);
+        minis.push((pkt, ms));
+    }
+
+    let assemble = |parts: &[(Vec<u8>, NativeScanResult)]| -> Bytes {
+        let total_rows: u64 = parts.iter().map(|(_, s)| s.total_rows).sum();
+        let mut inputs = Vec::new();
+        for c in 0..3 {
+            let header = &parts[0].0[parts[0].1.blocks[0].columns[c].header.clone()];
+            let mut segments = Vec::new();
+            for (pkt, ms) in parts {
+                for blk in &ms.blocks {
+                    segments.push(NativeDataRef {
+                        buf: pkt.as_slice(),
+                        span: &blk.columns[c].span,
+                    });
+                }
+            }
+            inputs.push(NativeColumnInput { header, segments });
+        }
+        build_native_block(total_rows, &inputs).unwrap()
+    };
+
+    let built_all = assemble(&minis);
+    assert_eq!(
+        built_all.as_ref(),
+        big.as_slice(),
+        "побайтовое равенство Date32/IPv6/Nullable(Date32) эталону CH"
+    );
+
+    // Два отдельных пакета с переставленной шапкой тоже дают валидный склеенный блок (никакого unsupported_type).
+    let two_packets: Vec<(Vec<u8>, NativeScanResult)> = vec![
+        (minis[0].0.clone(), scan_native(&minis[0].0).unwrap()),
+        (minis[2].0.clone(), scan_native(&minis[2].0).unwrap()),
+    ];
+    assert!(
+        two_packets
+            .iter()
+            .all(|(_, s)| s.disposition == NativeDisposition::Coalesce)
+    );
+    let pair_built = assemble(&two_packets);
+    let pair_scan = scan_native(&pair_built).unwrap();
+    assert_eq!(pair_scan.total_rows, 4);
+    assert_eq!(pair_scan.disposition, NativeDisposition::Coalesce);
+}
