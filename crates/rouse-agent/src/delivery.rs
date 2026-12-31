@@ -357,6 +357,7 @@ fn on_task_finished(
         match completion {
             EntryCompletion::Stopped => return true,
             EntryCompletion::OutboxRetry => {
+                reread.clear_stranded(batch_id);
                 cursor.from_sequence = cursor.from_sequence.min(sequence);
             }
             EntryCompletion::Pending { retry_after } => {
@@ -1572,6 +1573,7 @@ fn on_unit_task_finished(
         UnitCompletion::OutboxRetry => {
             for id in &ids {
                 pending_ids.remove(id);
+                reread.clear_stranded(*id);
             }
             cursor.from_sequence = cursor.from_sequence.min(min_sequence);
         }
@@ -1999,11 +2001,6 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
 }
 
 /// Расчёт базовой паузы отложенного ретрая (учитывает `retry_after` сервера и стартовый backoff).
-fn deferred_retry_delay(config: &DeliveryConfig, retry_after: Option<Duration>) -> Duration {
-    let base = backoff_with_jitter(0, config.initial_backoff, config.max_backoff);
-    retry_after.map_or(base, |ra| ra.max(base))
-}
-
 /// Фиксирует постановку кадров в отложенный ретрай (метрики/счётчики) и возвращает `retry_after`
 /// для `Pending` (слот задачи освобождается сразу, пауза выдерживается перед повторным `Outbox.read`).
 fn note_deferred_retry(
@@ -2017,7 +2014,8 @@ fn note_deferred_retry(
     if let Some(t) = observers.telemetry {
         t.inc_delivery_retry();
     }
-    let delay = deferred_retry_delay(config, retry_after);
+    let delay =
+        PendingReread::delay_for_round(0, config.initial_backoff, config.max_backoff, retry_after);
     #[cfg(feature = "otel")]
     if delivery.is_active() {
         let _guard = delivery.enter();
@@ -6197,6 +6195,97 @@ mod tests {
                 telemetry.delivery_value_dropped(ValueDropReason::TruncatedBinary),
                 1
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_retry_clears_queued_stranded_due_for_immediate_reread() {
+        let now = TokioInstant::now();
+        // 1) Прямой путь on_task_finished: F в pending_ids, due/stranded с queued=true, пришёл OutboxRetry.
+        {
+            let f = BatchId::new();
+            let mut reread = PendingReread::default();
+            reread.add_stranded(f, 7, Some(Duration::from_secs(20)));
+            reread.prepare(now, Duration::from_millis(20), Duration::from_secs(5));
+            // Кадр дозрел и взят в работу -> queued=true, добавлен в pending_ids задачей.
+            assert!(!reread.skip_not_due(&f, now + Duration::from_secs(21)));
+            let mut pending_ids = HashSet::from([f]);
+            let mut cursor = rouse_store::OutboxCursor { from_sequence: 100 };
+            let mut active = 1usize;
+
+            on_task_finished(
+                &mut cursor,
+                &mut pending_ids,
+                &mut active,
+                &mut reread,
+                Some(Ok((f, 7, EntryCompletion::OutboxRetry))),
+            );
+
+            assert!(pending_ids.is_empty());
+            assert!(reread.stranded.is_empty(), "OutboxRetry очистил stranded");
+            assert!(
+                reread.due.is_empty(),
+                "OutboxRetry очистил due (queued не завис)"
+            );
+            assert_eq!(reread.round, 0, "stranded пуст — round сброшен");
+            assert!(cursor.from_sequence <= 7, "курсор откатился к кадру");
+            assert!(
+                !reread.skip_not_due(&f, TokioInstant::now()),
+                "при следующем чтении F НЕ пропускается — доступен для повтора"
+            );
+
+            // Последующий успешный ack штатно завершает кадр.
+            pending_ids.insert(f);
+            active = 1;
+            let stopped = on_task_finished(
+                &mut cursor,
+                &mut pending_ids,
+                &mut active,
+                &mut reread,
+                Some(Ok((f, 7, EntryCompletion::Delivered))),
+            );
+            assert!(!stopped && pending_ids.is_empty() && reread.due.is_empty());
+        }
+
+        // 2) Coalescing on_unit_task_finished: частичный resolved_ids + OutboxRetry по unresolved F.
+        {
+            let f = BatchId::new();
+            let g = BatchId::new();
+            let mut reread = PendingReread::default();
+            reread.add_stranded(f, 11, Some(Duration::from_secs(20)));
+            reread.add_stranded(g, 12, Some(Duration::from_secs(20)));
+            reread.prepare(now, Duration::from_millis(20), Duration::from_secs(5));
+            assert!(!reread.skip_not_due(&f, now + Duration::from_secs(21)));
+            assert!(!reread.skip_not_due(&g, now + Duration::from_secs(21)));
+            let mut pending_ids = HashSet::from([f, g]);
+            let mut task_units = HashMap::new();
+            let mut cursor = rouse_store::OutboxCursor { from_sequence: 200 };
+            let mut active = 1usize;
+            let mut fallback = VecDeque::new();
+            let handle = tokio::spawn(async {});
+            let tid = handle.id();
+            handle.await.unwrap();
+            task_units.insert(tid, (vec![f, g], 11));
+
+            on_unit_task_finished(
+                &mut cursor,
+                &mut pending_ids,
+                &mut task_units,
+                &mut active,
+                &mut reread,
+                &mut fallback,
+                Some(Ok((
+                    tid,
+                    (vec![f], vec![g], 11, UnitCompletion::OutboxRetry),
+                ))),
+            );
+
+            assert!(pending_ids.is_empty(), "оба id сняты из pending_ids");
+            assert!(reread.stranded.is_empty() && reread.due.is_empty());
+            assert_eq!(reread.round, 0);
+            assert!(cursor.from_sequence <= 11);
+            assert!(!reread.skip_not_due(&f, TokioInstant::now()));
+            assert!(!reread.skip_not_due(&g, TokioInstant::now()));
         }
     }
 
