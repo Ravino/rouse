@@ -65,13 +65,19 @@ jobs:
         if: steps.changes.outputs.docs-only != 'true'
         run: |
           set -euo pipefail
-          missing=0
+          # libsasl2-dev/libssl-dev нужны librdkafka/openssl-sys, cmake и pkg-config — сборке
+          # rdkafka и aws-lc-sys. Ставим только отсутствующие, без Translation-индексов apt.
+          missing_pkgs=""
           for pkg in libsasl2-dev libssl-dev cmake pkg-config; do
-            if ! dpkg -s "$pkg" >/dev/null 2>&1; then missing=1; fi
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              missing_pkgs="$missing_pkgs $pkg"
+            fi
           done
-          if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+          if [ -n "$missing_pkgs" ]; then
+            # shellcheck disable=SC2086
+            sudo apt-get -o Acquire::Languages=none update
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends $missing_pkgs
           else
             echo "All native build dependencies already installed"
           fi
@@ -126,6 +132,9 @@ jobs:
           # m14_churn, m14_churn_scale, m14_p2p (rouse-p2p), m14_live_p2p (rouse-agent) и два
           # 10k-соединений soak-теста rouse-edge вынесены в отдельные параллельные ноги, чтобы
           # сериализованные/долгие сюиты не держали общий прогон default/all-features.
+          # cache-key-group: только default и all-features сохраняют свои кэши (save-cache: true).
+          # Вспомогательные ноги восстанавливают близкий тёплый кэш test-default / test-all-features
+          # (save-cache: false), не перезаписывая его и собирая только локальную дельту фич/целей.
           - name: default
             package-flags: --workspace
             feature-flags: ''
@@ -133,6 +142,7 @@ jobs:
             test-jobs: '4'
             scope: workspace
             trigger: ''
+            cache-key-group: test-default
             save-cache: true
           - name: all-features
             package-flags: --workspace
@@ -141,6 +151,7 @@ jobs:
             test-jobs: '4'
             scope: workspace
             trigger: ''
+            cache-key-group: test-all-features
             save-cache: true
           - name: agent-kafka
             # См. docs/release.md: полноценный Kafka pull требует clickhouse,kafka,vrl,control-nats.
@@ -150,6 +161,7 @@ jobs:
             test-jobs: '4'
             scope: trigger
             trigger: rouse-agent
+            cache-key-group: test-all-features
             save-cache: false
           - name: p2p-churn
             # Один 74-секундный тест живёт на своей машине и не держит общий прогон.
@@ -159,6 +171,7 @@ jobs:
             test-jobs: '2'
             scope: trigger
             trigger: rouse-p2p
+            cache-key-group: test-default
             save-cache: false
           - name: p2p-swarm
             # Внутри ноги группа p2p-swarm (max-threads=1) сохраняет защиту портов между тестами.
@@ -168,6 +181,7 @@ jobs:
             test-jobs: '2'
             scope: trigger
             trigger: rouse-p2p
+            cache-key-group: test-default
             save-cache: false
           - name: p2p-live
             # m14_live_p2p требует рядом собранный бинарь rouse-control (sibling CARGO_BIN_EXE).
@@ -177,6 +191,7 @@ jobs:
             test-jobs: '2'
             scope: trigger
             trigger: rouse-agent rouse-control
+            cache-key-group: test-all-features
             save-cache: false
           - name: soak-10k-smoke
             # 10k-штурм backlog изолирован на своём раннере (117с в общем прогоне default).
@@ -186,6 +201,7 @@ jobs:
             test-jobs: '1'
             scope: trigger
             trigger: rouse-edge
+            cache-key-group: test-default
             save-cache: false
           - name: soak-10k-traffic
             # Отдельная нога от smoke, чтобы два штурма по 10k соединений не делили backlog/порты.
@@ -195,6 +211,7 @@ jobs:
             test-jobs: '1'
             scope: trigger
             trigger: rouse-edge
+            cache-key-group: test-default
             save-cache: false
     steps:
       - uses: actions/checkout@v4
@@ -212,7 +229,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-${{ matrix.name }}
+          shared-key: ${{ matrix.cache-key-group }}
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
           save-if: ${{ matrix.save-cache }}
 
@@ -220,13 +237,19 @@ jobs:
         if: steps.changes.outputs.docs-only != 'true'
         run: |
           set -euo pipefail
-          missing=0
+          # libsasl2-dev/libssl-dev нужны librdkafka/openssl-sys, cmake и pkg-config — сборке
+          # rdkafka и aws-lc-sys. Ставим только отсутствующие, без Translation-индексов apt.
+          missing_pkgs=""
           for pkg in libsasl2-dev libssl-dev cmake pkg-config; do
-            if ! dpkg -s "$pkg" >/dev/null 2>&1; then missing=1; fi
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              missing_pkgs="$missing_pkgs $pkg"
+            fi
           done
-          if [ "$missing" -eq 1 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libsasl2-dev libssl-dev cmake pkg-config
+          if [ -n "$missing_pkgs" ]; then
+            # shellcheck disable=SC2086
+            sudo apt-get -o Acquire::Languages=none update
+            # shellcheck disable=SC2086
+            sudo apt-get install -y --no-install-recommends $missing_pkgs
           else
             echo "All native build dependencies already installed"
           fi
