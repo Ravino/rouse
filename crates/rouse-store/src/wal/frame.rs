@@ -141,6 +141,7 @@ pub(crate) fn decode_columns_ext(bytes: &[u8]) -> Result<(BodyKind, Vec<String>,
     let body_kind = match bytes[0] {
         0 => BodyKind::Standard,
         1 => BodyKind::ValuesTuples,
+        2 => BodyKind::ValuesTuplesInterpret,
         other => return Err(format!("недопустимый body_kind в WAL: {other}")),
     };
     let count = usize::from(u16::from_le_bytes([bytes[1], bytes[2]]));
@@ -750,6 +751,58 @@ mod tests {
     }
 
     #[test]
+    fn values_interpret_body_kind_roundtrip_and_default_bytes_unchanged() {
+        let meta = sample_metadata();
+        let columns = vec!["id".to_owned(), "s".to_owned()];
+
+        // Дефолтный Values кадр побайтово равен ручной сборке прежнего расширения v3 с байтом 1.
+        let (default_buf, default_ver) =
+            encode_metadata_block(&meta, BodyKind::ValuesTuples, &columns, None).unwrap();
+        assert_eq!(default_ver, FRAME_VERSION_COLS);
+        let mut manual = Vec::new();
+        meta.encode(&mut manual).unwrap();
+        manual.push(1u8);
+        manual.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+        for col in &columns {
+            manual.extend_from_slice(&(col.len() as u16).to_le_bytes());
+            manual.extend_from_slice(col.as_bytes());
+        }
+        assert_eq!(default_buf, manual);
+        assert_eq!(BodyKind::ValuesTuples as u8, 1);
+        assert_eq!(BodyKind::ValuesTuplesInterpret as u8, 2);
+
+        // Новый вариант пишет 2 в тот же байт body_kind и читается обратно с теми же колонками.
+        let (interp_buf, interp_ver) =
+            encode_metadata_block(&meta, BodyKind::ValuesTuplesInterpret, &columns, None).unwrap();
+        assert_eq!(interp_ver, FRAME_VERSION_COLS);
+        assert_eq!(interp_buf.len(), default_buf.len());
+        assert_eq!(interp_buf[meta.encoded_len().unwrap()], 2);
+        let decoded = decode_metadata_block(&interp_buf, interp_ver).unwrap();
+        assert_eq!(decoded.body_kind, BodyKind::ValuesTuplesInterpret);
+        assert!(decoded.body_kind.is_values_tuples());
+        assert_eq!(decoded.columns, columns);
+        assert_eq!(decoded.metadata, meta);
+
+        let frame = PreparedFrame::encode(
+            FrameKind::Batch,
+            12,
+            interp_buf.clone(),
+            Bytes::from_static(b"(1,'x')"),
+            interp_ver,
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&frame.header);
+        raw.extend_from_slice(&frame.metadata);
+        raw.extend_from_slice(&frame.payload);
+        raw.extend_from_slice(&frame.crc);
+        let decoded_frame = decode_frame(&raw).unwrap();
+        assert_eq!(decoded_frame.body_kind, BodyKind::ValuesTuplesInterpret);
+        assert_eq!(decoded_frame.columns, columns);
+        assert_eq!(decoded_frame.payload, Bytes::from_static(b"(1,'x')"));
+    }
+
+    #[test]
     fn columns_ext_v3_roundtrip_and_validation_limits() {
         let meta = sample_metadata();
         let columns = vec!["id".to_owned(), "txt".to_owned(), "колонка".to_owned()];
@@ -788,7 +841,7 @@ mod tests {
         // Неизвестный body_kind и превышение лимита колонок отклоняются.
         let mut bad_kind = buf.clone();
         let base_len = meta.encoded_len().unwrap();
-        bad_kind[base_len] = 2;
+        bad_kind[base_len] = 3;
         assert!(decode_metadata_block(&bad_kind, version).is_err());
 
         let too_many = vec!["a".to_owned(); MAX_COLUMNS_EXT + 1];

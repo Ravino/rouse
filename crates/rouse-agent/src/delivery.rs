@@ -1784,6 +1784,8 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
         Some(format) => batch.with_insert_format(format),
         None => batch,
     };
+    let batch =
+        batch.with_values_interpret_expressions(first.body_kind == BodyKind::ValuesTuplesInterpret);
     let batch = if is_merged {
         batch.with_pinned_insert_block()
     } else {
@@ -2475,6 +2477,11 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
             Some(format) => batch.with_insert_format(format),
             None => batch,
         };
+        let batch = batch.with_values_interpret_expressions(
+            entries
+                .iter()
+                .any(|e| e.body_kind == BodyKind::ValuesTuplesInterpret),
+        );
         #[cfg(feature = "otel")]
         let batch = batch.with_trace(delivery.context(), route.map(|r| r.pool_id.clone()));
         #[cfg(not(feature = "otel"))]
@@ -3091,6 +3098,11 @@ async fn send_split_node<E: Egress + ?Sized>(
             Some(format) => batch.with_insert_format(format),
             None => batch,
         };
+        let batch = batch.with_values_interpret_expressions(
+            entries
+                .iter()
+                .any(|e| e.body_kind == BodyKind::ValuesTuplesInterpret),
+        );
         #[cfg(feature = "otel")]
         let batch = batch.with_trace(
             delivery_ctx.clone(),
@@ -3284,6 +3296,8 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
         Some(format) => batch.with_insert_format(format),
         None => batch,
     };
+    let batch =
+        batch.with_values_interpret_expressions(entry.body_kind == BodyKind::ValuesTuplesInterpret);
     #[cfg(feature = "otel")]
     let batch = batch.with_trace(
         delivery_ctx.clone(),
@@ -3753,7 +3767,7 @@ fn prepare_payload(
     );
     let mut metadata = entry.metadata.clone();
 
-    if entry.body_kind == BodyKind::ValuesTuples {
+    if entry.body_kind.is_values_tuples() {
         // Готовые кортежи `VALUES`: никакого Arrow-кодера, сырые байты напрямую в `FORMAT Values`.
         let trimmed = crate::ingress::trim_values_chunk(&entry.payload);
         let start = trimmed.as_ptr() as usize - entry.payload.as_ptr() as usize;

@@ -360,6 +360,10 @@ pub(crate) fn format_column_list(columns: &[String]) -> Result<String, EgressErr
     Ok(out)
 }
 
+/// Имя URL query-параметра ClickHouse (не SQL `SETTINGS`) для интерпретации выражений в `FORMAT Values`.
+pub(crate) const INPUT_FORMAT_VALUES_INTERPRET_PARAM: &str =
+    "input_format_values_interpret_expressions";
+
 /// Общий билдер SQL `INSERT` и дополнительных URL-параметров для прямого HTTP и стрима Edge.
 ///
 /// Возвращает `(sql_query, query_params)`, где `query_params` не содержит системных ключей
@@ -395,7 +399,7 @@ pub(crate) fn build_insert_query(
         batch.pin_single_insert_block,
     )?;
     #[cfg_attr(not(feature = "otel"), allow(unused_mut))]
-    let mut params = Vec::with_capacity(1);
+    let mut params = Vec::with_capacity(2);
     #[cfg(feature = "otel")]
     if let Some(ctx) = attempt_ctx
         && ctx.is_sampled()
@@ -404,6 +408,20 @@ pub(crate) fn build_insert_query(
     }
     #[cfg(not(feature = "otel"))]
     let _ = attempt_ctx;
+    if format == "Values" {
+        // ClickHouse применяет эту настройку только из URL HTTP-запроса (в SQL SETTINGS игнорируется).
+        // На не-Values итоговые форматы параметр не добавляем, дублей ключа быть не должно.
+        params.retain(|(k, _)| k != INPUT_FORMAT_VALUES_INTERPRET_PARAM);
+        let value = if batch.values_interpret_expressions {
+            "1"
+        } else {
+            "0"
+        };
+        params.push((
+            INPUT_FORMAT_VALUES_INTERPRET_PARAM.to_owned(),
+            value.to_owned(),
+        ));
+    }
     Ok((query, params))
 }
 
@@ -817,10 +835,86 @@ mod tests {
                 batch.dedup_token
             )
         );
-        assert!(params.is_empty());
+        assert!(params.contains(&(
+            INPUT_FORMAT_VALUES_INTERPRET_PARAM.to_owned(),
+            "0".to_owned()
+        )));
+        assert_eq!(
+            params
+                .iter()
+                .filter(|(k, _)| k == INPUT_FORMAT_VALUES_INTERPRET_PARAM)
+                .count(),
+            1
+        );
+        assert!(!sql.contains(INPUT_FORMAT_VALUES_INTERPRET_PARAM));
         for (k, _) in &params {
             assert_ne!(k, "query");
             assert_ne!(k, "query_id");
+        }
+    }
+
+    #[test]
+    fn values_interpret_expressions_param_only_for_values_and_once() {
+        let make = |fmt: crate::egress::InsertFormat, interpret: bool| {
+            EgressBatch::new(
+                meta(PayloadFormat::RawBytes, Compression::None),
+                Bytes::from_static(b"(1)"),
+                0,
+                EgressTarget::DirectHttp,
+            )
+            .with_insert_format(fmt)
+            .with_values_interpret_expressions(interpret)
+        };
+        for (interpret, expected) in [(false, "0"), (true, "1")] {
+            let (sql, params) =
+                build_insert_query(&make(crate::egress::InsertFormat::Values, interpret), None)
+                    .unwrap();
+            assert!(sql.ends_with("FORMAT Values"));
+            assert!(!sql.contains(INPUT_FORMAT_VALUES_INTERPRET_PARAM));
+            let matches: Vec<_> = params
+                .iter()
+                .filter(|(k, _)| k == INPUT_FORMAT_VALUES_INTERPRET_PARAM)
+                .collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].1, expected);
+        }
+        for fmt in [
+            crate::egress::InsertFormat::Native,
+            crate::egress::InsertFormat::RowBinary,
+            crate::egress::InsertFormat::JsonEachRow,
+        ] {
+            for interpret in [false, true] {
+                let (_, params) = build_insert_query(&make(fmt, interpret), None).unwrap();
+                assert!(
+                    params
+                        .iter()
+                        .all(|(k, _)| k != INPUT_FORMAT_VALUES_INTERPRET_PARAM),
+                    "формат {} не должен получать параметр: {params:?}",
+                    fmt.sql_name()
+                );
+            }
+        }
+        for pf in [
+            PayloadFormat::Native,
+            PayloadFormat::RowBinary,
+            PayloadFormat::JsonEachRow,
+        ] {
+            let (_, params) = build_insert_query(
+                &EgressBatch::new(
+                    meta(pf, Compression::None),
+                    Bytes::new(),
+                    0,
+                    EgressTarget::DirectHttp,
+                )
+                .with_values_interpret_expressions(true),
+                None,
+            )
+            .unwrap();
+            assert!(
+                params
+                    .iter()
+                    .all(|(k, _)| k != INPUT_FORMAT_VALUES_INTERPRET_PARAM)
+            );
         }
     }
 

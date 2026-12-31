@@ -147,7 +147,9 @@ struct GroupLimits {
 /// Возвращает `true` для сырых кадров, которые разрешено склеивать байтово.
 pub(super) fn is_raw_batchable(entry: &OutboxEntry) -> bool {
     match entry.body_kind {
-        BodyKind::ValuesTuples => entry.metadata.format == PayloadFormat::RawBytes,
+        BodyKind::ValuesTuples | BodyKind::ValuesTuplesInterpret => {
+            entry.metadata.format == PayloadFormat::RawBytes
+        }
         BodyKind::Standard => matches!(
             entry.metadata.format,
             PayloadFormat::RowBinary | PayloadFormat::JsonEachRow
@@ -169,6 +171,9 @@ pub(super) struct CoalesceKey {
     mode: CoalesceMode,
     raw_columns: Arc<[String]>,
     limits_hash: u64,
+    /// Эффективное `input_format_values_interpret_expressions` для `RawValues` групп:
+    /// кадры с `0` и `1` не склеиваются между собой (разные режимы парсинга SQL-выражений).
+    values_interpret: bool,
 }
 
 impl CoalesceKey {
@@ -181,6 +186,7 @@ impl CoalesceKey {
         raw_columns: Arc<[String]>,
         limits_hash: u64,
         route_hint: Option<(String, Option<u32>)>,
+        values_interpret: bool,
     ) -> Self {
         let (pool_id, bucket) = match &metadata.pinned_route {
             Some(pinned) => (pinned.pool_id.clone(), pinned.bucket),
@@ -197,6 +203,7 @@ impl CoalesceKey {
             mode,
             raw_columns,
             limits_hash,
+            values_interpret,
         }
     }
 }
@@ -225,6 +232,7 @@ impl Hash for CoalesceKey {
         self.mode.hash(state);
         self.raw_columns.hash(state);
         self.limits_hash.hash(state);
+        self.values_interpret.hash(state);
     }
 }
 
@@ -1092,6 +1100,7 @@ impl CoalesceBuffer {
                 Arc::from(Vec::<String>::new()),
                 limits_hash,
                 route_hint,
+                false,
             );
             return self.insert_arrow(entry, canonical, key, limits, eff.max_wait_ms, global_cfg);
         }
@@ -1112,7 +1121,7 @@ impl CoalesceBuffer {
             return CoalesceAdd::Direct(Box::new(entry));
         }
         let (mode, key_format) = match (entry.body_kind, entry.metadata.format) {
-            (BodyKind::ValuesTuples, PayloadFormat::RawBytes) => {
+            (BodyKind::ValuesTuples | BodyKind::ValuesTuplesInterpret, PayloadFormat::RawBytes) => {
                 (CoalesceMode::RawValues, PayloadFormat::RawBytes)
             }
             (BodyKind::Standard, PayloadFormat::RowBinary) => {
@@ -1140,6 +1149,7 @@ impl CoalesceBuffer {
             _ => {}
         }
         let raw_columns: Arc<[String]> = Arc::from(entry.columns.clone());
+        let values_interpret = entry.body_kind == BodyKind::ValuesTuplesInterpret;
         let key = CoalesceKey::new(
             &entry.metadata,
             mode,
@@ -1148,6 +1158,7 @@ impl CoalesceBuffer {
             raw_columns.clone(),
             limits_hash,
             route_hint,
+            values_interpret,
         );
 
         // Oversized чанк сам по себе >= порога max_bytes: открытую группу сливаем, а чанк
@@ -1217,6 +1228,7 @@ impl CoalesceBuffer {
             names.clone(),
             limits_hash,
             route_hint,
+            false,
         );
         let added_bytes = u64::try_from(entry.payload.len()).unwrap_or(u64::MAX);
         if added_bytes >= limits.max_bytes {
@@ -1848,6 +1860,65 @@ mod tests {
         e.body_kind = kind;
         e.columns = cols.iter().map(|s| (*s).to_owned()).collect();
         e
+    }
+
+    #[test]
+    fn raw_values_interpret_override_separates_coalesce_groups() {
+        let mut b = CoalesceBuffer::default();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let mut seq = 1u64;
+        for (kind, payloads) in [
+            (
+                BodyKind::ValuesTuplesInterpret,
+                [b"(1,'A1')".as_slice(), b"(2,'A2')".as_slice()],
+            ),
+            (
+                BodyKind::ValuesTuples,
+                [b"(3,'B1')".as_slice(), b"(4,'B2')".as_slice()],
+            ),
+        ] {
+            for p in payloads {
+                let res = b.add(
+                    raw_entry(seq, PayloadFormat::RawBytes, kind, &["id", "s"], p, 1),
+                    &c,
+                    eff,
+                    PayloadFormat::Native,
+                    None,
+                );
+                assert!(matches!(res, CoalesceAdd::Buffered(ref v) if v.is_empty()));
+                seq += 1;
+            }
+        }
+        assert_eq!(b.len(), 2, "открытые группы для 0 и 1 раздельны");
+        let mut groups = b.flush_all();
+        assert_eq!(
+            groups.len(),
+            2,
+            "0 и 1 должны образовать две отдельные группы"
+        );
+        let mut saw_one = false;
+        let mut saw_zero = false;
+        for g in groups.drain(..) {
+            let interpret = g.entries()[0].body_kind == BodyKind::ValuesTuplesInterpret;
+            for e in g.entries() {
+                assert_eq!(
+                    e.body_kind == BodyKind::ValuesTuplesInterpret,
+                    interpret,
+                    "внутри одной группы смешались разные режимы interpret_expressions"
+                );
+            }
+            let m = g.encode(PayloadFormat::Native).unwrap();
+            assert_eq!(m.insert_format, Some(InsertFormat::Values));
+            if interpret {
+                saw_one = true;
+                assert_eq!(&m.payload[..], b"(1,'A1'),(2,'A2')");
+            } else {
+                saw_zero = true;
+                assert_eq!(&m.payload[..], b"(3,'B1'),(4,'B2')");
+            }
+        }
+        assert!(saw_one && saw_zero);
     }
 
     #[test]

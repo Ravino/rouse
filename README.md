@@ -693,6 +693,18 @@ metadata, дубликаты и пустые имена колонок откл�
 | `native` | — | Passthrough в WAL (`202`); при `schema_validation: false` на доставке проходит сканер layout и склейку (см. ниже); с `X-Rouse-Columns` — `400` |
 | `values` | — | Кортежи `(…),(…)` без `INSERT ... VALUES`; при `schema_validation: false` сырая склейка через `,` → `FORMAT Values` |
 
+Для итоговых вставок `FORMAT Values` агент всегда передаёт ClickHouse HTTP URL query-параметр
+`input_format_values_interpret_expressions=0` (именно параметр URL рядом с `query`, а не SQL `SETTINGS` —
+в `SETTINGS` ClickHouse эту настройку игнорирует). Для прочих итоговых форматов (`Native`, `RowBinary`,
+`JSONEachRow`) параметр не добавляется.
+Клиент может переопределить режим на `POST /v1/batches` и `POST /write` своим URL-параметром
+`?input_format_values_interpret_expressions=0` или `=1` (применяется только к пушам `values`).
+Допустимы строго значения `0` или `1`; пустое или иное значение, а также повтор ключа с разными
+значениями дают синхронный HTTP `400` до записи в WAL/outbox (повтор с тем же значением допустим).
+Явное `=1` сохраняется через WAL, retry/fallback и переподключение стрима Edge (передаётся в
+`query_params` кадра и уходит в URL POST ClickHouse от Edge), а кадры `values` с эффективными `0` и `1`
+не склеиваются в одну coalesce-группу.
+
 Строки таблицы про декодирование в Arrow IPC относятся к режиму `schema_validation: true`; при
 `schema_validation: false` форматы `json`/`json_each_row` и `row_binary` идут сырым passthrough
 (см. выше), а `avro`/`protobuf` и `raw`/`raw_lines` отклоняются `422`.

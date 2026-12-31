@@ -1781,6 +1781,7 @@ mod tests {
         )
         .with_columns(std::sync::Arc::clone(&cols))
         .with_insert_format(InsertFormat::RowBinary)
+        .with_values_interpret_expressions(true)
         .with_pinned_insert_block()
         .with_trace(Some(parent.clone()), Some("pool-a".to_owned()));
         let dedup = batch.dedup_token.clone();
@@ -1801,6 +1802,7 @@ mod tests {
         assert_eq!(item.batch.metadata.batch_id, batch_id);
         assert_eq!(item.batch.columns.as_deref(), Some(&*cols));
         assert_eq!(item.batch.insert_format, Some(InsertFormat::RowBinary));
+        assert!(item.batch.values_interpret_expressions);
         assert!(item.batch.pin_single_insert_block);
         assert_eq!(item.batch.target, EgressTarget::RouseEdge);
         assert_eq!(item.batch.payload, Bytes::from_static(b"compressed"));

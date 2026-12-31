@@ -37,6 +37,19 @@ pub enum BodyKind {
     Standard = 0,
     /// Кортежи ClickHouse `VALUES` (`(...),(...)`), payload хранится как `PayloadFormat::RawBytes`.
     ValuesTuples = 1,
+    /// Те же кортежи `VALUES`, но с явным клиентским переопределением
+    /// `input_format_values_interpret_expressions=1` для URL ClickHouse.
+    ///
+    /// Хранится в том же байте `body_kind` расширения v3/v4 (`2`), поэтому дефолтные кадры
+    /// (`Standard = 0` и `ValuesTuples = 1`) остаются побайтово неизменными.
+    ValuesTuplesInterpret = 2,
+}
+
+impl BodyKind {
+    /// `true` для любого сырого тела `FORMAT Values` (с переопределением выражений или без).
+    pub const fn is_values_tuples(self) -> bool {
+        matches!(self, Self::ValuesTuples | Self::ValuesTuplesInterpret)
+    }
 }
 
 /// Параметры записи нового батча в Outbox.

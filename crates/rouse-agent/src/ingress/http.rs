@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use rouse_core::{
     BatchId, BatchMetadata, BundleHash, Compression, Generation, PayloadFormat, SchemaId,
 };
+use rouse_store::BodyKind;
 
 use rouse_telemetry::{OtelSpanKind, otel_span};
 
@@ -257,6 +258,15 @@ async fn handle_request(
             return ingest_error_response(&core, err);
         }
     };
+    // Явное клиентское `=1` для FORMAT Values переносим в WAL через отдельный BodyKind;
+    // остальные случаи (в т.ч. `=0` и не-Values форматы) используют дефолтное тело.
+    let body_kind = if parsed.values_interpret == Some(true)
+        && normalized.body_kind == BodyKind::ValuesTuples
+    {
+        BodyKind::ValuesTuplesInterpret
+    } else {
+        normalized.body_kind
+    };
     // Слот конкурентности удерживается до конца записи; бюджет байт тела нужен только до нормализации.
     drop(body_permits);
     record_receive_batch(&receive, &normalized.metadata, normalized.payload.len());
@@ -267,7 +277,7 @@ async fn handle_request(
             normalized.payload,
             Some(&receive),
             normalized.columns,
-            normalized.body_kind,
+            body_kind,
         )
         .await;
     if let Err(err) = &outcome {
@@ -326,6 +336,46 @@ struct ParsedHeaders {
     metadata: BatchMetadata,
     input: PushInputFormat,
     columns: Option<Vec<String>>,
+    values_interpret: Option<bool>,
+}
+
+/// Парсит URL query-параметр клиента `input_format_values_interpret_expressions`.
+///
+/// Допустимы только `"0"` и `"1"`. Повтор с тем же значением разрешён; разные значения
+/// или любое другое значение (включая пустое) дают синхронный `400` до записи в WAL.
+fn parse_values_interpret_param(query: Option<&str>) -> Result<Option<bool>, String> {
+    const KEY: &str = "input_format_values_interpret_expressions";
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut found: Option<bool> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != KEY {
+            continue;
+        }
+        let parsed = match value {
+            "0" => false,
+            "1" => true,
+            other => {
+                return Err(format!(
+                    "invalid {KEY} value {other:?}: allowed values are 0 or 1"
+                ));
+            }
+        };
+        if let Some(prev) = found
+            && prev != parsed
+        {
+            return Err(format!(
+                "conflicting {KEY} parameters: cannot combine 0 and 1"
+            ));
+        }
+        found = Some(parsed);
+    }
+    Ok(found)
 }
 
 fn parse_headers(
@@ -432,6 +482,8 @@ fn parse_headers(
     let row_count = header_str(headers, "x-rouse-row-count")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let values_interpret = parse_values_interpret_param(req.uri().query())
+        .map_err(|msg| bad_request(&format!("invalid_values_interpret_expressions: {msg}")))?;
 
     Ok(ParsedHeaders {
         metadata: BatchMetadata {
@@ -451,6 +503,7 @@ fn parse_headers(
         },
         input,
         columns,
+        values_interpret,
     })
 }
 
@@ -509,4 +562,43 @@ fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_values_interpret_param;
+
+    #[test]
+    fn values_interpret_param_strict_values_and_conflicts() {
+        let k = "input_format_values_interpret_expressions";
+        assert_eq!(parse_values_interpret_param(None), Ok(None));
+        assert_eq!(parse_values_interpret_param(Some("other=1")), Ok(None));
+        assert_eq!(
+            parse_values_interpret_param(Some(&format!("{k}=0"))),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            parse_values_interpret_param(Some(&format!("{k}=1"))),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            parse_values_interpret_param(Some(&format!("{k}=1&other=x&{k}=1"))),
+            Ok(Some(true))
+        );
+        for bad in [
+            format!("{k}=2"),
+            format!("{k}=true"),
+            format!("{k}="),
+            k.to_owned(),
+            format!("{k}=abc"),
+            format!("{k}=0&{k}=1"),
+            format!("{k}=1&{k}=0"),
+            format!("{k}=0&{k}=bad"),
+        ] {
+            assert!(
+                parse_values_interpret_param(Some(&bad)).is_err(),
+                "ожидался отказ для {bad:?}"
+            );
+        }
+    }
 }

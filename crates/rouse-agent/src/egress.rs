@@ -57,6 +57,10 @@ pub struct EgressBatch {
     /// Явный формат `FORMAT ...` в SQL: имеет приоритет над `metadata.format` и означает,
     /// что `payload` уже содержит готовые сырые байты этого формата (Arrow-кодер не вызывается).
     pub insert_format: Option<InsertFormat>,
+    /// Эффективное значение URL-параметра ClickHouse `input_format_values_interpret_expressions`
+    /// для итогового `FORMAT Values` (`false` — `0` по умолчанию, `true` — `1` по явному выбору клиента).
+    /// На итоговые форматы, отличные от `Values`, не влияет (параметр не добавляется).
+    pub values_interpret_expressions: bool,
     /// Фиксирует склейку всего INSERT в ровно один блок на стороне sink ClickHouse
     /// (`min_insert_block_size_rows`/`bytes` в SQL `SETTINGS`): ошибка 252 проверяется до записи
     /// любого part'а, исключая частичный коммит ранних блоков большого merged батча.
@@ -92,6 +96,7 @@ impl EgressBatch {
             payload,
             columns: None,
             insert_format: None,
+            values_interpret_expressions: false,
             pin_single_insert_block: false,
             dedup_token,
             attempt,
@@ -113,6 +118,12 @@ impl EgressBatch {
     /// Задаёт явный `FORMAT ...` для уже готового сырого `payload`.
     pub fn with_insert_format(mut self, format: InsertFormat) -> Self {
         self.insert_format = Some(format);
+        self
+    }
+
+    /// Задаёт значение URL-параметра `input_format_values_interpret_expressions` для `FORMAT Values`.
+    pub fn with_values_interpret_expressions(mut self, interpret: bool) -> Self {
+        self.values_interpret_expressions = interpret;
         self
     }
 
@@ -346,7 +357,18 @@ mod tests {
             .is_permanent()
         );
         assert!(!first.pin_single_insert_block);
-        assert!(first.with_pinned_insert_block().pin_single_insert_block);
+        assert!(
+            first
+                .clone()
+                .with_pinned_insert_block()
+                .pin_single_insert_block
+        );
+        assert!(!first.values_interpret_expressions);
+        assert!(
+            first
+                .with_values_interpret_expressions(true)
+                .values_interpret_expressions
+        );
     }
 
     #[test]
