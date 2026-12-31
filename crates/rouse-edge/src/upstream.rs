@@ -1,5 +1,5 @@
-//! HTTP-клиент upstream ClickHouse: общий семафор параллелизма, байтовый бюджет,
-//! `wait_end_of_query=1`, стабильный `insert_deduplication_token` и `KILL QUERY ... ASYNC`.
+//! HTTP-клиент upstream ClickHouse: общий семафор параллелизма, ограниченная очередь ожидания,
+//! байтовый бюджет, прозрачная передача готового `sql_query` из стрима и `KILL QUERY ... ASYNC`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,13 +70,13 @@ where
     deserializer.deserialize_any(Visitor)
 }
 
-/// Входные данные одного INSERT из стрим-кадра: готовый SQL и параметры от агента.
-pub struct StreamInsert {
+/// Входные данные одного SQL-запроса из стрим-кадра: готовый SQL и параметры от агента.
+pub struct StreamQuery {
     /// Метаданные батча (для `batch_id`, `compression` и счётчика строк).
     pub metadata: Box<BatchMetadata>,
     /// Уже сжатое в соответствии с `metadata.compression` тело.
     pub payload: Bytes,
-    /// Готовый SQL `INSERT` от агента.
+    /// Готовый SQL-запрос от агента, передаваемый в ClickHouse без изменений.
     pub sql_query: String,
     /// Дополнительные URL-параметры запроса (системные выставляет Edge).
     pub query_params: Vec<(String, String)>,
@@ -87,7 +87,10 @@ pub struct UpstreamClient {
     client: reqwest::Client,
     base_url: String,
     default_auth: Option<HeaderValue>,
+    insert_auth: Option<HeaderValue>,
+    kill_auth: Option<HeaderValue>,
     concurrency: Arc<Semaphore>,
+    queue_slots: Arc<Semaphore>,
     bytes_budget: Arc<Semaphore>,
     max_buffer_bytes: usize,
     max_batch_bytes: usize,
@@ -126,6 +129,16 @@ impl UpstreamClient {
         } else {
             basic_auth(&config.upstream_username, &config.upstream_password)
         };
+        // Пустой или пробельный username трактуется как незаданный; fallback kill -> insert -> default.
+        let insert_auth =
+            match named_auth(config.insert_username.as_deref(), &config.insert_password) {
+                Some(auth) => Some(auth),
+                None => default_auth.clone(),
+            };
+        let kill_auth = match named_auth(config.kill_username.as_deref(), &config.kill_password) {
+            Some(auth) => Some(auth),
+            None => insert_auth.clone(),
+        };
         let build = |timeout: Duration| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
@@ -146,7 +159,12 @@ impl UpstreamClient {
             client,
             base_url: config.upstream.trim_end_matches('/').to_owned(),
             default_auth,
+            insert_auth,
+            kill_auth,
             concurrency: Arc::new(Semaphore::new(config.max_concurrent_requests)),
+            queue_slots: Arc::new(Semaphore::new(
+                config.max_queued_requests.min(Semaphore::MAX_PERMITS),
+            )),
             bytes_budget: Arc::new(Semaphore::new(
                 config.max_buffer_bytes.min(Semaphore::MAX_PERMITS),
             )),
@@ -168,11 +186,6 @@ impl UpstreamClient {
     /// Внутренний HTTP-клиент для прямого проксирования.
     pub(crate) fn client(&self) -> &reqwest::Client {
         &self.client
-    }
-
-    /// Учётные данные upstream по умолчанию (если клиент не задал свои).
-    pub(crate) fn default_auth_header(&self) -> Option<HeaderValue> {
-        self.default_auth.clone()
     }
 
     /// Максимально допустимый размер тела батча.
@@ -216,36 +229,60 @@ impl UpstreamClient {
         self.acquire_permit(Some(self.admission_timeout)).await
     }
 
-    fn apply_auth(&self, headers: &mut HeaderMap) {
+    /// Мгновенная попытка занять активный слот параллелизма без ожидания в очереди.
+    pub fn try_acquire_now(&self) -> Result<OwnedSemaphorePermit, UpstreamError> {
+        Arc::clone(&self.concurrency)
+            .try_acquire_owned()
+            .map_err(|_| UpstreamError::Overloaded)
+    }
+
+    /// Мгновенно занимает место в ограниченной очереди ожидания слота (HTTP proxy).
+    /// При drop future/пермита место автоматически возвращается в очередь.
+    pub(crate) fn try_acquire_queue_slot(&self) -> Result<OwnedSemaphorePermit, UpstreamError> {
+        Arc::clone(&self.queue_slots)
+            .try_acquire_owned()
+            .map_err(|_| UpstreamError::Overloaded)
+    }
+
+    /// Настроенный таймаут ожидания admission (`admission_timeout_ms`).
+    pub(crate) fn admission_timeout(&self) -> Duration {
+        self.admission_timeout
+    }
+
+    /// Подставляет `default_auth` для внешнего HTTP-клиента proxy, если клиент не передал
+    /// свою авторизацию (`Authorization`, `x-clickhouse-user`/`x-clickhouse-key`).
+    pub(crate) fn apply_auth(&self, headers: &mut HeaderMap) {
         if !headers.contains_key(AUTHORIZATION)
             && headers.get("x-clickhouse-user").is_none()
+            && headers.get("x-clickhouse-key").is_none()
             && let Some(auth) = &self.default_auth
         {
             headers.insert(AUTHORIZATION, auth.clone());
         }
     }
 
-    /// Выполняет готовый SQL INSERT из стрим-кадра в ClickHouse с `wait_end_of_query=1`.
+    /// Выполняет готовый SQL-запрос из стрим-кадра в ClickHouse с `wait_end_of_query=1`.
     ///
-    /// Edge не разбирает формат и не строит SQL: берёт `sql_query` и `query_params` из кадра,
-    /// добавляя системные `query`, `wait_end_of_query=1`, `async_insert=0` и свой `query_id`
-    /// (префикс `rouse-edge-`). `payload` считается уже сжатым в соответствии с `metadata.compression`.
+    /// Edge не разбирает SQL и формат тела и не строит SQL: берёт `sql_query` и `query_params`
+    /// из кадра, добавляя системные `query`, `wait_end_of_query=1`, `async_insert=0` и свой `query_id`
+    /// (префикс `rouse-edge-`). Запрос идёт под учёткой `insert_auth` (заголовок `Authorization`).
+    /// `payload` считается уже сжатым в соответствии с `metadata.compression`.
     /// При срабатывании `cancel` запрос отменяется локально, а при включённом `kill_query_on_cancel`
     /// на upstream отправляется `KILL QUERY WHERE query_id = ... ASYNC`.
-    pub async fn execute_insert(
+    pub async fn execute_stream_query(
         self: &Arc<Self>,
-        insert: StreamInsert,
+        query: StreamQuery,
         query_id: &str,
         byte_permit: Option<OwnedSemaphorePermit>,
         cancel: CancellationToken,
         parent: Option<&TraceContext>,
     ) -> DeliveryAck {
-        let StreamInsert {
+        let StreamQuery {
             metadata,
             payload,
             sql_query,
             query_params,
-        } = insert;
+        } = query;
         let metadata = &*metadata;
         let sql_query = sql_query.as_str();
         let query_params = query_params.as_slice();
@@ -295,16 +332,19 @@ impl UpstreamClient {
             }
         };
 
+        // Имя спана `rouse.ch_insert_attempt` сохранено для совместимости с otel-дашбордами
+        // и e2e-тестами; SQL не парсится, поэтому `db.operation.name` не выставляется.
         let attempt_span = otel_span!(OtelSpanKind::Client, "rouse.ch_insert_attempt", parent);
         attempt_span.set_str("db.system", "clickhouse");
-        attempt_span.set_str("db.operation.name", "INSERT");
         attempt_span.set_str("rouse.target", "edge");
         if attempt_span.is_active() {
             attempt_span.set_string("ch.query_id", query_id.to_owned());
         }
 
         let mut headers = HeaderMap::new();
-        self.apply_auth(&mut headers);
+        if let Some(auth) = &self.insert_auth {
+            headers.insert(AUTHORIZATION, auth.clone());
+        }
         let content_encoding = match metadata.compression {
             Compression::None => None,
             Compression::Zstd { .. } => Some("zstd"),
@@ -319,7 +359,7 @@ impl UpstreamClient {
         }
         let log_comment = sampled_context(&attempt_span).map(|ctx| correlation_tokens(&ctx));
         let query_params_merged =
-            build_insert_url_params(sql_query, query_params, query_id, log_comment.as_deref());
+            build_stream_url_params(sql_query, query_params, query_id, log_comment.as_deref());
 
         let send_fut = self
             .client
@@ -412,7 +452,10 @@ impl UpstreamClient {
             .map_err(|_| UpstreamError::Overloaded)
     }
 
-    async fn reserve_bytes(&self, bytes: usize) -> Result<OwnedSemaphorePermit, UpstreamError> {
+    pub(crate) async fn reserve_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, UpstreamError> {
         if bytes == 0 {
             return Ok(self
                 .bytes_budget
@@ -463,7 +506,9 @@ impl UpstreamClient {
         self.telemetry.inc_kill_query_request();
         let sql = format!("KILL QUERY WHERE query_id = '{escaped}' ASYNC");
         let mut headers = HeaderMap::new();
-        self.apply_auth(&mut headers);
+        if let Some(auth) = &self.kill_auth {
+            headers.insert(AUTHORIZATION, auth.clone());
+        }
         let res = self
             .kill_client
             .post(format!("{}/", self.base_url))
@@ -507,7 +552,7 @@ impl UpstreamClient {
         self.telemetry.inc_kill_query_request();
         let client = self.kill_client.clone();
         let base_url = self.base_url.clone();
-        let auth = self.default_auth.clone();
+        let auth = self.kill_auth.clone();
         let telemetry = self.telemetry.clone();
         tokio::spawn(async move {
             let sql = format!("KILL QUERY WHERE query_id = '{escaped}' ASYNC");
@@ -536,7 +581,7 @@ impl UpstreamClient {
 ///
 /// Системные ключи из кадра отбрасываются (а `log_comment` выставляется attempt-спаном Edge),
 /// поэтому они всегда в единственном экземпляре и не могут перебить `query_id`/`query` Edge.
-fn build_insert_url_params(
+fn build_stream_url_params(
     sql_query: &str,
     extra: &[(String, String)],
     query_id: &str,
@@ -560,6 +605,11 @@ fn build_insert_url_params(
         out.push(("log_comment".to_owned(), comment.to_owned()));
     }
     out
+}
+
+fn named_auth(username: Option<&str>, password: &str) -> Option<HeaderValue> {
+    let user = username.map(str::trim).filter(|u| !u.is_empty())?;
+    basic_auth(user, password)
 }
 
 fn basic_auth(user: &str, password: &str) -> Option<HeaderValue> {
@@ -710,7 +760,7 @@ mod tests {
                 "500".to_owned(),
             ),
         ];
-        let params = build_insert_url_params(sql, &extra, "rouse-edge-q1", None);
+        let params = build_stream_url_params(sql, &extra, "rouse-edge-q1", None);
         assert_eq!(
             params.iter().filter(|(k, _)| k == "query").count(),
             1,
@@ -737,7 +787,7 @@ mod tests {
                 .any(|(k, v)| k == "max_partitions_per_insert_block" && v == "500")
         );
         assert!(!params.iter().any(|(k, _)| k == "log_comment"));
-        let sampled = build_insert_url_params(sql, &extra, "rouse-edge-q1", Some("edge-tokens"));
+        let sampled = build_stream_url_params(sql, &extra, "rouse-edge-q1", Some("edge-tokens"));
         assert_eq!(
             sampled.iter().filter(|(k, _)| k == "log_comment").count(),
             1
@@ -834,5 +884,69 @@ mod tests {
         drop(held);
         let fresh = CancellationToken::new();
         assert!(client.acquire_bytes(512, &fresh).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_return_concurrency_queue_and_bytes_permits() {
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8123");
+        cfg.max_concurrent_requests = 2;
+        cfg.max_queued_requests = 3;
+        cfg.max_buffer_bytes = 4096;
+        let client = UpstreamClient::new(&cfg).unwrap();
+        let held_a = client.try_acquire_now().unwrap();
+        let held_b = client.try_acquire_now().unwrap();
+        assert!(client.try_acquire_now().is_err());
+        let qa = client.try_acquire_queue_slot().unwrap();
+        let qb = client.try_acquire_queue_slot().unwrap();
+        let q1 = client.try_acquire_queue_slot().unwrap();
+        assert!(client.try_acquire_queue_slot().is_err());
+
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move { c.acquire_permit(None).await }));
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(tasks.iter().all(|t| !t.is_finished()));
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        drop((held_a, held_b));
+
+        // Все слоты параллелизма вернулись ровно в исходном количестве.
+        let p1 = client.try_acquire_now().expect("слот 1 восстановлен");
+        let p2 = client.try_acquire_now().expect("слот 2 восстановлен");
+        assert!(client.try_acquire_now().is_err());
+        drop((p1, p2));
+        drop((qa, qb, q1));
+
+        let mut q_held = Vec::new();
+        for _ in 0..3 {
+            q_held.push(client.try_acquire_queue_slot().unwrap());
+        }
+        assert!(client.try_acquire_queue_slot().is_err());
+        drop(q_held);
+
+        // Отмена future, ожидающего байтовый бюджет, не утекает байтами.
+        let b_held = client.try_reserve_bytes(4096).unwrap();
+        let waiter = {
+            let c = Arc::clone(&client);
+            tokio::spawn(async move { c.reserve_bytes(1024).await })
+        };
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        waiter.abort();
+        let _ = waiter.await;
+        drop(b_held);
+        let full_bytes = client
+            .try_reserve_bytes(4096)
+            .expect("байтовый бюджет восстановлен полностью");
+        drop(full_bytes);
     }
 }

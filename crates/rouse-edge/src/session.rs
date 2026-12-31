@@ -252,7 +252,7 @@ pub async fn run_stream_session_with_telemetry<S: EdgeStream>(
                                     Some(BatchState::Done(ack)) => {
                                         batch_span.set_bool("rouse.deduplicated", true);
                                         // Повтор уже окончательно обработанного батча в сессии:
-                                        // подтверждаем из кэша без повторного INSERT в ClickHouse.
+                                        // подтверждаем из кэша без повторного запроса в ClickHouse.
                                         if let Err(err) = stream.send_response(EdgeResponse::Ack {
                                             sequence,
                                             ack: ack.clone(),
@@ -332,13 +332,13 @@ pub async fn run_stream_session_with_telemetry<S: EdgeStream>(
                                         let tx = done_tx.clone();
                                         let batch_parent = batch_span.context();
                                         tasks.spawn(batch_span.instrument(async move {
-                                            let insert = crate::upstream::StreamInsert {
+                                            let stream_query = crate::upstream::StreamQuery {
                                                 metadata,
                                                 payload,
                                                 sql_query,
                                                 query_params,
                                             };
-                                            let ack = up.execute_insert(insert, &query_id, byte_permit, cancel, batch_parent.as_ref()).await;
+                                            let ack = up.execute_stream_query(stream_query, &query_id, byte_permit, cancel, batch_parent.as_ref()).await;
                                             let _ = tx.send((batch_id, ack)).await;
                                         }));
                                     }

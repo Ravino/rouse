@@ -118,6 +118,35 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 завершение сессии не отправляют `KILL QUERY` — зависший запрос догорает на самом ClickHouse.
 При `true` сохраняется прежнее поведение.
 
+**Учётные данные ClickHouse на Edge и очереди admission.** Edge не строит SQL `INSERT` сам: для
+стрим-кадров он прозрачно отправляет в ClickHouse `POST` с готовым `sql_query` из кадра и для отмены
+шлёт только `KILL QUERY ... ASYNC`. Учётные данные задаются отдельно для стрима и для `KILL`:
+- `upstream_username` (дефолт `"default"`, пустая строка — без auth) и `upstream_password` (дефолт `""`) —
+  fallback для авторизации HTTP reverse-proxy, если внешний клиент не прислал свои
+  `Authorization` / `x-clickhouse-user` / `x-clickhouse-key` или `?user=`/`password=` в URL.
+- `insert_username` (`Option<String>`, дефолт не задан; пустая/пробельная строка = не задан) и
+  `insert_password` (дефолт `""`) — учётка для запросов из стрим-кадров агентов. Не задана —
+  берётся `upstream_username`/`upstream_password`.
+- `kill_username` (`Option<String>`, дефолт не задан; пустая/пробельная строка = не задан) и
+  `kill_password` (дефолт `""`) — учётка для `KILL QUERY`. Не задана — берётся эффективная
+  учётка вставки (`insert_auth`, включая её fallback на `upstream_username`). Поэтому при дефолтах
+  KILL идёт от того же пользователя, что и запрос, и может убить собственный запрос без доп. прав.
+  Если `kill_username` задан отдельно и отличается от пользователя запроса, ему в ClickHouse нужна
+  глобальная привилегия `KILL QUERY` (уровень `GLOBAL` в `system.privileges`):
+  `GRANT KILL QUERY ON *.* TO <kill_user>;` (иначе ClickHouse вернёт `NOT_ENOUGH_PRIVILEGES`).
+  Все пароли передаются только заголовком `Authorization: Basic ...` (не в URL query) и маскируются
+  в `Debug` конфига.
+
+Очередь HTTP reverse-proxy перед ClickHouse (`max_concurrent_requests`, дефолт `256`) ограничена:
+- `max_queued_requests` (дефолт `1024`) — максимум HTTP-запросов, одновременно ожидающих свободный
+  активный слот. При `max_queued_requests = 0` очередь выключена: при занятых слотах сразу `429` +
+  `Retry-After`. При переполнении очереди — также мгновенный `429` + `Retry-After`, без чтения тела.
+- `admission_timeout_ms` (дефолт `50`) — единый предел ожидания слота и байтового бюджета
+  (`max_buffer_bytes`, дефолт `512 MiB`) в очереди. Таймаут — честный `429` + `Retry-After`
+  (`retry_after_secs`, дефолт `1`). При `admission_timeout_ms = 0` ожидание отключено. На Edge
+  чужие HTTP-запросы никогда не склеиваются в общие батчи. Все лимиты активных запросов общие для
+  HTTP reverse-proxy и стримов (`max_concurrent_requests`).
+
 > **Важно:** при запуске `rouse-agent` восстанавливает конфигурацию и WAL из `outbox_dir`
 > и только после этого открывает входящие HTTP (`127.0.0.1:13380` по умолчанию), gRPC и UDP-порты
 > (раздельные или единый `ingress.listen_unified`).

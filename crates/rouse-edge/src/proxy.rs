@@ -1,7 +1,8 @@
 //! Прямое HTTP-проксирование запросов в ClickHouse поверх Hyper 1 + reqwest.
 //!
 //! Поддерживает стриминг тела запроса и ответа без полной буферизации в памяти,
-//! строгий admission-лимит (`429`/`503` + `Retry-After`), удаление hop-by-hop заголовков
+//! ограниченную очередь ожидания слота admission (`max_queued_requests`) с общим дедлайном
+//! `admission_timeout_ms` (`429`/`503` + `Retry-After`), удаление hop-by-hop заголовков
 //! и отмену upstream-запроса (`KILL QUERY ... ASYNC`) при отключении клиента.
 
 use std::pin::Pin;
@@ -255,8 +256,37 @@ pub async fn proxy_http_with_telemetry(
         ));
     }
 
-    let permit = match upstream.try_acquire().await {
+    // Единый дедлайн admission на ожидание активного слота и байтового бюджета вместе,
+    // чтобы клиент не ждал суммарно дольше `admission_timeout_ms`. Без слота тело клиента
+    // из сокета не читается и не накапливается в памяти.
+    let admission_timeout = upstream.admission_timeout();
+    let admission_deadline = tokio::time::Instant::now() + admission_timeout;
+    let permit = match upstream.try_acquire_now() {
         Ok(permit) => permit,
+        Err(UpstreamError::Overloaded) if !admission_timeout.is_zero() => {
+            let Ok(queue_permit) = upstream.try_acquire_queue_slot() else {
+                telemetry.inc_backpressure(Transport::Http, BackpressureReason::AdmissionTimeout);
+                return timer.complete_response(EdgeBody::overloaded(retry_after_secs));
+            };
+            let waited =
+                tokio::time::timeout_at(admission_deadline, upstream.acquire_permit(None)).await;
+            // Место в очереди освобождается при получении слота, таймауте или отмене future (RAII).
+            drop(queue_permit);
+            match waited {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(UpstreamError::Overloaded)) | Err(_) => {
+                    telemetry
+                        .inc_backpressure(Transport::Http, BackpressureReason::AdmissionTimeout);
+                    return timer.complete_response(EdgeBody::overloaded(retry_after_secs));
+                }
+                Ok(Err(_)) => {
+                    return timer.complete_response(EdgeBody::text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "rouse-edge: upstream unavailable",
+                    ));
+                }
+            }
+        }
         Err(UpstreamError::Overloaded) => {
             telemetry.inc_backpressure(Transport::Http, BackpressureReason::AdmissionTimeout);
             return timer.complete_response(EdgeBody::overloaded(retry_after_secs));
@@ -274,13 +304,16 @@ pub async fn proxy_http_with_telemetry(
         None if !req.headers().contains_key(TRANSFER_ENCODING) => 0,
         None => CHUNKED_IO_RESERVE_BYTES.min(max_body),
     };
-    let byte_permit = match upstream.try_reserve_bytes(reserve_bytes) {
-        Ok(p) => p,
-        Err(_) => {
-            telemetry.inc_backpressure(Transport::Http, BackpressureReason::BufferBytes);
-            return timer.complete_response(EdgeBody::overloaded(retry_after_secs));
-        }
-    };
+    let byte_permit =
+        match tokio::time::timeout_at(admission_deadline, upstream.reserve_bytes(reserve_bytes))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) | Err(_) => {
+                telemetry.inc_backpressure(Transport::Http, BackpressureReason::BufferBytes);
+                return timer.complete_response(EdgeBody::overloaded(retry_after_secs));
+            }
+        };
     let too_large = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (parts, body) = req.into_parts();
@@ -322,11 +355,15 @@ pub async fn proxy_http_with_telemetry(
     if let Some(ctx) = clickhouse_proxy_span.context() {
         rouse_telemetry::otel::inject_into_headers(&mut headers, &ctx);
     }
-    if !headers.contains_key(hyper::header::AUTHORIZATION)
-        && headers.get("x-clickhouse-user").is_none()
-        && let Some(auth) = upstream.default_auth_header()
-    {
-        headers.insert(hyper::header::AUTHORIZATION, auth);
+    // Авторизация внешнего клиента не перезаписывается (учитываются и URL `?user=`/`password=`).
+    let url_has_credentials = parts.uri.query().is_some_and(|q| {
+        q.split('&').any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            matches!(key, "user" | "password")
+        })
+    });
+    if !url_has_credentials {
+        upstream.apply_auth(&mut headers);
     }
 
     // Стримим тело запроса без полной буферизации, считая фактически прочитанные байты

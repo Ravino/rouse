@@ -65,7 +65,7 @@ pub enum EdgeRequest {
         metadata: Box<BatchMetadata>,
         /// Полезная нагрузка (уже сжатая в соответствии с `metadata.compression`).
         payload: Bytes,
-        /// Готовый SQL INSERT от агента (Edge выполняет без разбора формата).
+        /// Готовый SQL-запрос от агента (Edge выполняет как есть, без разбора SQL).
         sql_query: String,
         /// Дополнительные URL-параметры запроса к ClickHouse из кадра.
         query_params: Vec<(String, String)>,
@@ -207,7 +207,7 @@ pub struct EdgeTlsConfig {
 }
 
 /// Конфигурация Rouse Edge (TOML/YAML).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EdgeConfig {
     /// Адрес прослушивания HTTP/1.1 + HTTP/2 (gRPC) + capability endpoint и, без TLS
     /// и отдельного `listen_meow`, также TCP Meow по префиксу `RSM1` (по умолчанию `0.0.0.0:8123`).
@@ -225,9 +225,29 @@ pub struct EdgeConfig {
     /// Пароль upstream.
     #[serde(default)]
     pub upstream_password: String,
+    /// Учётная запись ClickHouse для SQL-запросов из стрим-кадров агентов (RouseStream).
+    /// `None` или пустая (в т.ч. из пробелов) строка — используется прежний
+    /// `upstream_username`/`upstream_password`. На HTTP reverse-proxy не влияет.
+    #[serde(default)]
+    pub insert_username: Option<String>,
+    /// Пароль `insert_username` (передаётся только заголовком `Authorization: Basic ...`).
+    #[serde(default)]
+    pub insert_password: String,
+    /// Учётная запись ClickHouse для системной команды `KILL QUERY ... ASYNC`.
+    /// `None` или пустая (в т.ч. из пробелов) строка — используется эффективная учётка
+    /// стрим-запросов (`insert_auth` с учётом её fallback на `default_auth`).
+    #[serde(default)]
+    pub kill_username: Option<String>,
+    /// Пароль `kill_username` (только заголовок `Authorization`, никогда не URL query).
+    #[serde(default)]
+    pub kill_password: String,
     /// Максимум одновременно выполняемых запросов к ClickHouse.
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent_requests: usize,
+    /// Максимальное число HTTP-запросов reverse-proxy, ожидающих свободный активный слот
+    /// ClickHouse. `0` отключает очередь: при занятых слотах сразу отдаётся `429` + `Retry-After`.
+    #[serde(default = "default_max_queued_requests")]
+    pub max_queued_requests: usize,
     /// Максимальный размер одного батча.
     #[serde(default = "default_max_batch_bytes")]
     pub max_batch_bytes: usize,
@@ -275,6 +295,10 @@ fn default_upstream() -> String {
     "http://127.0.0.1:8124".to_owned()
 }
 
+fn default_max_queued_requests() -> usize {
+    1024
+}
+
 fn default_max_concurrent() -> usize {
     256
 }
@@ -315,6 +339,37 @@ fn default_upstream_user() -> String {
     "default".to_owned()
 }
 
+impl std::fmt::Debug for EdgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn masked(secret: &str) -> &'static str {
+            if secret.is_empty() { "" } else { "***" }
+        }
+        f.debug_struct("EdgeConfig")
+            .field("listen", &self.listen)
+            .field("listen_meow", &self.listen_meow)
+            .field("upstream", &self.upstream)
+            .field("upstream_username", &self.upstream_username)
+            .field("upstream_password", &masked(&self.upstream_password))
+            .field("insert_username", &self.insert_username)
+            .field("insert_password", &masked(&self.insert_password))
+            .field("kill_username", &self.kill_username)
+            .field("kill_password", &masked(&self.kill_password))
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("max_queued_requests", &self.max_queued_requests)
+            .field("max_batch_bytes", &self.max_batch_bytes)
+            .field("max_buffer_bytes", &self.max_buffer_bytes)
+            .field("max_in_flight_batches", &self.max_in_flight_batches)
+            .field("max_in_flight_bytes", &self.max_in_flight_bytes)
+            .field("admission_timeout_ms", &self.admission_timeout_ms)
+            .field("retry_after_secs", &self.retry_after_secs)
+            .field("upstream_timeout_secs", &self.upstream_timeout_secs)
+            .field("kill_query_on_cancel", &self.kill_query_on_cancel)
+            .field("tls", &self.tls)
+            .field("otel", &self.otel)
+            .finish()
+    }
+}
+
 impl EdgeConfig {
     /// Возвращает конфигурацию по умолчанию.
     pub fn default_with_upstream(upstream: impl Into<String>) -> Self {
@@ -324,7 +379,12 @@ impl EdgeConfig {
             upstream: upstream.into(),
             upstream_username: default_upstream_user(),
             upstream_password: String::new(),
+            insert_username: None,
+            insert_password: String::new(),
+            kill_username: None,
+            kill_password: String::new(),
             max_concurrent_requests: default_max_concurrent(),
+            max_queued_requests: default_max_queued_requests(),
             max_batch_bytes: default_max_batch_bytes(),
             max_buffer_bytes: default_max_buffer_bytes(),
             max_in_flight_batches: default_max_in_flight_batches(),
@@ -572,10 +632,41 @@ mod tests {
     }
 
     #[test]
+    fn queue_zero_and_auth_credentials_parse_and_mask_passwords() {
+        let cfg: EdgeConfig = toml::from_str(
+            r#"
+max_queued_requests = 0
+upstream_password = "up-secret"
+insert_username = "writer"
+insert_password = "insert-secret"
+kill_username = "killer"
+kill_password = "kill-secret"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_ok(), "max_queued_requests = 0 валиден");
+        assert_eq!(cfg.max_queued_requests, 0);
+        let debug = format!("{cfg:?}");
+        for secret in ["up-secret", "insert-secret", "kill-secret"] {
+            assert!(!debug.contains(secret), "пароль утёк в Debug: {debug}");
+        }
+        assert!(debug.contains("***"));
+        assert!(debug.contains("writer"));
+
+        let default_cfg: EdgeConfig = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.max_queued_requests, 1024);
+        assert_eq!(default_cfg.insert_username, None);
+        assert_eq!(default_cfg.kill_username, None);
+    }
+
+    #[test]
     fn example_toml_parses_and_validates() {
         let config: EdgeConfig = toml::from_str(EdgeConfig::default_toml_example()).unwrap();
         assert!(config.validate().is_ok());
         assert_eq!(config.max_concurrent_requests, 256);
+        assert_eq!(config.max_queued_requests, 1024);
+        assert_eq!(config.insert_username, None);
+        assert_eq!(config.kill_username, None);
         assert_eq!(config.listen, "0.0.0.0:8123".parse().unwrap());
         assert_eq!(config.upstream, "http://127.0.0.1:8124");
         assert!(config.listen_meow.is_none());

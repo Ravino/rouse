@@ -775,7 +775,7 @@ fn start_edge_attempt_span(batch: &EgressBatch) -> OtelSpan {
         span.set_str("db.operation.name", "INSERT");
         span.set_str("rouse.target", "edge");
         span.set_u64("rouse.attempt", u64::from(batch.attempt));
-        // Фактический `query_id` ClickHouse генерируется на стороне Edge в `execute_insert`.
+        // Фактический `query_id` ClickHouse генерируется на стороне Edge в `execute_stream_query`.
         span.set_string("rouse.agent_query_id", batch.query_id.clone());
         if let Some(pool) = batch.trace_pool() {
             span.set_str("rouse.pool", pool);

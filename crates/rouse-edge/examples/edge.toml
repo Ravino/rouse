@@ -14,8 +14,26 @@ upstream = "http://127.0.0.1:8124"
 upstream_username = "default"
 upstream_password = ""
 
+# Опциональная учётка ClickHouse для SQL-запросов из стрим-кадров агентов (RouseStream).
+# Не задана или пустая строка — используется upstream_username/upstream_password.
+# Пароль передаётся только заголовком Authorization: Basic (не в URL query).
+# insert_username = "writer"
+# insert_password = ""
+
+# Опциональная учётка ClickHouse для системной команды KILL QUERY ... ASYNC.
+# Не задана или пустая строка — KILL идёт под эффективной учёткой вставки (insert_username,
+# либо upstream_username), поэтому отдельные права на чужие запросы не нужны.
+# Если kill_user отличается от пользователя запроса, ему в ClickHouse нужна привилегия
+# уровня GLOBAL `KILL QUERY` (проверено по system.privileges на CH 26.12):
+#   GRANT KILL QUERY ON *.* TO killer;
+# kill_username = "killer"
+# kill_password = ""
+
 # Жёсткий лимит одновременных запросов к ClickHouse (общий для HTTP-прокси и RouseStream)
 max_concurrent_requests = 256
+# Максимум HTTP-запросов reverse-proxy в очереди ожидания свободного слота ClickHouse.
+# 0 отключает очередь: при занятых слотах запрос сразу получает 429 + Retry-After.
+max_queued_requests = 1024
 max_batch_bytes = 67108864
 max_buffer_bytes = 536870912
 
@@ -23,7 +41,8 @@ max_buffer_bytes = 536870912
 max_in_flight_batches = 1024
 max_in_flight_bytes = 536870912
 
-# Сколько ждать свободный слот ClickHouse перед ответом 429/503 + Retry-After (мс)
+# Сколько мс максимум ждать свободный слот ClickHouse и байтовый бюджет в очереди HTTP-прокси
+# перед ответом 429 + Retry-After (0 — не ждать: отказ сразу, если активный слот занят).
 admission_timeout_ms = 50
 retry_after_secs = 1
 upstream_timeout_secs = 300

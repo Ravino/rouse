@@ -190,7 +190,7 @@ impl BackpressureReason {
 pub enum UpstreamOperation {
     /// Прямое HTTP-проксирование запроса.
     Proxy,
-    /// Выполнение INSERT батча RouseStream.
+    /// Выполнение SQL-запроса батча RouseStream (label `insert` сохранён для совместимости метрик).
     Insert,
     /// Выполнение `KILL QUERY ... ASYNC`.
     KillQuery,
