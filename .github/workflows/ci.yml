@@ -123,12 +123,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # m14_churn, m14_churn_scale, m14_p2p (rouse-p2p) и m14_live_p2p (rouse-agent, group
-          # p2p-swarm max-threads=1) исключены из общих ног и вынесены в отдельные параллельные ноги.
+          # m14_churn, m14_churn_scale, m14_p2p (rouse-p2p), m14_live_p2p (rouse-agent) и два
+          # 10k-соединений soak-теста rouse-edge вынесены в отдельные параллельные ноги, чтобы
+          # сериализованные/долгие сюиты не держали общий прогон default/all-features.
           - name: default
             package-flags: --workspace
             feature-flags: ''
-            test-filter: not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))
+            test-filter: (not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))) and (not (test(=smoke_10k_tcp_meow_connections_without_memory_explosion) | test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)))
             test-jobs: '4'
             scope: workspace
             trigger: ''
@@ -136,7 +137,7 @@ jobs:
           - name: all-features
             package-flags: --workspace
             feature-flags: --all-features
-            test-filter: not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))
+            test-filter: (not (binary(m14_churn) | binary(m14_churn_scale) | binary(m14_p2p) | binary(m14_live_p2p))) and (not (test(=smoke_10k_tcp_meow_connections_without_memory_explosion) | test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)))
             test-jobs: '4'
             scope: workspace
             trigger: ''
@@ -176,6 +177,24 @@ jobs:
             test-jobs: '2'
             scope: trigger
             trigger: rouse-agent rouse-control
+            save-cache: false
+          - name: soak-10k-smoke
+            # 10k-штурм backlog изолирован на своём раннере (117с в общем прогоне default).
+            package-flags: -p rouse-edge
+            feature-flags: ''
+            test-filter: test(=smoke_10k_tcp_meow_connections_without_memory_explosion)
+            test-jobs: '1'
+            scope: trigger
+            trigger: rouse-edge
+            save-cache: false
+          - name: soak-10k-traffic
+            # Отдельная нога от smoke, чтобы два штурма по 10k соединений не делили backlog/порты.
+            package-flags: -p rouse-edge
+            feature-flags: ''
+            test-filter: test(=process_10k_meow_connections_traffic_rss_and_no_permit_leak)
+            test-jobs: '1'
+            scope: trigger
+            trigger: rouse-edge
             save-cache: false
     steps:
       - uses: actions/checkout@v4

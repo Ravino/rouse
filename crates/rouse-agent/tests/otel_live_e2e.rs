@@ -142,6 +142,75 @@ fn assert_agent_edge_proxy_chain<'a>(
     agent_attempt
 }
 
+/// Непаникующий предикат: в срезе уже доставлены экспортёром все спаны, которые
+/// проверяет `assert_agent_edge_proxy_chain` и последующие проверки `ch.query_id`.
+fn agent_edge_proxy_chain_ready(
+    spans: &[CollectedSpan],
+    trace_id_hex: &str,
+    attempt_span_id_hex: &str,
+    ch_parent_span_id: [u8; 8],
+) -> bool {
+    let (Some(expected_trace), Some(expected_attempt)) =
+        (unhex::<16>(trace_id_hex), unhex::<8>(attempt_span_id_hex))
+    else {
+        return false;
+    };
+    let trace_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| s.trace_id == expected_trace)
+        .collect();
+    let find_in_trace = |service: &str, name: &str| {
+        trace_spans
+            .iter()
+            .find(|s| s.service_name == service && s.name == name)
+            .copied()
+    };
+    if find_in_trace("rouse-agent", "rouse.ingress.receive").is_none() {
+        return false;
+    }
+    let Some(wal_append) = find_in_trace("rouse-agent", "rouse.wal.append") else {
+        return false;
+    };
+    let has_group_sync = spans.iter().any(|s| {
+        s.service_name == "rouse-agent"
+            && s.name == "rouse.wal.group_sync"
+            && s.links
+                .iter()
+                .any(|(tid, sid)| *tid == expected_trace && *sid == wal_append.span_id)
+    });
+    if !has_group_sync {
+        return false;
+    }
+    let Some(agent_attempt) = trace_spans.iter().copied().find(|s| {
+        s.service_name == "rouse-agent"
+            && s.name == "rouse.ch_insert_attempt"
+            && s.span_id == expected_attempt
+    }) else {
+        return false;
+    };
+    let has_delivery = trace_spans.iter().any(|s| {
+        s.service_name == "rouse-agent"
+            && s.name == "rouse.delivery"
+            && s.span_id == agent_attempt.parent_span_id
+    });
+    if !has_delivery {
+        return false;
+    }
+    let Some(edge_proxy) = trace_spans.iter().find(|s| {
+        s.service_name == "rouse-edge"
+            && s.name == "rouse.edge.http_proxy"
+            && s.parent_span_id == expected_attempt
+    }) else {
+        return false;
+    };
+    trace_spans.iter().any(|s| {
+        s.service_name == "rouse-edge"
+            && s.name == "rouse.edge.clickhouse"
+            && s.parent_span_id == edge_proxy.span_id
+            && s.span_id == ch_parent_span_id
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_agent_restart_continues_trace_from_wal_v2() {
     let dir = tempfile::tempdir().unwrap();
@@ -260,12 +329,37 @@ async fn live_agent_restart_continues_trace_from_wal_v2() {
             .contains("FORMAT Native")
     );
 
-    let all_spans = collector.spans();
-    let attempt = assert_agent_edge_proxy_chain(
-        &all_spans,
-        REMOTE_TRACE_ID,
-        &post_restart_attempt.span_id_hex(),
-    );
+    let (ch_trace, ch_parent) = parse_traceparent(
+        delivered
+            .traceparent
+            .as_deref()
+            .expect("Edge передаёт W3C traceparent в ClickHouse"),
+    )
+    .unwrap();
+
+    // HTTP-запрос в mock CH приходит раньше, чем batch-экспортёр доставляет спаны в коллектор.
+    // Ждём появления всех проверяемых спанов цепочки этой попытки, затем строго проверяем их.
+    let attempt_hex = post_restart_attempt.span_id_hex();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let all_spans = loop {
+        let spans = collector.spans();
+        if agent_edge_proxy_chain_ready(&spans, REMOTE_TRACE_ID, &attempt_hex, ch_parent) {
+            break spans;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let mut seen: Vec<String> = spans
+                .iter()
+                .map(|s| format!("{}:{}", s.service_name, s.name))
+                .collect();
+            seen.sort();
+            seen.dedup();
+            panic!(
+                "таймаут ожидания цепочки спанов для попытки {attempt_hex}; видны спаны: {seen:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let attempt = assert_agent_edge_proxy_chain(&all_spans, REMOTE_TRACE_ID, &attempt_hex);
     let all_refs: Vec<_> = all_spans.iter().collect();
     // Контекст WAL v2 пережил рестарт: delivery после рестарта ссылается на исходный wal.append.
     let post_restart_delivery = all_refs
@@ -288,13 +382,6 @@ async fn live_agent_restart_continues_trace_from_wal_v2() {
         "запись после рестарта восстанавливается из WAL без повторного ingress"
     );
 
-    let (ch_trace, ch_parent) = parse_traceparent(
-        delivered
-            .traceparent
-            .as_deref()
-            .expect("Edge передаёт W3C traceparent в ClickHouse"),
-    )
-    .unwrap();
     assert_eq!(ch_trace, attempt.trace_id);
     let edge_ch = all_refs
         .iter()
