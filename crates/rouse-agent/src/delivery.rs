@@ -17,7 +17,8 @@ use rouse_codec::arrow::decode_arrow_ipc;
 use rouse_codec::clickhouse::encode_clickhouse_batch;
 use rouse_codec::native_scan::{NativeRejectReason, scan_native};
 use rouse_core::{
-    AckStatus, BatchId, BatchMetadata, BundleHash, Compression, PayloadFormat, StorageBackend,
+    AckStatus, BatchId, BatchMetadata, BundleHash, Compression, DeliveryAck, PayloadFormat,
+    StorageBackend,
 };
 use rouse_store::{
     BodyKind, DlqReason, Durability, InMemoryOutbox, NewOutboxEntry, Outbox, OutboxEntry,
@@ -28,8 +29,11 @@ use tokio::task::JoinSet;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-use crate::egress::{Egress, EgressBatch, EgressError, EgressTarget, InsertFormat};
-use crate::telemetry::{ChErrorClass, Telemetry};
+use crate::egress::{
+    Egress, EgressBatch, EgressError, EgressTarget, InsertFormat, is_deferred_retry_ch_error,
+    is_value_parse_failure,
+};
+use crate::telemetry::{ChErrorClass, Telemetry, ValueDropReason};
 
 mod coalesce;
 
@@ -46,6 +50,10 @@ static NATIVE_DROP_LOG_WINDOW_SEC: [AtomicU64; 4] = [
     AtomicU64::new(0),
 ];
 
+/// Окна rate-limit логов выброшенных в «/dev/null» мусорных пакетов доставки: 1 строка/с на `reason`.
+static VALUE_DROP_LOG_WINDOW_SEC: [AtomicU64; 3] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
 struct DroppedNative {
     batch_id: BatchId,
     sequence: u64,
@@ -59,19 +67,26 @@ fn is_native_wire(entry: &OutboxEntry) -> bool {
     entry.body_kind == BodyKind::Standard && entry.metadata.format == PayloadFormat::Native
 }
 
-fn should_log_native_drop(reason: NativeRejectReason) -> bool {
+fn should_log_in_window(slot: &AtomicU64) -> bool {
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if now_sec == 0 {
         return false;
     }
-    let slot = &NATIVE_DROP_LOG_WINDOW_SEC[reason.index()];
     let prev = slot.load(Ordering::Relaxed);
     now_sec > prev
         && slot
             .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+}
+
+fn should_log_native_drop(reason: NativeRejectReason) -> bool {
+    should_log_in_window(&NATIVE_DROP_LOG_WINDOW_SEC[reason.index()])
+}
+
+fn should_log_value_drop(reason: ValueDropReason) -> bool {
+    should_log_in_window(&VALUE_DROP_LOG_WINDOW_SEC[reason.index()])
 }
 
 /// Верхний предел базовой паузы перед повторным чтением Outbox после исчерпания попыток.
@@ -101,8 +116,9 @@ pub struct DeliveryConfig {
     pub output_format: PayloadFormat,
     /// Сжатие тела HTTP-запроса.
     pub compression: Compression,
-    /// Максимум попыток на один батч за один цикл доставки (`0` — до успеха или shutdown).
-    /// При исчерпании попыток запись остаётся в Outbox и перечитывается после паузы с backoff.
+    /// Максимум попыток на один узел дерева 252-сплиттера за один цикл (`0` — до успеха или shutdown).
+    /// Корневые одиночные и merged батчи при временных ошибках/backpressure не спят в задаче:
+    /// сразу переходят в `Pending` и повторяются отложенным перечитыванием Outbox без занятия слота.
     pub max_attempts: u32,
     /// Начальная задержка экспоненциального backoff.
     pub initial_backoff: Duration,
@@ -202,7 +218,10 @@ struct PendingReread {
 impl PendingReread {
     /// Рассчитывает паузу перед повторным чтением с учётом роста циклов и `retry_after` зависших батчей.
     fn next_delay(&mut self, initial: Duration, max: Duration) -> Duration {
-        let delay = backoff_with_jitter(self.round, initial, max.min(MAX_PENDING_REREAD_BACKOFF));
+        // Обрезаем уже джиттерованный базовый backoff: иначе множитель до 1.5 после clamp'а
+        // позволял бы базовой паузе превысить `min(max_backoff, MAX_PENDING_REREAD_BACKOFF)`.
+        let base_cap = max.min(MAX_PENDING_REREAD_BACKOFF);
+        let delay = backoff_with_jitter(self.round, initial, base_cap).min(base_cap);
         self.round = self.round.saturating_add(1);
         self.backoff_needed = false;
         let retry_after = self
@@ -714,10 +733,28 @@ where
 
             if reread.backoff_needed {
                 let delay = reread.next_delay(self.config.initial_backoff, self.config.max_backoff);
-                tokio::select! {
-                    _ = self.cancel.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = sleep_until_opt(buffer.min_deadline()) => {}
+                // Пауза выдерживается полностью до повторного Outbox.read: флаш по дедлайну буфера
+                // может вытолкнуть готовые группы раньше, но не прерывает ожидание зависших кадров.
+                let until = TokioInstant::now() + delay;
+                loop {
+                    if self.cancel.is_cancelled() || TokioInstant::now() >= until {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => break,
+                        _ = tokio::time::sleep_until(until) => break,
+                        _ = sleep_until_opt(buffer.min_deadline()) => {
+                            enqueue_flushed_groups(
+                                &mut ready_groups,
+                                buffer.flush_expired(TokioInstant::now()),
+                                self.telemetry.as_ref(),
+                            );
+                            self.update_batching_gauges(&buffer);
+                        }
+                    }
+                }
+                if self.cancel.is_cancelled() {
+                    break;
                 }
                 enqueue_flushed_groups(
                     &mut ready_groups,
@@ -1618,51 +1655,87 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     let payload = prepared.body;
     let columns = prepared.columns;
     let insert_format = prepared.insert_format;
-    let mut attempt = 0u32;
-    loop {
-        if cancel.is_cancelled() {
-            return UnitCompletion::Cancelled;
-        }
-        let batch = EgressBatch::new(
-            metadata.clone(),
-            payload.clone(),
-            attempt,
-            EgressTarget::DirectHttp,
-        );
-        let batch = match &columns {
-            Some(cols) => batch.with_columns(cols.clone()),
-            None => batch,
-        };
-        let batch = match insert_format {
-            Some(format) => batch.with_insert_format(format),
-            None => batch,
-        };
-        let batch = if is_merged {
-            batch.with_pinned_insert_block()
-        } else {
-            batch
-        };
-        #[cfg(feature = "otel")]
-        let batch = batch.with_trace(
-            delivery_ctx.clone(),
-            route.as_ref().map(|route| route.pool_id.clone()),
-        );
-        let attempt_started = std::time::Instant::now();
-        let send_result = match (&router, &route) {
-            (Some(router), Some(route)) => router.send(route, batch).await,
-            _ => egress.send(batch).await,
-        };
-        if let Some(t) = telemetry {
-            t.observe_delivery_attempt(attempt_started.elapsed());
-        }
-        match send_result {
-            Ok(ack) => match ack.status {
-                AckStatus::Delivered => {
-                    return from_entry_completion(
-                        complete_unit_ids(outbox, &constituent_ids, config, cancel, observers)
-                            .await,
-                    );
+    let attempt = 0u32;
+    if cancel.is_cancelled() {
+        return UnitCompletion::Cancelled;
+    }
+    let batch = EgressBatch::new(
+        metadata.clone(),
+        payload.clone(),
+        attempt,
+        EgressTarget::DirectHttp,
+    );
+    let batch = match &columns {
+        Some(cols) => batch.with_columns(cols.clone()),
+        None => batch,
+    };
+    let batch = match insert_format {
+        Some(format) => batch.with_insert_format(format),
+        None => batch,
+    };
+    let batch = if is_merged {
+        batch.with_pinned_insert_block()
+    } else {
+        batch
+    };
+    #[cfg(feature = "otel")]
+    let batch = batch.with_trace(
+        delivery_ctx.clone(),
+        route.as_ref().map(|route| route.pool_id.clone()),
+    );
+    let attempt_started = std::time::Instant::now();
+    let send_result = match (&router, &route) {
+        (Some(router), Some(route)) => router.send(route, batch).await,
+        _ => egress.send(batch).await,
+    };
+    if let Some(t) = telemetry {
+        t.observe_delivery_attempt(attempt_started.elapsed());
+    }
+    match send_result {
+        Ok(ack) => {
+            if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
+                // Стрим Edge передаёт 60/242/Max query size с AckStatus::Permanent: не DLQ, а отложенный ретрай.
+                if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Transient);
+                    }
+                    delivery.set_error("deferred_retry_ack");
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "transient");
+                    return UnitCompletion::Pending {
+                        retry_after: Some(delay),
+                    };
                 }
+                if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
+                    delivery.set_error("value_parse_ack");
+                    return handle_unit_value_parse(
+                        outbox,
+                        egress,
+                        router,
+                        route.as_ref(),
+                        ValueParseUnit {
+                            entries,
+                            root_body: &payload,
+                            split_layout,
+                            base_metadata: &metadata,
+                            columns: columns.clone(),
+                            insert_format,
+                            is_merged,
+                            code: ack.clickhouse_code,
+                        },
+                        config,
+                        cancel,
+                        observers,
+                        &delivery,
+                        split_out,
+                    )
+                    .await;
+                }
+            }
+            match ack.status {
+                AckStatus::Delivered => from_entry_completion(
+                    complete_unit_ids(outbox, &constituent_ids, config, cancel, observers).await,
+                ),
                 AckStatus::Permanent => {
                     delivery.set_error("permanent_ack");
                     if let Some(t) = telemetry {
@@ -1676,155 +1749,692 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         ack.clickhouse_code,
                         ack.message,
                     );
-                    return from_entry_completion(
+                    from_entry_completion(
                         complete_dlq(outbox, first_batch_id, reason, config, cancel, observers)
                             .await,
-                    );
+                    )
                 }
-                AckStatus::Cancelled => return UnitCompletion::Cancelled,
+                AckStatus::Cancelled => UnitCompletion::Cancelled,
                 AckStatus::Retryable => {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Transient);
                     }
-                    match retry_or_stop(
-                        attempt,
-                        config,
-                        cancel,
-                        observers,
-                        None,
-                        &delivery,
-                        "retryable_ack",
-                    )
-                    .await
-                    {
-                        RetryDecision::Continue => {}
-                        RetryDecision::Cancelled => return UnitCompletion::Cancelled,
-                        RetryDecision::Exhausted => {
-                            return UnitCompletion::Pending { retry_after: None };
-                        }
-                    }
-                }
-            },
-            Err(EgressError::Permanent {
-                http_status,
-                code,
-                message,
-            }) => {
-                delivery.set_error("permanent");
-                if let Some(t) = telemetry {
-                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
-                }
-                if is_merged {
-                    return UnitCompletion::Fallback(entries.to_vec());
-                }
-                let reason = DlqReason::clickhouse_permanent(http_status, code, message);
-                return from_entry_completion(
-                    complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
-                );
-            }
-            Err(EgressError::Config(message)) => {
-                delivery.set_error("config");
-                if is_merged {
-                    return UnitCompletion::Fallback(entries.to_vec());
-                }
-                let reason = DlqReason {
-                    category: "egress_config".to_owned(),
-                    http_status: None,
-                    clickhouse_code: None,
-                    message,
-                };
-                return from_entry_completion(
-                    complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
-                );
-            }
-            Err(EgressError::Cancelled) => return UnitCompletion::Cancelled,
-            Err(err @ EgressError::Backpressure { .. }) if err.is_too_many_partitions_block() => {
-                // Code 252 `Too many partitions for single INSERT block`: сервер гарантированно
-                // не записал ни одного part'а, а повтор того же состава снова превысит лимит 100.
-                delivery.set_error("too_many_partitions_block");
-                if is_merged {
-                    if let Some(t) = telemetry {
-                        t.inc_delivery_ch_error(ChErrorClass::Backpressure);
-                    }
-                    if entries.len() >= 2
-                        && let Some(layout) = split_layout
-                    {
-                        let outcome = run_split_tree(
-                            outbox,
-                            egress,
-                            router,
-                            route.as_ref(),
-                            SplitTreeInput {
-                                entries,
-                                root_body: payload,
-                                layout,
-                                base_metadata: &metadata,
-                                columns: columns.clone(),
-                                insert_format,
-                                max_failed_nodes: MAX_SPLIT_FAILED_NODES,
-                            },
-                            config,
-                            cancel,
-                            observers,
-                            &delivery,
-                        )
-                        .await;
-                        *split_out = Some(outcome.progress);
-                        return outcome.completion;
-                    }
-                    return UnitCompletion::Fallback(entries.to_vec());
-                }
-                // Одиночный кадр сам содержит >100 партиций: повтор тех же неизменных байт число
-                // партиций не уменьшит, поэтому уводим кадр в durable DLQ вместо вечного retry.
-                if let Some(t) = telemetry {
-                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
-                }
-                tracing::warn!(
-                    batch_id = %first_batch_id,
-                    "одиночный INSERT отклонён Code 252 Too many partitions: кадр переводится в durable DLQ"
-                );
-                let reason = DlqReason::clickhouse_permanent(None, Some(252), err.to_string());
-                return from_entry_completion(
-                    complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
-                );
-            }
-            Err(err @ (EgressError::Backpressure { .. } | EgressError::Transient(_))) => {
-                let error_type = err.error_type();
-                let retry_after = match &err {
-                    EgressError::Backpressure { retry_after, .. } => {
-                        if let Some(t) = telemetry {
-                            t.inc_delivery_ch_error(ChErrorClass::Backpressure);
-                        }
-                        Some(*retry_after)
-                    }
-                    EgressError::Transient(_) => {
-                        if let Some(t) = telemetry {
-                            t.inc_delivery_ch_error(ChErrorClass::Transient);
-                        }
-                        None
-                    }
-                    _ => None,
-                };
-                match retry_or_stop(
-                    attempt,
-                    config,
-                    cancel,
-                    observers,
-                    retry_after,
-                    &delivery,
-                    error_type,
-                )
-                .await
-                {
-                    RetryDecision::Continue => {}
-                    RetryDecision::Cancelled => return UnitCompletion::Cancelled,
-                    RetryDecision::Exhausted => {
-                        return UnitCompletion::Pending { retry_after };
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "transient");
+                    UnitCompletion::Pending {
+                        retry_after: Some(delay),
                     }
                 }
             }
         }
-        attempt = attempt.saturating_add(1);
+        Err(EgressError::Permanent {
+            http_status,
+            code,
+            message,
+        }) => {
+            if is_deferred_retry_ch_error(code, &message) {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Transient);
+                }
+                delivery.set_error("deferred_retry_permanent");
+                let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
+                return UnitCompletion::Pending {
+                    retry_after: Some(delay),
+                };
+            }
+            if is_value_parse_failure(code, &message) {
+                delivery.set_error("value_parse");
+                return handle_unit_value_parse(
+                    outbox,
+                    egress,
+                    router,
+                    route.as_ref(),
+                    ValueParseUnit {
+                        entries,
+                        root_body: &payload,
+                        split_layout,
+                        base_metadata: &metadata,
+                        columns: columns.clone(),
+                        insert_format,
+                        is_merged,
+                        code,
+                    },
+                    config,
+                    cancel,
+                    observers,
+                    &delivery,
+                    split_out,
+                )
+                .await;
+            }
+            delivery.set_error("permanent");
+            if let Some(t) = telemetry {
+                t.inc_delivery_ch_error(ChErrorClass::Permanent);
+            }
+            if is_merged {
+                return UnitCompletion::Fallback(entries.to_vec());
+            }
+            let reason = DlqReason::clickhouse_permanent(http_status, code, message);
+            from_entry_completion(
+                complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
+            )
+        }
+        Err(EgressError::Config(message)) => {
+            delivery.set_error("config");
+            if is_merged {
+                return UnitCompletion::Fallback(entries.to_vec());
+            }
+            let reason = DlqReason {
+                category: "egress_config".to_owned(),
+                http_status: None,
+                clickhouse_code: None,
+                message,
+            };
+            from_entry_completion(
+                complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
+            )
+        }
+        Err(EgressError::Cancelled) => UnitCompletion::Cancelled,
+        Err(err @ EgressError::Backpressure { .. }) if err.is_too_many_partitions_block() => {
+            // Code 252 `Too many partitions for single INSERT block`: сервер гарантированно
+            // не записал ни одного part'а, а повтор того же состава снова превысит лимит 100.
+            delivery.set_error("too_many_partitions_block");
+            if is_merged {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                }
+                if entries.len() >= 2
+                    && let Some(layout) = split_layout
+                {
+                    let outcome = run_split_tree(
+                        outbox,
+                        egress,
+                        router,
+                        route.as_ref(),
+                        SplitTreeInput {
+                            entries,
+                            root_body: payload,
+                            layout,
+                            base_metadata: &metadata,
+                            columns: columns.clone(),
+                            insert_format,
+                            max_failed_nodes: MAX_SPLIT_FAILED_NODES,
+                        },
+                        config,
+                        cancel,
+                        observers,
+                        &delivery,
+                    )
+                    .await;
+                    *split_out = Some(outcome.progress);
+                    return outcome.completion;
+                }
+                return UnitCompletion::Fallback(entries.to_vec());
+            }
+            // Одиночный кадр сам содержит >100 партиций: повтор тех же неизменных байт число
+            // партиций не уменьшит, поэтому уводим кадр в durable DLQ вместо вечного retry.
+            if let Some(t) = telemetry {
+                t.inc_delivery_ch_error(ChErrorClass::Permanent);
+            }
+            tracing::warn!(
+                batch_id = %first_batch_id,
+                "одиночный INSERT отклонён Code 252 Too many partitions: кадр переводится в durable DLQ"
+            );
+            let reason = DlqReason::clickhouse_permanent(None, Some(252), err.to_string());
+            from_entry_completion(
+                complete_dlq(outbox, first_batch_id, reason, config, cancel, observers).await,
+            )
+        }
+        Err(err @ (EgressError::Backpressure { .. } | EgressError::Transient(_))) => {
+            // Временная ошибка / перегрузка / 60 / 242 / Max query size / таймаут: освобождаем слот
+            // немедленно, повтор идёт через reread.stranded с экспоненциальной паузой цикла.
+            let retry_after = match &err {
+                EgressError::Backpressure { retry_after, .. } => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                    }
+                    Some(*retry_after)
+                }
+                EgressError::Transient(_) => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Transient);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            delivery.set_error(err.error_type());
+            let delay =
+                note_deferred_retry(observers, retry_after, config, &delivery, err.error_type());
+            UnitCompletion::Pending {
+                retry_after: Some(delay),
+            }
+        }
+    }
+}
+
+/// Расчёт базовой паузы отложенного ретрая (учитывает `retry_after` сервера и стартовый backoff).
+fn deferred_retry_delay(config: &DeliveryConfig, retry_after: Option<Duration>) -> Duration {
+    let base = backoff_with_jitter(0, config.initial_backoff, config.max_backoff);
+    retry_after.map_or(base, |ra| ra.max(base))
+}
+
+/// Фиксирует постановку кадров в отложенный ретрай (метрики/счётчики) и возвращает `retry_after`
+/// для `Pending` (слот задачи освобождается сразу, пауза выдерживается перед повторным `Outbox.read`).
+fn note_deferred_retry(
+    observers: DeliveryObservers<'_>,
+    retry_after: Option<Duration>,
+    config: &DeliveryConfig,
+    delivery: &OtelSpan,
+    error_type: &'static str,
+) -> Duration {
+    observers.stats.retries.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = observers.telemetry {
+        t.inc_delivery_retry();
+    }
+    let delay = deferred_retry_delay(config, retry_after);
+    #[cfg(feature = "otel")]
+    if delivery.is_active() {
+        let _guard = delivery.enter();
+        tracing::event!(
+            name: "retry_scheduled",
+            target: "rouse",
+            tracing::Level::INFO,
+            {
+                "rouse.attempt" = 0u64,
+                "retry_delay_ms" = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                "error.type" = error_type,
+            }
+        );
+    }
+    #[cfg(not(feature = "otel"))]
+    let _ = (delivery, error_type);
+    delay
+}
+
+/// Терминально снимает выброшенные кадры из Outbox через `mark_delivered_many` (тот же путь,
+/// что `ack_dropped_native` и подтверждение доставленных: WAL checkpoint, `Delivered` идемпотентно,
+/// Kafka offsets через completion listener). Повторяет только запись WAL при сбое, без INSERT.
+async fn ack_dropped_value_ids<O: Outbox + ?Sized>(
+    outbox: &O,
+    batch_ids: &[BatchId],
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+) -> EntryCompletion {
+    loop {
+        match outbox.mark_delivered_many(batch_ids).await {
+            Ok(()) => return EntryCompletion::Delivered,
+            Err(OutboxError::Stopped) => return EntryCompletion::Stopped,
+            Err(_) => {
+                observers
+                    .stats
+                    .outbox_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(t) = observers.telemetry {
+                    t.inc_delivery_outbox_error();
+                }
+                match wait_after_outbox_error(config, cancel).await {
+                    EntryCompletion::OutboxRetry => continue,
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
+/// Учёт выброшенного кадра СТРОГО после успешного `mark_delivered_many` (не дублируется при ретраях ack).
+fn record_value_drop(
+    observers: DeliveryObservers<'_>,
+    batch_id: BatchId,
+    sequence: u64,
+    code: Option<u32>,
+) {
+    let reason = ValueDropReason::from_ch_code(code);
+    if let Some(t) = observers.telemetry {
+        t.inc_delivery_value_dropped(reason);
+    }
+    if should_log_value_drop(reason) {
+        tracing::warn!(
+            batch_id = %batch_id,
+            sequence,
+            reason = reason.as_str(),
+            clickhouse_code = ?code,
+            "пакет признан мусорным по ошибке разбора ClickHouse и снят с Outbox без DLQ"
+        );
+    }
+}
+
+struct ValueParseUnit<'a> {
+    entries: &'a [OutboxEntry],
+    root_body: &'a Bytes,
+    split_layout: Option<SplitLayout>,
+    base_metadata: &'a BatchMetadata,
+    columns: Option<Arc<[String]>>,
+    insert_format: Option<InsertFormat>,
+    is_merged: bool,
+    code: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_unit_value_parse<O: Outbox + ?Sized, E: Egress + ?Sized>(
+    outbox: &O,
+    egress: &E,
+    router: Option<&Arc<crate::router::Router>>,
+    route: Option<&crate::router::RouteHandle>,
+    unit: ValueParseUnit<'_>,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+    delivery: &OtelSpan,
+    split_out: &mut Option<SplitProgress>,
+) -> UnitCompletion {
+    if let Some(t) = observers.telemetry {
+        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+    }
+    let ValueParseUnit {
+        entries,
+        root_body,
+        split_layout,
+        base_metadata,
+        columns,
+        insert_format,
+        is_merged,
+        code,
+    } = unit;
+    let Some(first) = entries.first() else {
+        return UnitCompletion::Cancelled;
+    };
+    if !is_merged || entries.len() == 1 {
+        // Одиночный кадр с ошибкой разбора доказанно мусорен — без повторных попыток и без DLQ.
+        return from_entry_completion(
+            drop_single_value_entry(outbox, first, code, config, cancel, observers).await,
+        );
+    }
+    if let Some(layout) = split_layout {
+        let outcome = run_value_parse_window(
+            outbox,
+            egress,
+            router,
+            route,
+            ValueWindowInput {
+                entries,
+                root_body: root_body.clone(),
+                layout,
+                base_metadata,
+                columns,
+                insert_format,
+            },
+            config,
+            cancel,
+            observers,
+            delivery,
+        )
+        .await;
+        *split_out = Some(outcome.progress);
+        return outcome.completion;
+    }
+    // Нет геометрии разреза: страховка через прежний одиночный проход (каждый битый отбросится).
+    UnitCompletion::Fallback(entries.to_vec())
+}
+
+async fn drop_single_value_entry<O: Outbox + ?Sized>(
+    outbox: &O,
+    entry: &OutboxEntry,
+    code: Option<u32>,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+) -> EntryCompletion {
+    let batch_id = entry.metadata.batch_id;
+    let completion = ack_dropped_value_ids(outbox, &[batch_id], config, cancel, observers).await;
+    if completion == EntryCompletion::Delivered {
+        record_value_drop(observers, batch_id, entry.sequence, code);
+    }
+    completion
+}
+
+struct ValueWindowInput<'a> {
+    entries: &'a [OutboxEntry],
+    root_body: Bytes,
+    layout: SplitLayout,
+    base_metadata: &'a BatchMetadata,
+    columns: Option<Arc<[String]>>,
+    insert_format: Option<InsertFormat>,
+}
+
+enum WindowStep {
+    Delivered,
+    ParseFail(Option<u32>),
+    Retry {
+        retry_after: Option<Duration>,
+        class: ChErrorClass,
+    },
+    FallbackPermanent,
+    Cancelled,
+}
+
+fn classify_window_result(res: &Result<DeliveryAck, EgressError>) -> WindowStep {
+    match res {
+        Ok(ack) => match ack.status {
+            AckStatus::Delivered => WindowStep::Delivered,
+            AckStatus::Cancelled => WindowStep::Cancelled,
+            AckStatus::Permanent | AckStatus::Retryable => {
+                if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
+                    return WindowStep::Retry {
+                        retry_after: None,
+                        class: ChErrorClass::Transient,
+                    };
+                }
+                if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
+                    return WindowStep::ParseFail(ack.clickhouse_code);
+                }
+                if ack.status == AckStatus::Permanent {
+                    WindowStep::FallbackPermanent
+                } else {
+                    WindowStep::Retry {
+                        retry_after: None,
+                        class: ChErrorClass::Transient,
+                    }
+                }
+            }
+        },
+        Err(EgressError::Cancelled) => WindowStep::Cancelled,
+        Err(EgressError::Config(_)) => WindowStep::FallbackPermanent,
+        Err(err) if err.is_too_many_partitions_block() => WindowStep::Retry {
+            retry_after: None,
+            class: ChErrorClass::Backpressure,
+        },
+        Err(EgressError::Permanent { code, message, .. }) => {
+            if is_deferred_retry_ch_error(*code, message) {
+                WindowStep::Retry {
+                    retry_after: None,
+                    class: ChErrorClass::Transient,
+                }
+            } else if is_value_parse_failure(*code, message) {
+                WindowStep::ParseFail(*code)
+            } else {
+                WindowStep::FallbackPermanent
+            }
+        }
+        Err(EgressError::Backpressure { retry_after, .. }) => WindowStep::Retry {
+            retry_after: Some(*retry_after),
+            class: ChErrorClass::Backpressure,
+        },
+        Err(EgressError::Transient(_)) => WindowStep::Retry {
+            retry_after: None,
+            class: ChErrorClass::Transient,
+        },
+    }
+}
+
+/// Адаптивное дробление окном для ошибок разбора данных (`is_value_parse_failure`) — общее для
+/// всех `SplitLayout` (`Values`, `RowBinary`, `JSONEachRow`, `Native`, `Arrow`).
+///
+/// Инварианты:
+/// - `pos` монотонно растёт, обработано ровно префикс `[0, pos)` (`resolved`); окно `[pos, end)`;
+/// - при ошибке парсинга окно `>= 2` кадров делится пополам (`chunk /= 2`) на той же `pos`;
+/// - окно из 1 кадра с ошибкой парсинга — доказанный мусор: снимается `mark_delivered_many` без
+///   повторного INSERT и без DLQ, метрика растёт только после успешного ack Outbox;
+/// - успех двигает `pos = end` и возвращает окно к удвоенному размеру (не выше `max_window_cap = n`);
+/// - любая другая ошибка (Backpressure/Transient/Max query size/60/242/Too many parts) выводит из
+///   цикла с `Pending`: доставленные `< pos` уже ack в Outbox, недоставленный хвост остаётся Pending
+///   и уходит в отложенный ретрай без занятого слота. Цикл конечен, т.к. `chunk >= 1` и `pos` растёт.
+#[allow(clippy::too_many_arguments)]
+async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
+    outbox: &O,
+    egress: &E,
+    router: Option<&Arc<crate::router::Router>>,
+    route: Option<&crate::router::RouteHandle>,
+    input: ValueWindowInput<'_>,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+    delivery: &OtelSpan,
+) -> SplitTreeOutcome {
+    let ValueWindowInput {
+        entries,
+        root_body,
+        layout,
+        base_metadata,
+        columns,
+        insert_format,
+    } = input;
+    let n = entries.len();
+    let mut resolved = vec![false; n];
+    let mut resolved_ids: Vec<BatchId> = Vec::new();
+    let mut pos = 0usize;
+    let mut chunk = (n / 2).max(1);
+    let max_window_cap = n.max(1);
+    let mut windows_ok = 0usize;
+    let mut dropped = 0usize;
+    let mut early_completion: Option<UnitCompletion> = None;
+    let format_tag = leaf_format_tag(insert_format, base_metadata.format);
+    let stream = base_metadata.stream.as_str();
+    let telemetry = observers.telemetry;
+
+    while pos < n {
+        if cancel.is_cancelled() {
+            early_completion = Some(UnitCompletion::Cancelled);
+            break;
+        }
+        let end = pos.saturating_add(chunk).min(n);
+        let (body, row_count) =
+            match build_split_node_body(&layout, &root_body, entries, pos, end, base_metadata) {
+                SplitBodyBuild::Ready(body, count) => (body, count),
+                SplitBodyBuild::Unresolvable => break,
+                SplitBodyBuild::Empty => {
+                    match ack_delivered_window_ids(
+                        outbox, entries, pos, end, config, cancel, observers,
+                    )
+                    .await
+                    {
+                        Some(done) => {
+                            early_completion = Some(done);
+                            break;
+                        }
+                        None => {
+                            mark_window_resolved(
+                                &mut resolved,
+                                &mut resolved_ids,
+                                entries,
+                                pos,
+                                end,
+                            );
+                            pos = end;
+                            chunk = (chunk * 2).min(max_window_cap);
+                            continue;
+                        }
+                    }
+                }
+            };
+
+        let mut metadata = base_metadata.clone();
+        metadata.batch_id =
+            split_subset_batch_id(&entries[pos..end], stream, format_tag, columns.as_deref());
+        metadata.row_count = row_count;
+        metadata.uncompressed_bytes = body.len() as u64;
+
+        let batch = EgressBatch::new(metadata, body, 0, EgressTarget::DirectHttp)
+            .with_pinned_insert_block();
+        let batch = match &columns {
+            Some(cols) => batch.with_columns(cols.clone()),
+            None => batch,
+        };
+        let batch = match insert_format {
+            Some(format) => batch.with_insert_format(format),
+            None => batch,
+        };
+        #[cfg(feature = "otel")]
+        let batch = batch.with_trace(delivery.context(), route.map(|r| r.pool_id.clone()));
+        #[cfg(not(feature = "otel"))]
+        let _ = delivery;
+
+        let attempt_started = std::time::Instant::now();
+        let send_result = match (router, route) {
+            (Some(router), Some(route)) => router.send(route, batch).await,
+            _ => egress.send(batch).await,
+        };
+        if let Some(t) = telemetry {
+            t.observe_delivery_attempt(attempt_started.elapsed());
+        }
+
+        match classify_window_result(&send_result) {
+            WindowStep::Delivered => {
+                if let Some(done) =
+                    ack_delivered_window_ids(outbox, entries, pos, end, config, cancel, observers)
+                        .await
+                {
+                    early_completion = Some(done);
+                    break;
+                }
+                mark_window_resolved(&mut resolved, &mut resolved_ids, entries, pos, end);
+                windows_ok += 1;
+                pos = end;
+                chunk = (chunk * 2).min(max_window_cap);
+            }
+            WindowStep::ParseFail(code) => {
+                if end - pos >= 2 {
+                    chunk = (chunk / 2).max(1);
+                    continue;
+                }
+                let entry = &entries[pos];
+                match drop_single_value_entry(outbox, entry, code, config, cancel, observers).await
+                {
+                    EntryCompletion::Delivered => {
+                        resolved[pos] = true;
+                        resolved_ids.push(entry.metadata.batch_id);
+                        dropped += 1;
+                        pos += 1;
+                        chunk = (chunk * 2).min(max_window_cap);
+                    }
+                    EntryCompletion::Cancelled => {
+                        early_completion = Some(UnitCompletion::Cancelled);
+                        break;
+                    }
+                    EntryCompletion::Stopped => {
+                        early_completion = Some(UnitCompletion::Stopped);
+                        break;
+                    }
+                    _ => {
+                        early_completion = Some(UnitCompletion::OutboxRetry);
+                        break;
+                    }
+                }
+            }
+            WindowStep::Retry { retry_after, class } => {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(class);
+                }
+                let delay = note_deferred_retry(
+                    observers,
+                    retry_after,
+                    config,
+                    delivery,
+                    if class == ChErrorClass::Backpressure {
+                        "backpressure"
+                    } else {
+                        "transient"
+                    },
+                );
+                early_completion = Some(UnitCompletion::Pending {
+                    retry_after: Some(delay),
+                });
+                break;
+            }
+            WindowStep::FallbackPermanent => {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                break;
+            }
+            WindowStep::Cancelled => {
+                early_completion = Some(UnitCompletion::Cancelled);
+                break;
+            }
+        }
+    }
+
+    let mut unresolved_ids: Vec<BatchId> = Vec::new();
+    let mut min_unresolved_sequence = u64::MAX;
+    for (k, entry) in entries.iter().enumerate() {
+        if !resolved[k] {
+            unresolved_ids.push(entry.metadata.batch_id);
+            min_unresolved_sequence = min_unresolved_sequence.min(entry.sequence);
+        }
+    }
+    let all_resolved = unresolved_ids.is_empty();
+    let completion = match early_completion {
+        Some(completion) => completion,
+        None if all_resolved => UnitCompletion::Delivered,
+        None => {
+            let unresolved_entries: Vec<OutboxEntry> = entries
+                .iter()
+                .zip(&resolved)
+                .filter(|(_, done)| !**done)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            UnitCompletion::Fallback(unresolved_entries)
+        }
+    };
+    if windows_ok > 0 || dropped > 0 {
+        tracing::info!(
+            group_id = %base_metadata.batch_id,
+            total_chunks = n,
+            windows_delivered = windows_ok,
+            dropped_garbage = dropped,
+            unresolved_chunks = unresolved_ids.len(),
+            "merged batch value parse adaptive window finished"
+        );
+    }
+    SplitTreeOutcome {
+        completion,
+        progress: SplitProgress {
+            resolved_ids,
+            unresolved_ids,
+            min_unresolved_sequence,
+        },
+    }
+}
+
+fn mark_window_resolved(
+    resolved: &mut [bool],
+    resolved_ids: &mut Vec<BatchId>,
+    entries: &[OutboxEntry],
+    start: usize,
+    end: usize,
+) {
+    for flag in &mut resolved[start..end] {
+        *flag = true;
+    }
+    resolved_ids.extend(entries[start..end].iter().map(|e| e.metadata.batch_id));
+}
+
+/// Подтверждает окно `entries[start..end]` через `complete_delivered_many` (ретрай только WAL ack).
+/// Возвращает `None` при успехе, либо `Some(completion)` для досрочного выхода из окна.
+async fn ack_delivered_window_ids<O: Outbox + ?Sized>(
+    outbox: &O,
+    entries: &[OutboxEntry],
+    start: usize,
+    end: usize,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+) -> Option<UnitCompletion> {
+    let ids: Vec<BatchId> = entries[start..end]
+        .iter()
+        .map(|e| e.metadata.batch_id)
+        .collect();
+    loop {
+        match complete_delivered_many(outbox, &ids, config, cancel, observers).await {
+            EntryCompletion::Delivered => return None,
+            EntryCompletion::OutboxRetry => continue,
+            EntryCompletion::Cancelled => return Some(UnitCompletion::Cancelled),
+            EntryCompletion::Stopped => return Some(UnitCompletion::Stopped),
+            EntryCompletion::Dlq | EntryCompletion::Pending { .. } => {
+                return Some(UnitCompletion::OutboxRetry);
+            }
+        }
     }
 }
 
@@ -2112,6 +2722,51 @@ async fn run_split_tree<O: Outbox + ?Sized, E: Egress + ?Sized>(
     }
 }
 
+enum SplitBodyBuild {
+    Ready(Bytes, u64),
+    /// Пустой срез Arrow (0 строк): подтверждается без INSERT.
+    Empty,
+    Unresolvable,
+}
+
+/// Общая сборка тела подкуска `[i, j)` из `SplitLayout` (используется и деревом 252, и окном парсинга).
+fn build_split_node_body(
+    layout: &SplitLayout,
+    root_body: &Bytes,
+    entries: &[OutboxEntry],
+    i: usize,
+    j: usize,
+    base_metadata: &BatchMetadata,
+) -> SplitBodyBuild {
+    let Some(slice) = layout.slice(root_body, i, j) else {
+        return SplitBodyBuild::Unresolvable;
+    };
+    let (body, row_count) = match slice {
+        SplitSlice::Native(bytes, count) => (bytes, count),
+        SplitSlice::Raw(bytes) => {
+            let count = if j - i == 1 {
+                entries.get(i).map_or(0, |e| e.metadata.row_count)
+            } else {
+                range_row_count(entries, i, j)
+            };
+            (bytes, count)
+        }
+        SplitSlice::Arrow(batch) => {
+            if batch.num_rows() == 0 {
+                return SplitBodyBuild::Empty;
+            }
+            match encode_clickhouse_batch(&batch, base_metadata.format, Compression::None) {
+                Ok(encoded) => (encoded.body, encoded.rows),
+                Err(err) => {
+                    tracing::warn!(error = %err, "кодирование подкуска Arrow не удалось; кадры уходят в одиночный fallback");
+                    return SplitBodyBuild::Unresolvable;
+                }
+            }
+        }
+    };
+    SplitBodyBuild::Ready(body, row_count)
+}
+
 /// Одна структурная отправка узла дерева с транспортными ретраями (`retry_or_stop`) внутри узла.
 /// Кодирует тело только текущего узла (не промежуточных предков при спуске влево — один раз на узел).
 #[allow(clippy::too_many_arguments)]
@@ -2134,32 +2789,12 @@ async fn send_split_node<E: Egress + ?Sized>(
     observers: DeliveryObservers<'_>,
     delivery: &OtelSpan,
 ) -> NodeStep {
-    let Some(slice) = layout.slice(root_body, i, j) else {
-        return NodeStep::Unresolvable;
-    };
-    let (body, row_count) = match slice {
-        SplitSlice::Native(bytes, count) => (bytes, count),
-        SplitSlice::Raw(bytes) => {
-            let count = if j - i == 1 {
-                entries.get(i).map_or(0, |e| e.metadata.row_count)
-            } else {
-                range_row_count(entries, i, j)
-            };
-            (bytes, count)
-        }
-        SplitSlice::Arrow(batch) => {
-            if batch.num_rows() == 0 {
-                return NodeStep::Delivered;
-            }
-            match encode_clickhouse_batch(&batch, base_metadata.format, Compression::None) {
-                Ok(encoded) => (encoded.body, encoded.rows),
-                Err(err) => {
-                    tracing::warn!(error = %err, "кодирование подкуска Arrow не удалось; кадры уходят в одиночный fallback");
-                    return NodeStep::Unresolvable;
-                }
-            }
-        }
-    };
+    let (body, row_count) =
+        match build_split_node_body(layout, root_body, entries, i, j, base_metadata) {
+            SplitBodyBuild::Ready(body, count) => (body, count),
+            SplitBodyBuild::Empty => return NodeStep::Delivered,
+            SplitBodyBuild::Unresolvable => return NodeStep::Unresolvable,
+        };
 
     let mut metadata = base_metadata.clone();
     let columns_slice = columns.as_deref();
@@ -2371,42 +3006,63 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
     let payload = prepared.body;
     let columns = prepared.columns;
     let insert_format = prepared.insert_format;
-    let mut attempt = 0u32;
-    loop {
-        if cancel.is_cancelled() {
-            return EntryCompletion::Cancelled;
-        }
-        let batch = EgressBatch::new(
-            metadata.clone(),
-            payload.clone(),
-            attempt,
-            EgressTarget::DirectHttp,
-        );
-        let batch = match &columns {
-            Some(cols) => batch.with_columns(cols.clone()),
-            None => batch,
-        };
-        let batch = match insert_format {
-            Some(format) => batch.with_insert_format(format),
-            None => batch,
-        };
-        #[cfg(feature = "otel")]
-        let batch = batch.with_trace(
-            delivery_ctx.clone(),
-            route.as_ref().map(|route| route.pool_id.clone()),
-        );
-        let attempt_started = std::time::Instant::now();
-        let send_result = match (&router, &route) {
-            (Some(router), Some(route)) => router.send(route, batch).await,
-            _ => egress.send(batch).await,
-        };
-        if let Some(t) = telemetry {
-            t.observe_delivery_attempt(attempt_started.elapsed());
-        }
-        match send_result {
-            Ok(ack) => match ack.status {
+    let attempt = 0u32;
+    if cancel.is_cancelled() {
+        return EntryCompletion::Cancelled;
+    }
+    let batch = EgressBatch::new(metadata.clone(), payload, attempt, EgressTarget::DirectHttp);
+    let batch = match &columns {
+        Some(cols) => batch.with_columns(cols.clone()),
+        None => batch,
+    };
+    let batch = match insert_format {
+        Some(format) => batch.with_insert_format(format),
+        None => batch,
+    };
+    #[cfg(feature = "otel")]
+    let batch = batch.with_trace(
+        delivery_ctx.clone(),
+        route.as_ref().map(|route| route.pool_id.clone()),
+    );
+    let attempt_started = std::time::Instant::now();
+    let send_result = match (&router, &route) {
+        (Some(router), Some(route)) => router.send(route, batch).await,
+        _ => egress.send(batch).await,
+    };
+    if let Some(t) = telemetry {
+        t.observe_delivery_attempt(attempt_started.elapsed());
+    }
+    match send_result {
+        Ok(ack) => {
+            if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
+                if is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Transient);
+                    }
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "transient");
+                    return EntryCompletion::Pending {
+                        retry_after: Some(delay),
+                    };
+                }
+                if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                    }
+                    return drop_single_value_entry(
+                        outbox,
+                        &entry,
+                        ack.clickhouse_code,
+                        config,
+                        cancel,
+                        observers,
+                    )
+                    .await;
+                }
+            }
+            match ack.status {
                 AckStatus::Delivered => {
-                    return complete_delivered(outbox, batch_id, config, cancel, observers).await;
+                    complete_delivered(outbox, batch_id, config, cancel, observers).await
                 }
                 AckStatus::Permanent => {
                     delivery.set_error("permanent_ack");
@@ -2418,104 +3074,97 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         ack.clickhouse_code,
                         ack.message,
                     );
-                    return complete_dlq(outbox, batch_id, reason, config, cancel, observers).await;
+                    complete_dlq(outbox, batch_id, reason, config, cancel, observers).await
                 }
-                AckStatus::Cancelled => return EntryCompletion::Cancelled,
+                AckStatus::Cancelled => EntryCompletion::Cancelled,
                 AckStatus::Retryable => {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Transient);
                     }
-                    match retry_or_stop(
-                        attempt,
-                        config,
-                        cancel,
-                        observers,
-                        None,
-                        &delivery,
-                        "retryable_ack",
-                    )
-                    .await
-                    {
-                        RetryDecision::Continue => {}
-                        RetryDecision::Cancelled => return EntryCompletion::Cancelled,
-                        RetryDecision::Exhausted => {
-                            return EntryCompletion::Pending { retry_after: None };
-                        }
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "transient");
+                    EntryCompletion::Pending {
+                        retry_after: Some(delay),
                     }
-                }
-            },
-            Err(EgressError::Permanent {
-                http_status,
-                code,
-                message,
-            }) => {
-                delivery.set_error("permanent");
-                if let Some(t) = telemetry {
-                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
-                }
-                let reason = DlqReason::clickhouse_permanent(http_status, code, message);
-                return complete_dlq(outbox, batch_id, reason, config, cancel, observers).await;
-            }
-            Err(EgressError::Config(message)) => {
-                delivery.set_error("config");
-                let reason = DlqReason {
-                    category: "egress_config".to_owned(),
-                    http_status: None,
-                    clickhouse_code: None,
-                    message,
-                };
-                return complete_dlq(outbox, batch_id, reason, config, cancel, observers).await;
-            }
-            Err(EgressError::Cancelled) => return EntryCompletion::Cancelled,
-            Err(err @ EgressError::Backpressure { .. }) if err.is_too_many_partitions_block() => {
-                // Одиночный кадр с >100 партиций: повтор тех же байт не уменьшит число партиций —
-                // durable DLQ с явным кодом 252 вместо бесконечного Backpressure retry.
-                delivery.set_error("too_many_partitions_block");
-                if let Some(t) = telemetry {
-                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
-                }
-                tracing::warn!(
-                    batch_id = %batch_id,
-                    "одиночный INSERT отклонён Code 252 Too many partitions: кадр переводится в durable DLQ"
-                );
-                let reason = DlqReason::clickhouse_permanent(None, Some(252), err.to_string());
-                return complete_dlq(outbox, batch_id, reason, config, cancel, observers).await;
-            }
-            Err(err @ (EgressError::Backpressure { .. } | EgressError::Transient(_))) => {
-                let error_type = err.error_type();
-                let retry_after = match &err {
-                    EgressError::Backpressure { retry_after, .. } => {
-                        if let Some(t) = telemetry {
-                            t.inc_delivery_ch_error(ChErrorClass::Backpressure);
-                        }
-                        Some(*retry_after)
-                    }
-                    EgressError::Transient(_) => {
-                        if let Some(t) = telemetry {
-                            t.inc_delivery_ch_error(ChErrorClass::Transient);
-                        }
-                        None
-                    }
-                    _ => None,
-                };
-                match retry_or_stop(
-                    attempt,
-                    config,
-                    cancel,
-                    observers,
-                    retry_after,
-                    &delivery,
-                    error_type,
-                )
-                .await
-                {
-                    RetryDecision::Continue => {}
-                    RetryDecision::Cancelled => return EntryCompletion::Cancelled,
-                    RetryDecision::Exhausted => return EntryCompletion::Pending { retry_after },
                 }
             }
         }
-        attempt = attempt.saturating_add(1);
+        Err(EgressError::Permanent {
+            http_status,
+            code,
+            message,
+        }) => {
+            if is_deferred_retry_ch_error(code, &message) {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Transient);
+                }
+                let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
+                return EntryCompletion::Pending {
+                    retry_after: Some(delay),
+                };
+            }
+            if is_value_parse_failure(code, &message) {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                }
+                return drop_single_value_entry(outbox, &entry, code, config, cancel, observers)
+                    .await;
+            }
+            delivery.set_error("permanent");
+            if let Some(t) = telemetry {
+                t.inc_delivery_ch_error(ChErrorClass::Permanent);
+            }
+            let reason = DlqReason::clickhouse_permanent(http_status, code, message);
+            complete_dlq(outbox, batch_id, reason, config, cancel, observers).await
+        }
+        Err(EgressError::Config(message)) => {
+            delivery.set_error("config");
+            let reason = DlqReason {
+                category: "egress_config".to_owned(),
+                http_status: None,
+                clickhouse_code: None,
+                message,
+            };
+            complete_dlq(outbox, batch_id, reason, config, cancel, observers).await
+        }
+        Err(EgressError::Cancelled) => EntryCompletion::Cancelled,
+        Err(err @ EgressError::Backpressure { .. }) if err.is_too_many_partitions_block() => {
+            // Одиночный кадр с >100 партиций: повтор тех же байт не уменьшит число партиций —
+            // durable DLQ с явным кодом 252 вместо бесконечного Backpressure retry.
+            delivery.set_error("too_many_partitions_block");
+            if let Some(t) = telemetry {
+                t.inc_delivery_ch_error(ChErrorClass::Permanent);
+            }
+            tracing::warn!(
+                batch_id = %batch_id,
+                "одиночный INSERT отклонён Code 252 Too many partitions: кадр переводится в durable DLQ"
+            );
+            let reason = DlqReason::clickhouse_permanent(None, Some(252), err.to_string());
+            complete_dlq(outbox, batch_id, reason, config, cancel, observers).await
+        }
+        Err(err @ (EgressError::Backpressure { .. } | EgressError::Transient(_))) => {
+            let retry_after = match &err {
+                EgressError::Backpressure { retry_after, .. } => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                    }
+                    Some(*retry_after)
+                }
+                EgressError::Transient(_) => {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Transient);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            delivery.set_error(err.error_type());
+            let delay =
+                note_deferred_retry(observers, retry_after, config, &delivery, err.error_type());
+            EntryCompletion::Pending {
+                retry_after: Some(delay),
+            }
+        }
     }
 }
 
@@ -2992,9 +3641,9 @@ mod tests {
             let n = self.fail_times.load(Ordering::Relaxed);
             if self.permanent.load(Ordering::Relaxed) {
                 return Err(EgressError::Permanent {
-                    http_status: Some(404),
-                    code: Some(60),
-                    message: "unknown table".into(),
+                    http_status: Some(400),
+                    code: Some(16),
+                    message: "no such column (unit-test permanent fixture)".into(),
                 });
             }
             if n > 0 {
@@ -3678,8 +4327,8 @@ mod tests {
             assert_eq!(stats.dlq(), 0);
             assert_eq!(
                 stats.retries(),
-                2,
-                "перечитывание Outbox не должно накручивать retries_total без новых попыток"
+                3,
+                "отложенный ретрай учитывается один раз на каждую неудачную попытку без сна в слоте"
             );
             assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
 
@@ -3689,11 +4338,11 @@ mod tests {
             assert_eq!(
                 failed_batch_calls.len(),
                 4,
-                "3 неудачные попытки + 1 успешная после повторного чтения из Outbox"
+                "3 неудачные попытки (по одной за цикл reread) + 1 успешная после перечитывания Outbox"
             );
             assert_eq!(
                 failed_batch_calls[0].2, 0,
-                "счётчик attempt начинается заново"
+                "счётчик attempt начинается заново после перечитывания"
             );
             assert_eq!(failed_batch_calls[3].2, 0);
             let reread_gap = failed_batch_calls[3]
@@ -3785,7 +4434,11 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(stats.delivered(), 0);
-        assert_eq!(stats.retries(), 0);
+        assert_eq!(
+            stats.retries(),
+            1,
+            "один отложенный ретрай запланирован до паузы; повторного INSERT после cancel нет"
+        );
         assert_eq!(egress.calls.lock().unwrap().len(), 1);
         assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
     }
@@ -4391,8 +5044,10 @@ mod tests {
             if frame_ids.iter().any(|k| rules.perm_frames.contains(k)) {
                 return Err(EgressError::Permanent {
                     http_status: Some(400),
-                    code: Some(6),
-                    message: "CANNOT_PARSE_INPUT_ASSERTION_FAILED".into(),
+                    // Код 16 — непарсинговый Permanent: сохраняет проверку пути Permanent->Fallback
+                    // в дереве 252 без перехода в дробление ошибок разбора данных (код 6).
+                    code: Some(16),
+                    message: "No such column (unit-test permanent fixture)".into(),
                 });
             }
             if frame_ids.iter().any(|k| rules.transient_frames.contains(k)) {
@@ -5296,9 +5951,234 @@ mod tests {
         );
     }
 
+    struct StreamAckMockEgress {
+        code: Option<u32>,
+        message: &'static str,
+        status: AckStatus,
+        failures: AtomicU64,
+        seen: AtomicU64,
+    }
+
+    impl Egress for StreamAckMockEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+            if self.failures.load(Ordering::Relaxed) > 0 {
+                self.failures.fetch_sub(1, Ordering::Relaxed);
+                return Ok(rouse_core::DeliveryAck {
+                    batch_id: batch.metadata.batch_id,
+                    status: self.status,
+                    rows_written: 0,
+                    http_status: Some(if self.status == AckStatus::Permanent {
+                        400
+                    } else {
+                        500
+                    }),
+                    clickhouse_code: self.code,
+                    message: self.message.to_owned(),
+                });
+            }
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                1,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_stream_ok_ack_codes_route_to_deferred_retry_or_value_drop() {
+        // 60/242/Max query size в Ok(Ack) от стрима Edge -> Pending без DLQ и без выброса, 1 попытка в задаче.
+        for (code, msg, status) in [
+            (Some(60u32), "Table does not exist", AckStatus::Permanent),
+            (
+                Some(242u32),
+                "Table is in readonly mode",
+                AckStatus::Permanent,
+            ),
+            (
+                Some(62u32),
+                "Code: 62. DB::Exception: Max query size exceeded",
+                AckStatus::Permanent,
+            ),
+            (None, "retryable transport", AckStatus::Retryable),
+        ] {
+            let outbox = InMemoryOutbox::new(1 << 20);
+            let id = BatchId::new();
+            append_test_entry(&outbox, id).await;
+            let egress = StreamAckMockEgress {
+                code,
+                message: msg,
+                status,
+                failures: AtomicU64::new(u64::MAX - 1),
+                seen: AtomicU64::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let stats = DeliveryStats::default();
+            let telemetry = Telemetry::new();
+            let observers = DeliveryObservers {
+                stats: &stats,
+                telemetry: Some(&telemetry),
+            };
+            let entries = outbox
+                .read(
+                    rouse_store::OutboxCursor::default(),
+                    ReadLimits {
+                        max_entries: 1,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut split_out = None;
+            let c = deliver_unit(
+                &outbox,
+                &egress,
+                None,
+                DeliverUnitBatch {
+                    entries: &entries,
+                    pre_encoded: None,
+                    is_merged: false,
+                },
+                &DeliveryConfig::default(),
+                &cancel,
+                observers,
+                &mut split_out,
+            )
+            .await;
+            assert!(
+                matches!(c, UnitCompletion::Pending { .. }),
+                "code {code:?} status {status:?} -> Pending, получено {c:?}"
+            );
+            assert_eq!(
+                egress.seen.load(Ordering::Relaxed),
+                1,
+                "ровно 1 попытка внутри задачи без сна"
+            );
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+            assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
+            assert_eq!(
+                telemetry.delivery_value_dropped(ValueDropReason::ParseValue),
+                0
+            );
+        }
+
+        // code 32 от стрима Edge приходит с AckStatus::Permanent (HTTP 500) либо Retryable — всё равно мусор одиночного кадра.
+        for status in [AckStatus::Permanent, AckStatus::Retryable] {
+            let outbox = InMemoryOutbox::new(1 << 20);
+            let id = BatchId::new();
+            append_test_entry(&outbox, id).await;
+            let egress = StreamAckMockEgress {
+                code: Some(32),
+                message: "Attempt to read after EOF",
+                status,
+                failures: AtomicU64::new(5),
+                seen: AtomicU64::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let stats = DeliveryStats::default();
+            let telemetry = Telemetry::new();
+            let observers = DeliveryObservers {
+                stats: &stats,
+                telemetry: Some(&telemetry),
+            };
+            let entries = outbox
+                .read(
+                    rouse_store::OutboxCursor::default(),
+                    ReadLimits {
+                        max_entries: 1,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut split_out = None;
+            let c = deliver_unit(
+                &outbox,
+                &egress,
+                None,
+                DeliverUnitBatch {
+                    entries: &entries,
+                    pre_encoded: None,
+                    is_merged: false,
+                },
+                &DeliveryConfig::default(),
+                &cancel,
+                observers,
+                &mut split_out,
+            )
+            .await;
+            assert!(
+                matches!(c, UnitCompletion::Delivered),
+                "code 32 одиночный -> Delivered-снятие, получено {c:?}"
+            );
+            assert_eq!(
+                egress.seen.load(Ordering::Relaxed),
+                1,
+                "мусор не повторяется INSERT"
+            );
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+            assert_eq!(outbox.checkpoint().await.unwrap().dlq_count, 0);
+            assert_eq!(
+                telemetry.delivery_value_dropped(ValueDropReason::TruncatedBinary),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn pending_reread_next_delay_grows_exponentially_and_respects_retry_after_and_cap() {
+        let mut reread = PendingReread {
+            backoff_needed: true,
+            ..Default::default()
+        };
+        let initial = Duration::from_millis(100);
+        let max = Duration::from_secs(2);
+        // При отсутствии retry_after задержка каждого раунда растёт по экспоненте (с учётом джиттера
+        // сравниваем детерминированные нижние границы и значения дальних раундов) и не превышает max.
+        let d0 = reread.next_delay(initial, max);
+        assert!(
+            !reread.backoff_needed,
+            "next_delay сбрасывает backoff_needed"
+        );
+        // Джиттер [0.5, 1.5): d0 в [50, 150) мс, а после clamp на base_cap (2 с) — в [0.5*base, cap].
+        assert!(d0 >= Duration::from_millis(50) && d0 < Duration::from_millis(150));
+        for round in 1..12 {
+            reread.backoff_needed = true;
+            let d = reread.next_delay(initial, max);
+            assert!(!reread.backoff_needed);
+            assert!(d <= max, "round {round} превысил max_backoff: {d:?}");
+            let base_ms = (100u64 * (1u64 << round)).min(2000);
+            let upper_ms = (base_ms * 3 / 2).min(2000);
+            assert!(
+                d >= Duration::from_millis(base_ms / 2) && d <= Duration::from_millis(upper_ms),
+                "round {round}: ожидался интервал [{}, {upper_ms}] мс, получено {d:?}",
+                base_ms / 2
+            );
+        }
+        reread.backoff_needed = true;
+        let d_late = reread.next_delay(initial, max);
+        assert!(
+            d_late > d0,
+            "отложенная пауза растёт по экспоненте: {d0:?} -> {d_late:?}"
+        );
+        // retry_after учитывается через max и ограничивается сверху MAX_PENDING_REREAD_RETRY_AFTER.
+        reread
+            .stranded
+            .insert(BatchId::new(), Some(Duration::from_millis(900)));
+        reread.backoff_needed = true;
+        let with_ra = reread.next_delay(initial, max);
+        assert!(with_ra >= Duration::from_millis(900));
+        reread
+            .stranded
+            .insert(BatchId::new(), Some(Duration::from_secs(120)));
+        reread.backoff_needed = true;
+        let capped_ra = reread.next_delay(initial, max);
+        assert!(capped_ra <= MAX_PENDING_REREAD_RETRY_AFTER.max(max));
+    }
+
     #[tokio::test]
     async fn split_triggers_strictly_only_on_partitions_252() {
-        // 1) Too many parts (тот же 252, другой текст): обычный retry того же merged без деления.
+        // Корень merged при Too many parts / Transient не делится и не спит в слоте:
+        // с 1-й ошибки уходит в Pending (отложенный ретрай через reread), токен группы неизменен.
         let parts: Vec<usize> = (0..6).collect();
         let r_ok = run_deliver_merged_scenario(
             &parts,
@@ -5310,22 +6190,22 @@ mod tests {
             test_delivery_config(),
         )
         .await;
-        assert_eq!(r_ok.completion_kind, "delivered");
+        assert_eq!(r_ok.completion_kind, "pending");
         assert_eq!(
-            r_ok.root_call_count, 3,
-            "повторялся сам merged с его batch_id/токеном"
+            r_ok.root_call_count, 1,
+            "1 попытка корня за цикл задачи без дробления; повтор через reread"
         );
-        assert_eq!(r_ok.root_attempts, vec![0, 1, 2]);
+        assert_eq!(r_ok.root_attempts, vec![0]);
         assert_eq!(
             r_ok.tokens_used.iter().collect::<HashSet<_>>().len(),
             1,
             "один и тот же merged dedup_token на ретраях Too many parts"
         );
-        assert_eq!(r_ok.query_ids.len(), 3, "query_id ротируется на ретраях");
-        assert_eq!(r_ok.node_sends, 3);
-        assert_eq!(r_ok.fallback_after.len(), 0);
+        assert_eq!(r_ok.query_ids.len(), 1);
+        assert_eq!(r_ok.node_sends, 1);
+        assert!(r_ok.fallback_after.is_empty());
 
-        // 2) Too many parts до исчерпания попыток -> Pending, без Fallback и без mark_delivered.
+        // 2) Постоянный Too many parts: Pending без Fallback и без mark_delivered (деления не было).
         let r_bp = run_deliver_merged_scenario(
             &parts,
             SplitMockRules {
@@ -5338,10 +6218,10 @@ mod tests {
         .await;
         assert_eq!(r_bp.completion_kind, "pending");
         assert_eq!(
-            r_bp.root_call_count, 3,
-            "max_attempts=3 попытки корня, деления не было"
+            r_bp.root_call_count, 1,
+            "1 попытка корня за цикл, деления не было"
         );
-        assert_eq!(r_bp.root_attempts, vec![0, 1, 2]);
+        assert_eq!(r_bp.root_attempts, vec![0]);
         assert_eq!(r_bp.tokens_used.iter().collect::<HashSet<_>>().len(), 1);
         assert!(r_bp.progress_resolved.is_empty());
         assert!(r_bp.fallback_after.is_empty());
@@ -5351,7 +6231,7 @@ mod tests {
             "все 6 кадров остались Pending в WAL"
         );
 
-        // 3) Transient/таймаут сети -> обычный retry merged, не дробление.
+        // 3) Transient/таймаут сети -> отложенный Pending retry merged, не дробление.
         let r_tr = run_deliver_merged_scenario(
             &parts,
             SplitMockRules {
@@ -5363,11 +6243,11 @@ mod tests {
         )
         .await;
         assert_eq!(r_tr.completion_kind, "pending");
-        assert_eq!(r_tr.root_call_count, 3);
+        assert_eq!(r_tr.root_call_count, 1);
         assert_eq!(r_tr.tokens_used.iter().collect::<HashSet<_>>().len(), 1);
         assert!(r_tr.progress_resolved.is_empty());
 
-        // 4) Permanent code 6 на корне merged -> немедленный Fallback всех N кадров, без сплиттера.
+        // 4) Прочий Permanent code 16 на корне merged -> прежний Fallback всех N кадров, без сплиттера.
         let r_perm = run_deliver_merged_scenario(
             &parts,
             SplitMockRules {

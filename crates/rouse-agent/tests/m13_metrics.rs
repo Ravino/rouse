@@ -77,9 +77,10 @@ impl Egress for ScriptedEgress {
                 message: String::new(),
             }),
             _ => Err(EgressError::Permanent {
-                http_status: Some(404),
-                code: Some(60),
-                message: "table doesn't exist".into(),
+                http_status: Some(400),
+                // Код 16 — постоянная ошибка схемы/DLQ (код 60 теперь отложенно ретраится).
+                code: Some(16),
+                message: "no such column".into(),
             }),
         }
     }

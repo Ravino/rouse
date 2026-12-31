@@ -260,7 +260,11 @@ async fn wal_transient_outage_exhausting_attempts_recovers_without_restart() {
     handle.await.unwrap();
 
     assert_eq!(stats.delivered(), 1);
-    assert_eq!(stats.retries(), 3);
+    assert_eq!(
+        stats.retries(),
+        4,
+        "4 временных сбоя, каждый отложен в reread без сна в слоте (1 ретрай на сбой)"
+    );
     assert_eq!(wal.checkpoint().await.unwrap().pending_count, 0);
     {
         let calls = egress.calls.lock().unwrap();
@@ -570,7 +574,8 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
         "дедупликация по insert_deduplication_token"
     );
 
-    // Постоянная ошибка (несуществующая таблица, код 60) переводит батч в DLQ.
+    // Несуществующая таблица (код 60 UNKNOWN_TABLE) — повторяемая ошибка: НЕ в DLQ и не выброшена,
+    // кадр остаётся Pending в Outbox до пересоздания таблицы.
     let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
     let (_, ipc) = sample_ipc_batch();
     outbox
@@ -605,17 +610,9 @@ async fn clickhouse_live_native_rowbinary_dedup_and_permanent_dlq() {
     .with_coalesce(no_coalesce());
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
-    for _ in 0..200 {
-        if stats.dlq() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     cancel.cancel();
     handle.await.unwrap();
-    assert_eq!(stats.dlq(), 1);
-    assert_eq!(
-        outbox.dlq_entries().unwrap()[0].reason.clickhouse_code,
-        Some(60)
-    );
+    assert_eq!(stats.dlq(), 0, "код 60 больше не переводит кадр в DLQ");
+    assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
 }

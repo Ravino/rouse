@@ -1116,6 +1116,69 @@ mod durability_tests {
         segment_sync_count(wal) - before
     }
 
+    /// Клиент шлёт таблицу НЕ из маршрутов конфига (`routes.streams` непуст): отказ сразу на admission
+    /// до WAL — ничего не записано в Outbox, `rejected_total` и `rouse_ingress_rejected_total` выросли.
+    #[tokio::test]
+    async fn unknown_stream_rejected_on_admission_before_wal() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(WalConfig::new(dir.path(), 64 << 20))
+            .await
+            .unwrap();
+        let router = OutboxRouter::from_disk(wal.clone());
+        let store = Arc::new(SnapshotStore::new(snapshot_with(
+            Generation::INITIAL,
+            None,
+            None,
+        )));
+        let metrics = Arc::new(IngressMetrics::default());
+        let telemetry = crate::telemetry::Telemetry::new();
+        metrics.attach_telemetry(telemetry.clone());
+        let core = IngressCore::new(
+            router,
+            store,
+            IngressConfig {
+                durability: Durability::Relaxed,
+                ..IngressConfig::default()
+            },
+            metrics.clone(),
+        );
+        let err = core
+            .submit(
+                metadata_for("db.not_in_routes"),
+                Bytes::from_static(b"(1,'x')"),
+            )
+            .await
+            .expect_err("неизвестный маршрут должен быть отклонён до WAL");
+        assert!(
+            matches!(err, IngestError::Invalid(ref m) if m.contains("маршрут отклонён")),
+            "ожидался Invalid('маршрут отклонён ...'), получено {err:?}"
+        );
+        assert_eq!(metrics.rejected_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.accepted_total.load(Ordering::Relaxed), 0);
+        let prom = telemetry.render_prometheus();
+        assert!(
+            prom.lines()
+                .any(|l| l.starts_with("rouse_ingress_rejected_total ") && l.ends_with(" 1")),
+            "ожидался rouse_ingress_rejected_total 1 в метриках"
+        );
+        let cp = wal.checkpoint().await.unwrap();
+        assert_eq!(cp.pending_count, 0, "в Outbox ничего не записано");
+        assert!(
+            wal.read(
+                rouse_store::OutboxCursor::default(),
+                rouse_store::ReadLimits {
+                    max_entries: 10,
+                    max_bytes: 1 << 20,
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        wal.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn route_durability_overrides_global_and_hot_reloads() {
         let dir = tempfile::tempdir().unwrap();

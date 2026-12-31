@@ -1134,14 +1134,15 @@ async fn code_252_partitions_merged_fallback_single_dlq_and_too_many_parts_retry
     );
     assert_eq!(reqs_c[0].body, reqs_c[1].body);
 
-    // D. Merged Permanent -> per-entry fallback -> плохой кадр в DLQ с сохранением body_kind/columns,
-    // остальные доставлены сырым `FORMAT Values` (не через Arrow-кодер).
+    // D. Merged Permanent (непарсинговый код 16) -> per-entry fallback -> плохой кадр в DLQ с
+    // сохранением body_kind/columns, остальные доставлены сырым `FORMAT Values`.
+    // (Код 6 `BAD` теперь выбрасывается окном без DLQ — проверено в delivery_error_policy.rs.)
     let ch_d = MockChHttp::start(|req| {
         if req.body.windows(3).any(|w| w == b"),(") || req.body.windows(5).any(|w| w == b"'BAD'") {
             MockReply {
                 status: 400,
-                code: Some(6),
-                body: "Code: 6. DB::Exception: Cannot parse expression".to_owned(),
+                code: Some(16),
+                body: "Code: 16. DB::Exception: No such column".to_owned(),
                 written_rows: 0,
             }
         } else {

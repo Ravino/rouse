@@ -393,10 +393,9 @@ async fn transient_and_backpressure_codes_retry_with_backoff_and_stable_dedup() 
     assert_eq!(stats.dlq(), 0);
     assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
 
-    // 4 backpressure-ответа дают retry_after >= 250 мс каждый; два transient дают
-    // экспоненциальный backoff от 10 мс с джиттером >= 0.5.
+    // 4 backpressure-ответа дают retry_after >= 250 мс каждый на отложенном перечитывании.
     assert!(
-        elapsed >= Duration::from_millis(1_150),
+        elapsed >= Duration::from_millis(1_000),
         "backoff слишком короткий: {elapsed:?}"
     );
 
@@ -406,9 +405,13 @@ async fn transient_and_backpressure_codes_retry_with_backoff_and_stable_dedup() 
     let mut query_ids = std::collections::HashSet::new();
     for (attempt, req) in reqs.iter().enumerate() {
         assert_eq!(req.dedup_token, expected_token);
+        // При отложенном ретрае через reread каждая попытка начинает attempt с 0,
+        // но query_id обязан оставаться уникальным (случайный суффикс).
         assert!(
             req.query_id
-                .starts_with(&format!("rouse-{expected_token}-{attempt}-"))
+                .starts_with(&format!("rouse-{expected_token}-")),
+            "неожиданный формат query_id: {}",
+            req.query_id
         );
         assert!(
             query_ids.insert(req.query_id.clone()),
@@ -443,7 +446,7 @@ async fn transient_and_backpressure_codes_retry_with_backoff_and_stable_dedup() 
 }
 
 #[tokio::test]
-async fn slow_response_times_out_and_retries_then_permanent_60_goes_to_dlq() {
+async fn slow_response_defers_retry_and_permanent_16_goes_to_dlq() {
     let mock = MockCh::start(vec![
         Step::Slow {
             delay: Duration::from_millis(250),
@@ -455,9 +458,9 @@ async fn slow_response_times_out_and_retries_then_permanent_60_goes_to_dlq() {
         },
         Step::Ok(3),
         Step::Error {
-            status: 404,
-            code: Some(60),
-            body: "Code: 60. Unknown table",
+            status: 400,
+            code: Some(16),
+            body: "Code: 16. No such column",
         },
     ])
     .await;
@@ -487,8 +490,8 @@ async fn slow_response_times_out_and_retries_then_permanent_60_goes_to_dlq() {
     let dlq: Vec<DlqEntry> = outbox.dlq_entries().unwrap();
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].entry.metadata.batch_id, bad_id);
-    assert_eq!(dlq[0].reason.clickhouse_code, Some(60));
-    assert_eq!(dlq[0].reason.http_status, Some(404));
+    assert_eq!(dlq[0].reason.clickhouse_code, Some(16));
+    assert_eq!(dlq[0].reason.http_status, Some(400));
     assert_eq!(dlq[0].reason.category, "clickhouse_permanent");
 
     let reqs = mock.captured();

@@ -12,7 +12,7 @@ use rouse_codec::clickhouse::compress_body;
 use rouse_core::{Compression, DeliveryAck, PayloadFormat};
 use serde::Deserialize;
 
-use crate::egress::{Egress, EgressBatch, EgressError, EgressTarget};
+use crate::egress::{Egress, EgressBatch, EgressError, EgressTarget, is_value_parse_failure};
 
 /// Конфигурация HTTP-подключения к ClickHouse.
 #[derive(Debug, Clone)]
@@ -485,41 +485,42 @@ fn parse_code_from_message(message: &str) -> Option<u32> {
 /// Классифицирует ошибку ClickHouse по HTTP-статусу и коду исключения.
 ///
 /// Известный код исключения имеет приоритет над HTTP-статусом и текстом тела:
-/// 159 (`TIMEOUT_EXCEEDED`) всегда retryable, 242 (`TABLE_IS_READ_ONLY`) — permanent,
+/// 159 (`TIMEOUT_EXCEEDED`) всегда retryable, 242 (`TABLE_IS_READ_ONLY`) и 60 (`UNKNOWN_TABLE`)
+/// относятся к временно повторяемым (`Transient`, без DLQ), `Max query size exceeded` (даже при
+/// коде 62) — тоже повторяемая. Коды разбора данных (`6, 26, 27, 32, 33, 62` без `Max query size`)
+/// возвращаются как `Permanent` с заполненным `code`, чтобы `delivery` отличил их предикатом
+/// `is_value_parse_failure` (в т.ч. `32`/`33` на HTTP 500) и дробил окном/выбрасывал мусор.
 /// 252 (`TOO_MANY_PARTS`) — backpressure.
 pub fn classify_clickhouse_error(
     http_status: u16,
     code: Option<u32>,
     message: String,
 ) -> EgressError {
+    if message.contains("Max query size exceeded") {
+        return EgressError::Transient(format!(
+            "CH max query size http={http_status} code={code:?}: {message}"
+        ));
+    }
     if code == Some(159) {
         return EgressError::Transient(format!(
             "CH timeout http={http_status} code=159: {message}"
         ));
     }
+    if is_value_parse_failure(code, &message) {
+        return EgressError::Permanent {
+            http_status: Some(http_status),
+            code,
+            message,
+        };
+    }
+    if matches!(code, Some(60 | 242)) {
+        return EgressError::Transient(format!(
+            "CH retryable code={code:?} http={http_status}: {message}"
+        ));
+    }
     let permanent_code = matches!(
         code,
-        Some(
-            6 | 16
-                | 20
-                | 21
-                | 27
-                | 33
-                | 36
-                | 50
-                | 53
-                | 55
-                | 60
-                | 62
-                | 70
-                | 73
-                | 81
-                | 82
-                | 100
-                | 107
-                | 117
-                | 242
-        )
+        Some(16 | 20 | 21 | 36 | 50 | 53 | 55 | 70 | 73 | 81 | 82 | 100 | 107 | 117)
     );
     let backpressure_code = matches!(code, Some(202 | 203 | 241 | 252));
     let backpressure_msg = message.contains("Too many simultaneous queries")
@@ -659,8 +660,12 @@ mod tests {
         ));
         assert!(matches!(
             classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into()),
-            EgressError::Permanent { .. }
+            EgressError::Transient(_)
         ));
+        assert!(
+            classify_clickhouse_error(404, Some(60), "Code: 60. Unknown table".into())
+                .is_retryable()
+        );
         assert!(matches!(
             classify_clickhouse_error(400, Some(16), "no such column".into()),
             EgressError::Permanent { .. }
@@ -679,21 +684,17 @@ mod tests {
                 "код 159 при HTTP {status} должен быть Transient"
             );
         }
-        // 242 TABLE_IS_READ_ONLY — permanent, а не backpressure.
+        // 242 TABLE_IS_READ_ONLY — retryable, не permanent и не DLQ.
         for status in [400, 500, 503, 429] {
+            let err =
+                classify_clickhouse_error(status, Some(242), "Table is in readonly mode".into());
             assert!(
-                matches!(
-                    classify_clickhouse_error(
-                        status,
-                        Some(242),
-                        "Table is in readonly mode".into()
-                    ),
-                    EgressError::Permanent {
-                        code: Some(242),
-                        ..
-                    }
-                ),
-                "код 242 при HTTP {status} должен быть Permanent"
+                err.is_retryable(),
+                "код 242 при HTTP {status} должен быть retryable"
+            );
+            assert!(
+                matches!(err, EgressError::Transient(_)),
+                "код 242 при HTTP {status} должен быть Transient"
             );
         }
         // 252 TOO_MANY_PARTS — backpressure.
@@ -748,6 +749,46 @@ mod tests {
             "Code: 252. DB::Exception: Too many partitions for single INSERT block".to_owned(),
         );
         assert!(err.is_too_many_partitions_block());
+    }
+
+    #[test]
+    fn value_parse_and_max_query_size_classification() {
+        // Max query size exceeded приходит с кодом 62 и HTTP 400 — повторяемая, не мусор.
+        let mq = classify_clickhouse_error(
+            400,
+            Some(62),
+            "Code: 62. DB::Exception: Max query size exceeded: 262144 bytes".into(),
+        );
+        assert!(mq.is_retryable());
+        assert!(!mq.is_permanent());
+        assert!(!mq.is_value_parse_failure());
+
+        // 32 ATTEMPT_TO_READ_AFTER_EOF и 33 CANNOT_READ_ALL_DATA приходят с HTTP 500 — это ошибка данных.
+        for (code, status) in [
+            (6u32, 400u16),
+            (26, 400),
+            (27, 400),
+            (32, 500),
+            (33, 500),
+            (62, 400),
+        ] {
+            let err = classify_clickhouse_error(
+                status,
+                Some(code),
+                format!("Code: {code}. DB::Exception: parse failed"),
+            );
+            assert!(err.is_value_parse_failure(), "code {code} status {status}");
+            assert!(
+                matches!(err, EgressError::Permanent { code: Some(c), .. } if c == code),
+                "code {code} должен сохранять числовой код для delivery"
+            );
+        }
+
+        // 16 остаётся на прежнем Permanent/DLQ пути и не считается ошибкой разбора нашего списка.
+        let no_col = classify_clickhouse_error(400, Some(16), "No such column".into());
+        assert!(no_col.is_permanent());
+        assert!(!no_col.is_value_parse_failure());
+        assert!(!no_col.is_retryable());
     }
 
     #[test]

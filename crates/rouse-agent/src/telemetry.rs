@@ -40,6 +40,48 @@ pub enum ChErrorClass {
     Backpressure,
 }
 
+/// Причина терминального выброса одиночного мусорного пакета (`rouse_delivery_value_dropped_total`).
+/// Лейбл строго ограничен тремя статическими значениями — без кодов CH и `batch_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueDropReason {
+    /// Ошибка разбора значения / синтаксиса VALUES (коды CH 6 и 62).
+    ParseValue,
+    /// Ошибка разбора JSON или типа JSON-поля (коды CH 26 и 27).
+    ParseJson,
+    /// Обрезанный бинарный поток / чтение после EOF (коды CH 32 и 33).
+    TruncatedBinary,
+}
+
+impl ValueDropReason {
+    /// Все допустимые значения label `reason`.
+    pub const ALL: [Self; 3] = [Self::ParseValue, Self::ParseJson, Self::TruncatedBinary];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ParseValue => 0,
+            Self::ParseJson => 1,
+            Self::TruncatedBinary => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParseValue => "parse_value",
+            Self::ParseJson => "parse_json",
+            Self::TruncatedBinary => "truncated_binary",
+        }
+    }
+
+    /// Сопоставляет числовой код CH из ошибки разбора с bounded причиной.
+    pub const fn from_ch_code(code: Option<u32>) -> Self {
+        match code {
+            Some(26 | 27) => Self::ParseJson,
+            Some(32 | 33) => Self::TruncatedBinary,
+            _ => Self::ParseValue,
+        }
+    }
+}
+
 /// Причина перехода на origin после неуспешного P2P fetch (`rouse_p2p_cache_misses_total`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pMissReason {
@@ -117,6 +159,7 @@ struct TelemetryInner {
     delivery_attempt_duration: Histogram,
     delivery_native_dropped: [Counter; 4],
     delivery_native_accepted: Counter,
+    delivery_value_dropped: [Counter; 3],
 
     wal_pending_batches: Gauge,
     wal_pending_bytes: Gauge,
@@ -160,6 +203,7 @@ impl Default for TelemetryInner {
             delivery_attempt_duration: Histogram::new(DELIVERY_ATTEMPT_BUCKETS),
             delivery_native_dropped: std::array::from_fn(|_| Counter::new()),
             delivery_native_accepted: Counter::new(),
+            delivery_value_dropped: std::array::from_fn(|_| Counter::new()),
             wal_pending_batches: Gauge::new(),
             wal_pending_bytes: Gauge::new(),
             wal_dlq_batches: Gauge::new(),
@@ -261,6 +305,16 @@ impl Telemetry {
     /// Увеличивает счётчик Native пакетов, прошедших post-WAL фильтр в склейку/доставку.
     pub fn inc_delivery_native_accepted(&self) {
         self.inner.delivery_native_accepted.inc();
+    }
+
+    /// Увеличивает счётчик выброшенных как мусор пакетов доставки на 1 (только после ack Outbox).
+    pub fn inc_delivery_value_dropped(&self, reason: ValueDropReason) {
+        self.inner.delivery_value_dropped[reason.index()].inc();
+    }
+
+    /// Текущее значение счётчика выброшенных мусорных пакетов для заданного `reason`.
+    pub fn delivery_value_dropped(&self, reason: ValueDropReason) -> u64 {
+        self.inner.delivery_value_dropped[reason.index()].get()
     }
 
     /// Учитывает флаш группы из буфера coalescer'а по индексу причины (`0..5`).
@@ -521,6 +575,25 @@ impl Telemetry {
             "Total number of post-WAL Native packets that passed layout filter into coalesce or direct delivery",
             &[],
             inner.delivery_native_accepted.get(),
+        );
+        let value_drop_samples: Vec<_> = ValueDropReason::ALL
+            .iter()
+            .map(|reason| {
+                (
+                    [("reason", reason.as_str())],
+                    inner.delivery_value_dropped[reason.index()].get(),
+                )
+            })
+            .collect();
+        let value_drop_refs: Vec<_> = value_drop_samples
+            .iter()
+            .map(|(labels, value)| (labels.as_slice(), *value))
+            .collect();
+        render_counter_family(
+            &mut out,
+            "rouse_delivery_value_dropped_total",
+            "Total number of proven garbage packets dropped to /dev/null after outbox ack, by bounded reason",
+            &value_drop_refs,
         );
 
         render_gauge_u64(

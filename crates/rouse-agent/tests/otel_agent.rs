@@ -1074,17 +1074,29 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
 
     let spans = spans_for_trace(trace_id);
     let wal_span = find_span(&spans, "rouse.wal.append");
-    let delivery = find_span(&spans, "rouse.delivery");
     assert_eq!(
         wal_span.parent_span_id,
         SpanId::from_bytes(root_ctx.span_id())
     );
-    assert_eq!(delivery.parent_span_id, wal_span.span_context.span_id());
-    assert_eq!(attr_str(delivery, "rouse.stream"), Some("db.events"));
+    // При отложенном ретрае через reread повтор идёт новой задачей доставки (второй спан rouse.delivery
+    // с тем же родителем wal_span и тем же batch_id), а не внутри прежнего цикла задачи.
+    let delivery_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name.as_ref() == "rouse.delivery")
+        .collect();
     assert_eq!(
-        attr_str(delivery, "rouse.batch_id"),
-        Some(batch_id.to_string().as_str())
+        delivery_spans.len(),
+        2,
+        "2 задачи доставки: первая попытка + отложенный ретрай"
     );
+    for d in &delivery_spans {
+        assert_eq!(d.parent_span_id, wal_span.span_context.span_id());
+        assert_eq!(attr_str(d, "rouse.stream"), Some("db.events"));
+        assert_eq!(
+            attr_str(d, "rouse.batch_id"),
+            Some(batch_id.to_string().as_str())
+        );
+    }
     find_span(&spans, "rouse.delivery.encode");
 
     let attempts: Vec<_> = spans
@@ -1092,33 +1104,67 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
         .filter(|span| span.name.as_ref() == "rouse.ch_insert_attempt")
         .collect();
     assert_eq!(attempts.len(), 2);
-    assert_eq!(attr_u64(attempts[0], "rouse.attempt"), Some(0));
-    assert_eq!(attr_u64(attempts[1], "rouse.attempt"), Some(1));
-    let mut attempt_ids = Vec::new();
-    for (idx, attempt) in attempts.iter().enumerate() {
-        assert_eq!(attempt.span_kind, opentelemetry::trace::SpanKind::Client);
-        assert_eq!(attempt.parent_span_id, delivery.span_context.span_id());
-        assert_eq!(attr_str(attempt, "db.system"), Some("clickhouse"));
-        assert_eq!(attr_str(attempt, "db.operation.name"), Some("INSERT"));
-        assert_eq!(attr_str(attempt, "rouse.target"), Some("direct_http"));
-        let qid = attr_str(attempt, "ch.query_id").unwrap();
-        assert_eq!(qid, query_ids[idx]);
-        let id = attempt.span_context.span_id().to_bytes();
-        attempt_ids.push(format!("{:016x}", u64::from_be_bytes(id)));
+    for a in &attempts {
+        assert_eq!(
+            attr_u64(a, "rouse.attempt"),
+            Some(0),
+            "каждая задача отложенного reread начинает attempt с 0"
+        );
+        assert!(
+            delivery_spans
+                .iter()
+                .any(|d| d.span_context.span_id() == a.parent_span_id),
+            "attempt спан принадлежит одному из циклов rouse.delivery"
+        );
+        assert_eq!(a.span_kind, opentelemetry::trace::SpanKind::Client);
+        assert_eq!(attr_str(a, "db.system"), Some("clickhouse"));
+        assert_eq!(attr_str(a, "db.operation.name"), Some("INSERT"));
+        assert_eq!(attr_str(a, "rouse.target"), Some("direct_http"));
+        assert!(
+            query_ids
+                .iter()
+                .any(|q| q == attr_str(a, "ch.query_id").unwrap())
+        );
     }
-    assert_eq!(attempt_ids[0], span_hexes[0]);
-    assert_eq!(attempt_ids[1], span_hexes[1]);
-    assert_ne!(attempt_ids[0], attempt_ids[1]);
-
-    let retry_events: Vec<_> = delivery
-        .events
+    // Первый по порядку запроса attempt соответствует первому log_comment span_id.
+    let a0 = attempts
         .iter()
+        .find(|a| attr_str(a, "ch.query_id") == Some(query_ids[0].as_str()))
+        .copied()
+        .unwrap();
+    let a1 = attempts
+        .iter()
+        .find(|a| attr_str(a, "ch.query_id") == Some(query_ids[1].as_str()))
+        .copied()
+        .unwrap();
+    assert_eq!(
+        format!(
+            "{:016x}",
+            u64::from_be_bytes(a0.span_context.span_id().to_bytes())
+        ),
+        span_hexes[0]
+    );
+    assert_eq!(
+        format!(
+            "{:016x}",
+            u64::from_be_bytes(a1.span_context.span_id().to_bytes())
+        ),
+        span_hexes[1]
+    );
+
+    let retry_events: Vec<_> = delivery_spans
+        .iter()
+        .flat_map(|d| d.events.iter())
         .filter(|event| event.name.as_ref() == "retry_scheduled")
         .collect();
-    assert_eq!(retry_events.len(), 1);
-    assert!(matches!(attempts[0].status, Status::Error { .. }));
-    assert_eq!(attr_str(attempts[0], "error.type"), Some("transient"));
-    assert_eq!(attr_str(attempts[1], "error.type"), None);
+    assert_eq!(
+        retry_events.len(),
+        1,
+        "одно событие планирования отложенного ретрая"
+    );
+    assert!(matches!(a0.status, Status::Error { .. }));
+    assert_eq!(attr_str(a0, "error.type"), Some("transient"));
+    assert_eq!(attr_str(a1, "error.type"), None);
 
     // Ни в одном атрибуте или событии не должно быть сырого SQL, тела ответа CH или payload.
     for span in &spans {

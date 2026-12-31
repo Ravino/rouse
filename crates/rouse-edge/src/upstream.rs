@@ -650,7 +650,9 @@ fn classify_ack(
             6 | 16
                 | 20
                 | 21
+                | 26
                 | 27
+                | 32
                 | 33
                 | 36
                 | 50
@@ -812,6 +814,14 @@ mod tests {
             classify_ack(id, 400, Some(16), "bad col".into()).status,
             AckStatus::Permanent
         );
+        // 32 приходит с HTTP 500: важно доставить AckStatus::Permanent и сохранить числовой code,
+        // иначе агент получит Backpressure без clickhouse_code и не распознает обрезанный батч.
+        let ack32 = classify_ack(id, 500, Some(32), "Attempt to read after EOF".into());
+        assert_eq!(ack32.status, AckStatus::Permanent);
+        assert_eq!(ack32.clickhouse_code, Some(32));
+        let ack26 = classify_ack(id, 400, Some(26), "JSON parse".into());
+        assert_eq!(ack26.status, AckStatus::Permanent);
+        assert_eq!(ack26.clickhouse_code, Some(26));
         assert_eq!(
             classify_ack(id, 503, Some(159), "timeout".into()).status,
             AckStatus::Retryable

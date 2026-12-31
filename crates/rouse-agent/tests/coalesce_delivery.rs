@@ -287,8 +287,9 @@ impl Egress for RecordingEgress {
         {
             return Err(EgressError::Permanent {
                 http_status: Some(400),
-                code: Some(27),
-                message: "Cannot parse input data: poison row".into(),
+                // Код 16 — постоянная ошибка схемы/DLQ; код 27 (parse failure) теперь выбрасывается окном.
+                code: Some(16),
+                message: "No such column (test permanent poison fixture)".into(),
             });
         }
         inner.successes.push(rec);
@@ -592,9 +593,11 @@ async fn merged_dedup_token_stable_across_retries() {
         "2 неудачные попытки + 1 успех той же merged задачи"
     );
     let token = &merged_attempts[0].dedup_token;
-    for (idx, att) in merged_attempts.iter().enumerate() {
+    for att in &merged_attempts {
         assert_eq!(&att.dedup_token, token);
-        assert_eq!(att.attempt as usize, idx);
+        // Отложенный ретрай идёт через перечитывание Outbox новой задачей с attempt = 0,
+        // при этом тот же merged состав и токен сохраняются.
+        assert_eq!(att.attempt, 0);
     }
 }
 

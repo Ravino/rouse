@@ -169,9 +169,13 @@ struct BatchIdGen;
 
 impl BatchIdGen {
     fn next() -> String {
-        let id = rouse_core::BatchId::new();
-        let hex = id.dedup_token();
-        hex[..8].to_owned()
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // У UUIDv7 первые 8 hex-символов — метка времени (не меняется десятки секунд): брать их
+        // под суффикс query_id нельзя. Берём случайный хвост UUID и монотонный счётчик процесса.
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let hex = rouse_core::BatchId::new().dedup_token();
+        format!("{}{seq:016x}", &hex[16..])
     }
 }
 
@@ -229,6 +233,16 @@ impl EgressError {
         )
     }
 
+    /// Возвращает `true` только для ошибки разбора значений/формата данных CH
+    /// (см. [`is_value_parse_failure`]), которую доставка изолирует дроблением окна
+    /// и выбросом доказанного одиночного мусора вместо DLQ.
+    pub fn is_value_parse_failure(&self) -> bool {
+        match self {
+            Self::Permanent { code, message, .. } => is_value_parse_failure(*code, message),
+            _ => false,
+        }
+    }
+
     /// Возвращает стабильный класс ошибки для атрибута `error.type` (без текста ошибки).
     pub const fn error_type(&self) -> &'static str {
         match self {
@@ -239,6 +253,26 @@ impl EgressError {
             Self::Config(_) => "config",
         }
     }
+}
+
+/// Признак ошибки разбора данных ClickHouse, для которой безопасно дробление окна и выброс одиночного мусора:
+/// `6` (`CANNOT_PARSE_TEXT`), `26`/`27` (JSON/тип поля), `32` (`ATTEMPT_TO_READ_AFTER_EOF`),
+/// `33` (`CANNOT_READ_ALL_DATA`) и `62` (`SYNTAX_ERROR`, кроме текста `Max query size exceeded`).
+/// На живом CH 26.12 при `async_insert=0` все эти отказы оставляют 0 строк в таблице
+/// (проверено для 6/62/33 с пином блока, с малым `min_insert_block_size_rows` и без пина).
+pub fn is_value_parse_failure(code: Option<u32>, message: &str) -> bool {
+    match code {
+        Some(6 | 26 | 27 | 32 | 33) => true,
+        Some(62) => !message.contains("Max query size exceeded"),
+        _ => false,
+    }
+}
+
+/// Ошибки CH, которые НЕ являются мусором и НЕ уходят в DLQ, а повторяются отложенно:
+/// `60` (`UNKNOWN_TABLE`), `242` (`TABLE_IS_READ_ONLY`) и текст `Max query size exceeded`
+/// (приходит с кодом 62, но устраняется ростом лимита/повтором, а не выбросом данных).
+pub fn is_deferred_retry_ch_error(code: Option<u32>, message: &str) -> bool {
+    matches!(code, Some(60 | 242)) || message.contains("Max query size exceeded")
 }
 
 /// Контракт отправки одного неизменяемого батча.
@@ -334,5 +368,39 @@ mod tests {
             message: "Too many partitions for single INSERT block".into(),
         };
         assert!(!permanent.is_too_many_partitions_block());
+    }
+
+    #[test]
+    fn value_parse_failure_and_deferred_retry_predicates() {
+        for code in [6, 26, 27, 32, 33] {
+            assert!(is_value_parse_failure(Some(code), "any message"));
+            assert!(!is_deferred_retry_ch_error(Some(code), "any message"));
+        }
+        assert!(is_value_parse_failure(
+            Some(62),
+            "Code: 62. DB::Exception: Syntax error"
+        ));
+        assert!(!is_value_parse_failure(
+            Some(62),
+            "Code: 62. DB::Exception: Max query size exceeded"
+        ));
+        for other in [None, Some(16), Some(159), Some(252), Some(60), Some(242)] {
+            assert!(!is_value_parse_failure(other, "text"));
+        }
+        assert!(is_deferred_retry_ch_error(Some(60), "unknown table"));
+        assert!(is_deferred_retry_ch_error(Some(242), "readonly"));
+        assert!(is_deferred_retry_ch_error(
+            Some(62),
+            "Max query size exceeded"
+        ));
+        assert!(!is_deferred_retry_ch_error(Some(16), "no such column"));
+
+        let perm32 = EgressError::Permanent {
+            http_status: Some(500),
+            code: Some(32),
+            message: "Attempt to read after EOF".into(),
+        };
+        assert!(perm32.is_value_parse_failure());
+        assert!(!perm32.is_retryable());
     }
 }
