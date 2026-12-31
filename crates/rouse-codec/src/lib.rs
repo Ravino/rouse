@@ -15,6 +15,7 @@ mod transform;
 
 pub mod ch_type;
 pub mod confluent;
+pub mod native_scan;
 
 #[cfg(feature = "arrow")]
 pub mod arrow;
