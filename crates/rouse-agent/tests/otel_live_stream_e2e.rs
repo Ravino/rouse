@@ -6,9 +6,9 @@
 //! Отдельный тестовый бинарь нужен, потому что глобальный `tracing` subscriber в процессе
 //! устанавливается один раз.
 //!
-//! Примечание: сам бинарь `rouse-agent` сейчас всегда создаёт `ReplicaClientConfig::DirectHttp`
-//! (`crates/rouse-agent/src/main.rs`), поэтому маршрут `AutoEdge` здесь собирается из публичных
-//! компонентов `rouse_agent`.
+//! Примечание: бинарь `rouse-agent` по умолчанию создаёт `ReplicaClientConfig::DirectHttp`
+//! (`ROUSE_CLICKHOUSE_TRANSPORT=http`, `crates/rouse-agent/src/main.rs`), поэтому маршрут `AutoEdge`
+//! здесь собирается из публичных компонентов `rouse_agent`.
 
 #![cfg(feature = "otel")]
 #![forbid(unsafe_code)]

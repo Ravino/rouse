@@ -417,23 +417,27 @@ impl Egress for AutoEgress {
     }
 }
 
-/// Пока кадр стрима не несёт `sql_query`/`columns`, старый SQL-билдер Edge умеет безопасно
-/// принимать только `FORMAT Native` (шапка колонок внутри блока) и сырые `RowBinary`/`JSONEachRow`
-/// без явного подмножества `columns`. Всё остальное (`Values`/`RawBytes`, любые raw с `columns`
-/// или с несовпадающим `insert_format`) обязано идти по HTTP с корректным списком колонок и `FORMAT`.
+/// Пока кадр стрима не несёт `sql_query`/`columns`, старый SQL-билдер Edge безопасно принимает
+/// `FORMAT Native` (шапка колонок внутри блока) и `RowBinary` с `insert_format = None`
+/// (в т.ч. Arrow→RowBinary из `DeliveryLoop` с полным порядком колонок схемы, как до Блока 2).
+/// Сырые `Values`/`RawBytes` и явный `insert_format` с подмножеством колонок или без поддержки
+/// в SQL-билдере Edge идут по HTTP с корректным списком колонок и `FORMAT`.
 fn stream_supports_batch(batch: &EgressBatch) -> bool {
-    if let Some(insert_format) = batch.insert_format
-        && insert_format != crate::egress::InsertFormat::Native
-    {
+    if batch.metadata.format == rouse_core::PayloadFormat::RawBytes {
         return false;
     }
-    match batch.metadata.format {
-        rouse_core::PayloadFormat::Native => true,
-        rouse_core::PayloadFormat::RowBinary | rouse_core::PayloadFormat::JsonEachRow => {
-            batch.insert_format.is_none() && batch.columns.is_none()
+    match batch.insert_format {
+        Some(crate::egress::InsertFormat::Values)
+        | Some(crate::egress::InsertFormat::JsonEachRow) => false,
+        Some(crate::egress::InsertFormat::RowBinary) => {
+            batch.metadata.format == rouse_core::PayloadFormat::RowBinary && batch.columns.is_none()
         }
-        rouse_core::PayloadFormat::ArrowIpc => batch.insert_format.is_none(),
-        rouse_core::PayloadFormat::RawBytes => false,
+        Some(crate::egress::InsertFormat::Native) | None => match batch.metadata.format {
+            rouse_core::PayloadFormat::Native | rouse_core::PayloadFormat::RowBinary => true,
+            rouse_core::PayloadFormat::JsonEachRow => batch.columns.is_none(),
+            rouse_core::PayloadFormat::ArrowIpc => batch.insert_format.is_none(),
+            rouse_core::PayloadFormat::RawBytes => false,
+        },
     }
 }
 
@@ -1860,8 +1864,13 @@ mod tests {
         ));
         assert!(stream_supports_batch(&make(PayloadFormat::RowBinary)));
         assert!(stream_supports_batch(&make(PayloadFormat::JsonEachRow)));
-        assert!(!stream_supports_batch(
+        assert!(stream_supports_batch(
             &make(PayloadFormat::RowBinary).with_columns(std::sync::Arc::clone(&cols))
+        ));
+        assert!(!stream_supports_batch(
+            &make(PayloadFormat::RowBinary)
+                .with_columns(std::sync::Arc::clone(&cols))
+                .with_insert_format(InsertFormat::RowBinary)
         ));
         assert!(!stream_supports_batch(
             &make(PayloadFormat::JsonEachRow).with_columns(std::sync::Arc::clone(&cols))

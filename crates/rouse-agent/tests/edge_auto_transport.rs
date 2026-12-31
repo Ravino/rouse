@@ -637,5 +637,26 @@ async fn raw_values_go_http_without_permanent_400_while_native_uses_meow() {
         "Native не ушёл дублем в HTTP"
     );
 
+    // Arrow→RowBinary из DeliveryLoop (`insert_format = None`, полный `columns`) тоже идёт в стрим.
+    let cols_rb: Arc<[String]> = vec!["id".into(), "value".into()].into();
+    let arrow_rb = EgressBatch::new(
+        sample_meta(PayloadFormat::RowBinary, 1),
+        Bytes::from_static(b"\x01\x00\x00\x00\x00\x00\x00\x00"),
+        0,
+        EgressTarget::DirectHttp,
+    )
+    .with_columns(cols_rb);
+    let ack = auto
+        .send(arrow_rb)
+        .await
+        .expect("Arrow RowBinary идёт по Meow");
+    assert_eq!(ack.status, AckStatus::Delivered);
+    assert_eq!(meow.batches.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        http.insert_posts.load(Ordering::SeqCst),
+        2,
+        "Arrow RowBinary не ушёл в HTTP fallback"
+    );
+
     auto.edge().shutdown().await;
 }

@@ -497,7 +497,7 @@ fn clickhouse_router_config_from(
     }
 
     let use_auto_edge = match client_mode.map(str::trim).filter(|s| !s.is_empty()) {
-        None => true,
+        None => false,
         Some(v)
             if v.eq_ignore_ascii_case("auto_edge")
                 || v.eq_ignore_ascii_case("auto-edge")
@@ -515,9 +515,9 @@ fn clickhouse_router_config_from(
         Some(other) => {
             warn!(
                 value = other,
-                "неизвестный ROUSE_CLICKHOUSE_TRANSPORT, используется auto_edge"
+                "неизвестный ROUSE_CLICKHOUSE_TRANSPORT, используется http"
             );
-            true
+            false
         }
     };
     if !use_auto_edge {
@@ -1090,8 +1090,20 @@ mod tests {
 
         let default_cfg =
             clickhouse_router_config_from(None, None, Some("u".into()), Some("p".into()));
-        let ReplicaClientConfig::AutoEdge(edge) = default_cfg.replica_client else {
-            panic!("по умолчанию ожидался AutoEdge");
+        let ReplicaClientConfig::DirectHttp(default_ch) = default_cfg.replica_client else {
+            panic!("по умолчанию ожидался безопасный DirectHttp");
+        };
+        assert_eq!(default_ch.username, "u");
+        assert_eq!(default_ch.password, "p");
+
+        let auto_cfg = clickhouse_router_config_from(
+            Some("auto_edge"),
+            None,
+            Some("u".into()),
+            Some("p".into()),
+        );
+        let ReplicaClientConfig::AutoEdge(edge) = auto_cfg.replica_client else {
+            panic!("для auto_edge ожидался AutoEdge");
         };
         assert_eq!(edge.transport, EdgeTransportPreference::Auto);
         let fb = edge.fallback.as_ref().expect("fallback HTTP");
