@@ -13,6 +13,8 @@ use rouse_core::{
 use thiserror::Error;
 
 /// Сгенерированные `prost`/`tonic` типы пакета `rouse.v1`.
+// oneof-обёртки protobuf (`StreamRequest::Body`) содержат разные по размеру message-варианты.
+#[allow(clippy::large_enum_variant)]
 pub mod v1 {
     tonic::include_proto!("rouse.v1");
 }
@@ -368,12 +370,19 @@ mod tests {
             sequence: 7,
             traceparent: String::new(),
             tracestate: String::new(),
+            sql_query: "INSERT INTO `db`.`events` FORMAT ArrowStream".into(),
+            query_params: vec![v1::QueryParam {
+                key: "log_comment".into(),
+                value: "test".into(),
+            }],
         };
         let encoded = frame.encode_to_vec();
         let decoded = v1::BatchFrame::decode(encoded.as_slice()).unwrap();
-        let restored = CoreBatchMetadata::try_from(decoded.metadata.unwrap()).unwrap();
+        let restored = CoreBatchMetadata::try_from(decoded.metadata.clone().unwrap()).unwrap();
         assert_eq!(restored, meta);
         assert_eq!(decoded.payload, b"arrow-ipc-frame");
+        assert_eq!(decoded.sql_query, frame.sql_query);
+        assert_eq!(decoded.query_params.len(), 1);
     }
 
     #[test]

@@ -135,3 +135,9 @@ weight = 100
 # scheduled_delay_ms = 1000
 # export_timeout_ms = 2000
 # shutdown_timeout_ms = 2000
+
+# Транспорт доставки в ClickHouse/Edge (startup-only): http (по умолчанию, прямой HTTP без discovery),
+# auto (Meow → gRPC → HTTP), grpc (gRPC → HTTP), meow (Meow → HTTP).
+# Переопределяется одной переменной окружения ROUSE_TRANSPORT (auto|grpc|meow|http).
+[clickhouse]
+transport = "http"

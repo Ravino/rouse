@@ -138,6 +138,7 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let config = rouse_agent::AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),

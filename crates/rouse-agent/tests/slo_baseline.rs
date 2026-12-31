@@ -213,6 +213,7 @@ impl Harness {
         .await
         .unwrap();
         let config = AgentConfig {
+            clickhouse: Default::default(),
             batching: rouse_agent::BatchingConfig::default(),
             memory_store: rouse_agent::MemoryStoreConfig::default(),
             schema_registries: ::std::collections::BTreeMap::new(),

@@ -195,6 +195,7 @@ async fn udp_envelope_fuzz_preserves_ingress_liveness() {
     let servers = IngressServers::start(
         http_listener,
         &AgentConfig {
+            clickhouse: Default::default(),
             batching: rouse_agent::BatchingConfig::default(),
             memory_store: rouse_agent::MemoryStoreConfig::default(),
             schema_registries: ::std::collections::BTreeMap::new(),

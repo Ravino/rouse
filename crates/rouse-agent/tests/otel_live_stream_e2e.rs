@@ -7,7 +7,7 @@
 //! устанавливается один раз.
 //!
 //! Примечание: бинарь `rouse-agent` по умолчанию создаёт `ReplicaClientConfig::DirectHttp`
-//! (`ROUSE_CLICKHOUSE_TRANSPORT=http`, `crates/rouse-agent/src/main.rs`), поэтому маршрут `AutoEdge`
+//! (`clickhouse.transport = "http"` (дефолт, либо `ROUSE_TRANSPORT=http`), `crates/rouse-agent/src/main.rs`), поэтому маршрут `AutoEdge`
 //! здесь собирается из публичных компонентов `rouse_agent`.
 
 #![cfg(feature = "otel")]
@@ -276,6 +276,7 @@ async fn live_routestream_agent_edge_process_full_trace_hierarchy() {
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
     let agent_cfg = AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),
@@ -311,7 +312,7 @@ async fn live_routestream_agent_edge_process_full_trace_hierarchy() {
     .unwrap();
 
     let mut edge_egress_cfg = EdgeEgressConfig::new(format!("http://{edge_addr}"));
-    edge_egress_cfg.transport = EdgeTransportPreference::GrpcHttp2;
+    edge_egress_cfg.transport = EdgeTransportPreference::Grpc;
     edge_egress_cfg.discovery_timeout = Duration::from_millis(500);
     edge_egress_cfg.negative_ttl = Duration::from_millis(100);
     edge_egress_cfg.connect_timeout = Duration::from_millis(500);

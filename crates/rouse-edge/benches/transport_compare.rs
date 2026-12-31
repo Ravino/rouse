@@ -273,6 +273,11 @@ impl BenchClient {
 
     async fn send_batch(&mut self, sequence: u64, payload: Bytes) {
         let metadata = sample_meta(100);
+        let sql_query = format!(
+            "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT RowBinary",
+            metadata.stream,
+            metadata.batch_id.dedup_token()
+        );
         match self {
             Self::Grpc { out_tx, .. } => {
                 out_tx
@@ -283,6 +288,8 @@ impl BenchClient {
                             sequence,
                             traceparent: String::new(),
                             tracestate: String::new(),
+                            sql_query: sql_query.clone(),
+                            query_params: Vec::new(),
                         })),
                     })
                     .await
@@ -294,6 +301,8 @@ impl BenchClient {
                         sequence,
                         metadata,
                         payload,
+                        sql_query,
+                        query_params: Vec::new(),
                     })
                     .await
                     .unwrap();

@@ -63,20 +63,20 @@ pub mod router;
 #[cfg(feature = "clickhouse")]
 pub use ch_http::{ClickHouseHttpConfig, ClickHouseHttpEgress, ClickHouseSummary};
 pub use config::{
-    AgentConfig, BatchingConfig, BundleFetcher, ConfigError, ConfigFormat, ConfigSource,
-    ConfigWatch, ControlConfig, IngressConfig, KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig,
-    KafkaLagLimitsConfig, KafkaPullEntryConfig, KafkaPullFormatConfig, KafkaSaslMechanismConfig,
-    KafkaSchemaRegistryBasicAuthDto, KafkaSchemaRegistryConfigDto, KafkaSchemaWireFormatConfig,
-    KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig, LocalConfigSource, MemoryStoreConfig,
-    P2pSectionConfig, StaticConfigSource, UdpIngressConfig, validate_otel_config,
-    verify_bundle_bytes,
+    AgentConfig, BatchingConfig, BundleFetcher, ClickHouseSectionConfig, ConfigError, ConfigFormat,
+    ConfigSource, ConfigWatch, ControlConfig, EdgeTransportPreference, IngressConfig,
+    KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig, KafkaLagLimitsConfig, KafkaPullEntryConfig,
+    KafkaPullFormatConfig, KafkaSaslMechanismConfig, KafkaSchemaRegistryBasicAuthDto,
+    KafkaSchemaRegistryConfigDto, KafkaSchemaWireFormatConfig, KafkaSecurityConfigDto,
+    KafkaSubjectNameStrategyConfig, LocalConfigSource, MemoryStoreConfig, P2pSectionConfig,
+    StaticConfigSource, UdpIngressConfig, validate_otel_config, verify_bundle_bytes,
 };
 #[cfg(feature = "clickhouse")]
 pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats, run_memory_dlq_drainer};
 #[cfg(feature = "clickhouse")]
 pub use edge::{
     AutoEgress, EdgeCapabilitiesInfo, EdgeClientTlsConfig, EdgeDiscovery, EdgeEgress,
-    EdgeEgressConfig, EdgeTransport, EdgeTransportPreference,
+    EdgeEgressConfig, EdgeTransport,
 };
 pub use egress::{Egress, EgressBatch, EgressError, EgressTarget, InsertFormat};
 pub mod ingress;

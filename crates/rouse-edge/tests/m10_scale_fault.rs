@@ -589,10 +589,26 @@ fn urlencode(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn valid_frames() -> Vec<MeowFrame> {
-    let batch = MeowFrame::Batch {
-        sequence: 7,
-        metadata: sample_meta(10),
-        payload: Bytes::from(vec![42u8; 256]),
+    let batch = {
+        let m = sample_meta(10);
+        MeowFrame::Batch {
+            sequence: 7,
+            metadata: m.clone(),
+            payload: Bytes::from(vec![42u8; 256]),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     };
     vec![
         batch,
@@ -733,10 +749,26 @@ async fn meow_malformed_frames_and_slowloris_stay_bounded_and_recover() {
 
     // 3) Валидный TAG_BATCH с повреждёнными метаданными (обрезка / невалидный UTF-8 stream).
     let mut good_batch = BytesMut::new();
-    MeowFrame::Batch {
-        sequence: 1,
-        metadata: sample_meta(1),
-        payload: Bytes::from_static(b"1234"),
+    {
+        let m = sample_meta(1);
+        MeowFrame::Batch {
+            sequence: 1,
+            metadata: m.clone(),
+            payload: Bytes::from_static(b"1234"),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     }
     .encode(&mut good_batch)
     .unwrap();
@@ -846,18 +878,50 @@ async fn process_10k_meow_connections_traffic_rss_and_no_permit_leak() {
     let fds_baseline = count_open_fds(pid);
 
     let mut batch_frame = BytesMut::new();
-    MeowFrame::Batch {
-        sequence: 1,
-        metadata: sample_meta(1),
-        payload: Bytes::from(vec![7u8; 4096]),
+    {
+        let m = sample_meta(1);
+        MeowFrame::Batch {
+            sequence: 1,
+            metadata: m.clone(),
+            payload: Bytes::from(vec![7u8; 4096]),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     }
     .encode(&mut batch_frame)
     .unwrap();
     let mut second_batch_frame = BytesMut::new();
-    MeowFrame::Batch {
-        sequence: 2,
-        metadata: sample_meta(1),
-        payload: Bytes::from(vec![9u8; 4096]),
+    {
+        let m = sample_meta(1);
+        MeowFrame::Batch {
+            sequence: 2,
+            metadata: m.clone(),
+            payload: Bytes::from(vec![9u8; 4096]),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     }
     .encode(&mut second_batch_frame)
     .unwrap();
@@ -1110,7 +1174,7 @@ async fn delivery_loop_auto_egress_edge_kill_restart_and_direct_fallback_live_ch
     let mut direct = ClickHouseHttpConfig::new(ch.url(), "default", "rouse-test");
     direct.max_concurrency = 8;
     let mut egress_cfg = EdgeEgressConfig::new(format!("http://{http_addr}"));
-    egress_cfg.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg.transport = EdgeTransportPreference::Meow;
     egress_cfg.discovery_timeout = Duration::from_millis(150);
     egress_cfg.negative_ttl = Duration::from_millis(50);
     egress_cfg.connect_timeout = Duration::from_millis(300);

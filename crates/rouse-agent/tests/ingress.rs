@@ -134,6 +134,7 @@ impl TestHarness {
         .unwrap();
 
         let config = AgentConfig {
+            clickhouse: Default::default(),
             batching: rouse_agent::BatchingConfig::default(),
             memory_store: rouse_agent::MemoryStoreConfig::default(),
             schema_registries: ::std::collections::BTreeMap::new(),
@@ -650,6 +651,7 @@ async fn http_ingest_enforces_concurrency_budget_before_reading_body() {
     .await
     .unwrap();
     let config = AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),
@@ -802,6 +804,7 @@ async fn grpc_ingest_enforces_transport_concurrency_and_decoding_limits() {
     .await
     .unwrap();
     let config = AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),

@@ -110,6 +110,14 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 сокет `listen` (например, `0.0.0.0:8123` + `http://127.0.0.1:8123`), но разрешает один порт на разных
 интерфейсах.
 
+При отмене запроса в стриме, обрыве сессии или обрыве клиентского HTTP-запроса Edge по умолчанию шлёт
+на upstream ClickHouse `KILL QUERY WHERE query_id = ... ASYNC`. Параметр конфига
+`kill_query_on_cancel` (по умолчанию `true`, пример в `crates/rouse-edge/examples/edge.toml`)
+управляет именно отправкой `KILL QUERY`: при `false` локальная отмена задачи на Edge продолжает
+работать (освобождаются слоты и память), но ни отмена стрима, ни обрыв HTTP-запроса клиентом, ни
+завершение сессии не отправляют `KILL QUERY` — зависший запрос догорает на самом ClickHouse.
+При `true` сохраняется прежнее поведение.
+
 > **Важно:** при запуске `rouse-agent` восстанавливает конфигурацию и WAL из `outbox_dir`
 > и только после этого открывает входящие HTTP (`127.0.0.1:13380` по умолчанию), gRPC и UDP-порты
 > (раздельные или единый `ingress.listen_unified`).
@@ -165,24 +173,36 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 - **Учётные данные ClickHouse:** адреса реплик задаются в `[[routes."<table>".pools.<pool>.replicas]]`,
   а логин/пароль по умолчанию для прямого HTTP (`RouterConfig::DirectHttp`) можно переопределить
   переменными окружения `ROUSE_CLICKHOUSE_USER` и `ROUSE_CLICKHOUSE_PASSWORD`.
-- **Транспорт выхода ClickHouse/Edge (`startup-only` переменные окружения):**
-  `ROUSE_CLICKHOUSE_TRANSPORT` принимает `http` (по умолчанию — прежний прямой HTTP `DirectHttp` без
-  discovery, сохраняющий URL `log_comment`/`traceparent` и контракт HTTP reverse-proxy через Edge)
-  или `auto_edge`. В `auto_edge` для каждого `replica.endpoint` выполняется
-  `GET /.well-known/rouse-edge`: если endpoint не является `rouse-edge` (не-200, не JSON или другой
-  `product`) либо discovery недоступен, результат кэшируется на negative TTL (15 с), повторных
-  discovery GET внутри окна нет, батчи сразу уходят классическим HTTP POST на тот же `replica.endpoint`.
-  Лестница стримов при подтверждённом Edge управляется `ROUSE_EDGE_TRANSPORT`:
-  - `auto` (по умолчанию): `Meow` → при ошибке подключения/handshake `gRPC` → при недоступности обоих HTTP;
-  - `grpc` (алиас `grpc-http2`): только `gRPC` → при недоступности HTTP (никогда не `Meow`);
-  - `meow` (алиас `tcp-meow`): только `Meow` → при недоступности HTTP (никогда не `gRPC`).
-  Транспорт, не открывший соединение/handshake, ставится в cooldown (`transport_cooldown`, по умолчанию
-  15 с): внутри cooldown батчи идут по HTTP без повторных попыток мёртвого стрима, после cooldown
-  лестница снова проверяется с верхней доступной ступени. Повторные попытки после разрыва сохраняют
-  `columns`, `insert_format`, пин блока и `insert_deduplication_token`. Пока кадр стрима не несёт
-  `sql_query`/`columns`, сырые `Values`/`RawBytes` и явно переопределённые `insert_format` с подмножеством
-  колонок отправляются по HTTP (с `FORMAT` и `(cols)` в SQL), а `FORMAT Native` и `RowBinary` без
-  явного `insert_format` (в т.ч. Arrow→RowBinary из `DeliveryLoop`) продолжают идти в стрим.
+- **Транспорт выхода ClickHouse/Edge (один параметр `clickhouse.transport`, `startup-only`):**
+  в TOML задаётся секцией `[clickhouse]` (`transport = "http"` в `examples/agent.toml`), в YAML —
+  `clickhouse.transport`. Единая переменная окружения `ROUSE_TRANSPORT` переопределяет значение
+  конфига поверх него (прежние `ROUSE_CLICKHOUSE_TRANSPORT`/`ROUSE_EDGE_TRANSPORT` не используются).
+  Допустимы четыре значения:
+  - `http` (**по умолчанию**) — только классический прямой HTTP `DirectHttp` без discovery и стрима
+    (сохраняет URL `log_comment`/`traceparent` и контракт HTTP reverse-proxy через Edge);
+  - `auto` — авто-детект Edge и лестница `Meow` → `gRPC` → при недоступности обоих `HTTP`;
+  - `grpc` — авто-детект Edge и только `gRPC` → при недоступности `HTTP` (никогда не `Meow`);
+  - `meow` — авто-детект Edge и только `Meow` → при недоступности `HTTP` (никогда не `gRPC`).
+  Для `auto`/`grpc`/`meow` на каждом `replica.endpoint` выполняется `GET /.well-known/rouse-edge`:
+  если endpoint не является `rouse-edge` (не-200, не JSON или другой `product`), результат кэшируется
+  на negative TTL (15 с), повторных discovery GET и стрим-попыток внутри окна нет — батчи сразу
+  уходят классическим HTTP POST. Транспорт стрима, не открывший соединение/handshake, ставится в
+  cooldown (`transport_cooldown`, 15 с): внутри cooldown батчи идут по HTTP, после cooldown лестница
+  снова проверяется с верхней доступной ступени. Повторные попытки после разрыва сохраняют `columns`,
+  `insert_format`, пин блока и `insert_deduplication_token` (стабильный от `batch_id`).
+- **Универсальный стрим-кадр (`sql_query` + `query_params`):** агент строит SQL `INSERT`
+  (`(<columns>)`, `insert_deduplication_token`, пин одного блока в `SETTINGS`, `FORMAT ...`) и
+  дополнительные URL-параметры тем же общим билдером, что и прямой HTTP POST. Все подготовленные
+  форматы — включая сырые `Values` и `RowBinary` с подмножеством колонок — передаются в кадре и в
+  `MeowFrame::Batch` (`sql_query`, `query_params`), и в gRPC `BatchFrame` (поля 6 и 7). Edge не
+  разбирает `metadata.format` и не строит свой SQL: на каждый кадр он делает один HTTP/1.1 POST на
+  upstream с `query = sql_query` кадра, `query_params` кадра (системные `query`/`wait_end_of_query`/
+  `async_insert`/`query_id`/`log_comment` из кадра отфильтровываются) и системными параметрами
+  `wait_end_of_query=1`, `async_insert=0`, `query_id` с префиксом `rouse-edge-`, а `log_comment`
+  выставляет attempt-спан Edge. Тело POST — `payload` кадра как есть с `Content-Encoding` из
+  `metadata.compression`. Ответ ClickHouse (`wait_end_of_query=1`) превращается в один `Ack`
+  (или `failed_ack` прежним классификатором ошибок CH). Пустой `sql_query` отклоняется `Permanent`/
+  `400`/`empty_sql_query` без обращения к ClickHouse.
 - **Защита от ACK storm в Control plane:** отчёты `ApplyReport` складываются в bounded-очередь
   (64 элемента) с coalescing по `(agent_id, cohort, generation)`. Перед первой попыткой `Activated`
   выполняется случайная пауза `0..=500 мс`, а любой временный сбой отправки (всех состояний)

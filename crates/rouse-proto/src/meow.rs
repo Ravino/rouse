@@ -36,6 +36,10 @@ pub const TAG_GRANT: u8 = 6;
 pub const TAG_STREAM_ERROR: u8 = 7;
 
 /// Сообщения протокола `tcp-meow`.
+///
+/// `Batch` хранит `BatchMetadata` и `Bytes` инлайн без лишнего heap-бокса на горячем пути;
+/// кадры перемещаются через `mpsc` по значению.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeowFrame {
     /// Батч с метаданными и (возможно сжатым) payload.
@@ -46,6 +50,11 @@ pub enum MeowFrame {
         metadata: BatchMetadata,
         /// Полезная нагрузка.
         payload: Bytes,
+        /// Готовый SQL INSERT от агента (Edge выполняет как есть без разбора формата).
+        sql_query: String,
+        /// Дополнительные URL-параметры запроса к ClickHouse (`query` и прочие системные
+        /// параметры добавляет Edge сам).
+        query_params: Vec<(String, String)>,
     },
     /// Запрос/обновление кредита со стороны клиента (зарезервировано).
     Credits(CreditGrant),
@@ -121,8 +130,25 @@ impl MeowFrame {
     pub fn body_len(&self) -> usize {
         match self {
             Self::Batch {
-                metadata, payload, ..
-            } => 1 + 8 + 4 + metadata.encoded_len().unwrap_or(0) + 4 + payload.len(),
+                metadata,
+                payload,
+                sql_query,
+                query_params,
+                ..
+            } => {
+                1 + 8
+                    + 4
+                    + metadata.encoded_len().unwrap_or(0)
+                    + 4
+                    + payload.len()
+                    + 4
+                    + sql_query.len()
+                    + 4
+                    + query_params
+                        .iter()
+                        .map(|(k, v)| 4 + k.len() + 4 + v.len())
+                        .sum::<usize>()
+            }
             Self::Credits(_) | Self::Grant(_) => 1 + 4 + 8 + 8,
             Self::Cancel { query_id, .. } => 1 + 16 + 8 + 2 + query_id.len(),
             Self::Heartbeat { .. } => 1 + 8 + 8,
@@ -169,6 +195,8 @@ impl MeowFrame {
                 sequence,
                 metadata,
                 payload,
+                sql_query,
+                query_params,
             } => {
                 out.put_u8(TAG_BATCH);
                 out.put_u64_le(*sequence);
@@ -180,6 +208,23 @@ impl MeowFrame {
                 out.extend_from_slice(meta_scratch);
                 out.put_u32_le(payload.len() as u32);
                 out.extend_from_slice(payload);
+                let sql_len = u32::try_from(sql_query.len())
+                    .map_err(|_| MeowCodecError::InvalidLength(u32::MAX))?;
+                out.put_u32_le(sql_len);
+                out.extend_from_slice(sql_query.as_bytes());
+                let params_len = u32::try_from(query_params.len())
+                    .map_err(|_| MeowCodecError::InvalidLength(u32::MAX))?;
+                out.put_u32_le(params_len);
+                for (key, value) in query_params {
+                    let klen = u32::try_from(key.len())
+                        .map_err(|_| MeowCodecError::InvalidLength(u32::MAX))?;
+                    let vlen = u32::try_from(value.len())
+                        .map_err(|_| MeowCodecError::InvalidLength(u32::MAX))?;
+                    out.put_u32_le(klen);
+                    out.extend_from_slice(key.as_bytes());
+                    out.put_u32_le(vlen);
+                    out.extend_from_slice(value.as_bytes());
+                }
             }
             Self::Credits(grant) | Self::Grant(grant) => {
                 let tag = if matches!(self, Self::Credits(_)) {
@@ -273,10 +318,28 @@ impl MeowFrame {
                 }
                 let payload_len = read_u32(input, &mut cursor)? as usize;
                 let payload = Bytes::copy_from_slice(read_slice(input, &mut cursor, payload_len)?);
+                let sql_len = read_u32(input, &mut cursor)? as usize;
+                let sql_query = read_string(input, &mut cursor, sql_len, "sql_query")?;
+                let params_count = read_u32(input, &mut cursor)? as usize;
+                // Каждый параметр занимает минимум 8 байт длины: проверка до аллокации цикла.
+                let remaining = (LENGTH_PREFIX_SIZE + body_len).saturating_sub(cursor);
+                if params_count > remaining / 8 {
+                    return Err(MeowCodecError::Incomplete);
+                }
+                let mut query_params = Vec::with_capacity(params_count);
+                for _ in 0..params_count {
+                    let klen = read_u32(input, &mut cursor)? as usize;
+                    let key = read_string(input, &mut cursor, klen, "query_param_key")?;
+                    let vlen = read_u32(input, &mut cursor)? as usize;
+                    let value = read_string(input, &mut cursor, vlen, "query_param_value")?;
+                    query_params.push((key, value));
+                }
                 Self::Batch {
                     sequence,
                     metadata,
                     payload,
+                    sql_query,
+                    query_params,
                 }
             }
             TAG_CREDITS | TAG_GRANT => {
@@ -439,6 +502,14 @@ mod tests {
                 sequence: 42,
                 metadata: sample_meta(),
                 payload: Bytes::from_static(b"compressed-payload"),
+                sql_query:
+                    "INSERT INTO `db`.`events` (`b`,`a`) SETTINGS insert_deduplication_token = 'abc' FORMAT Values"
+                        .into(),
+                query_params: vec![
+                    ("log_comment".into(), "rouse_trace=ab;rouse_span=cd".into()),
+                    ("max_partitions_per_insert_block".into(), "500".into()),
+                    ("парам".into(), "значение=с&плюс+".into()),
+                ],
             },
             MeowFrame::Grant(CreditGrant {
                 max_in_flight_batches: 64,
@@ -488,6 +559,37 @@ mod tests {
             assert_eq!(used, buf.len());
             assert_eq!(decoded, frame);
         }
+    }
+
+    #[test]
+    fn batch_sql_and_params_respect_max_body_len() {
+        let frame = MeowFrame::Batch {
+            sequence: 1,
+            metadata: sample_meta(),
+            payload: Bytes::from_static(b"1234"),
+            sql_query: "INSERT INTO db.t FORMAT Values".into(),
+            query_params: vec![("k".into(), "v".into())],
+        };
+        let mut buf = BytesMut::new();
+        frame.encode(&mut buf).unwrap();
+        assert!(
+            MeowFrame::decode(&buf, frame.body_len()).unwrap().is_some(),
+            "ровно body_len проходит"
+        );
+        assert_eq!(
+            MeowFrame::decode(&buf, frame.body_len() - 1),
+            Err(MeowCodecError::InvalidLength(frame.body_len() as u32))
+        );
+        // Повреждённый счётчик параметров отклоняется без большой предаллокации.
+        let mut broken = buf.to_vec();
+        let sql = "INSERT INTO db.t FORMAT Values";
+        let tail_len = 4 + sql.len() + 4 + (4 + 1 + 4 + 1);
+        let count_offset = broken.len() - tail_len + 4 + sql.len();
+        broken[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            MeowFrame::decode(&broken, 1 << 20),
+            Err(MeowCodecError::Incomplete)
+        );
     }
 
     #[test]

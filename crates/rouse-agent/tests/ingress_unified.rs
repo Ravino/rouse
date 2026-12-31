@@ -109,6 +109,7 @@ fn agent_config(
     outbox_dir: std::path::PathBuf,
 ) -> AgentConfig {
     AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),

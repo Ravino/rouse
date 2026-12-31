@@ -1,5 +1,6 @@
-//! Автовыбор транспорта Agent ↔ Edge: кэш «не Edge», лестница Meow → gRPC → HTTP и cooldown,
-//! запрет перекрёстного транспорта для явного `grpc`/`meow` и защитный HTTP-обход сырых форматов.
+//! Автовыбор транспорта Agent ↔ Edge: единый параметр (`auto`/`grpc`/`meow`/`http`), кэш
+//! «не Edge», лестница Meow → gRPC → HTTP и cooldown, запрет перекрёстного транспорта для
+//! явного `grpc`/`meow` и отправка всех подготовленных форматов в стрим с готовым `sql_query`.
 
 #![cfg(feature = "clickhouse")]
 
@@ -217,6 +218,7 @@ struct MeowMock {
     accepts: Arc<AtomicUsize>,
     batches: Arc<AtomicUsize>,
     formats: Arc<Mutex<Vec<PayloadFormat>>>,
+    sql_queries: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -232,9 +234,11 @@ async fn start_meow_mock(working: bool) -> MeowMock {
     let accepts = Arc::new(AtomicUsize::new(0));
     let batches = Arc::new(AtomicUsize::new(0));
     let formats = Arc::new(Mutex::new(Vec::new()));
+    let sql_queries = Arc::new(Mutex::new(Vec::new()));
     let acc = Arc::clone(&accepts);
     let bat = Arc::clone(&batches);
     let fmts = Arc::clone(&formats);
+    let sqls = Arc::clone(&sql_queries);
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -243,9 +247,10 @@ async fn start_meow_mock(working: bool) -> MeowMock {
             acc.fetch_add(1, Ordering::SeqCst);
             let bat = Arc::clone(&bat);
             let fmts = Arc::clone(&fmts);
+            let sqls = Arc::clone(&sqls);
             tokio::spawn(async move {
                 if working {
-                    run_meow_session(stream, bat, fmts).await;
+                    run_meow_session(stream, bat, fmts, sqls).await;
                 } else {
                     // Принимаем TCP, читаем hello и закрываем без Grant: handshake Meow падает.
                     let mut stream = stream;
@@ -262,6 +267,7 @@ async fn start_meow_mock(working: bool) -> MeowMock {
         accepts,
         batches,
         formats,
+        sql_queries,
         task,
     }
 }
@@ -270,6 +276,7 @@ async fn run_meow_session(
     mut stream: TcpStream,
     batches: Arc<AtomicUsize>,
     formats: Arc<Mutex<Vec<PayloadFormat>>>,
+    sql_queries: Arc<Mutex<Vec<String>>>,
 ) {
     let mut magic = [0u8; 4];
     if tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut magic))
@@ -323,11 +330,15 @@ async fn run_meow_session(
                 Ok(Some((frame, used))) => {
                     let _ = buf.split_to(used);
                     if let MeowFrame::Batch {
-                        sequence, metadata, ..
+                        sequence,
+                        metadata,
+                        sql_query,
+                        ..
                     } = frame
                     {
                         batches.fetch_add(1, Ordering::SeqCst);
                         formats.lock().unwrap().push(metadata.format);
+                        sql_queries.lock().unwrap().push(sql_query);
                         let ack = DeliveryAck::delivered(metadata.batch_id, metadata.row_count);
                         if out_tx.send(MeowFrame::Ack { sequence, ack }).await.is_err() {
                             break;
@@ -513,7 +524,7 @@ async fn explicit_grpc_never_touches_meow_and_falls_back_to_http() {
     let meow = start_meow_mock(false).await;
     let caps = caps_json(&meow.addr);
     let http = start_http_mock(200, caps).await;
-    let mut cfg = base_cfg(&http.origin, EdgeTransportPreference::GrpcHttp2);
+    let mut cfg = base_cfg(&http.origin, EdgeTransportPreference::Grpc);
     cfg.meow_endpoint = Some(meow.addr.clone());
     cfg.transport_cooldown = Duration::from_secs(10);
     cfg.fallback = Some(ClickHouseHttpConfig::new(&http.origin, "default", ""));
@@ -542,7 +553,7 @@ async fn explicit_meow_never_touches_grpc_and_falls_back_to_http() {
     let meow = start_meow_mock(false).await;
     let caps = caps_json(&meow.addr);
     let http = start_http_mock(200, caps).await;
-    let mut cfg = base_cfg(&http.origin, EdgeTransportPreference::TcpMeow);
+    let mut cfg = base_cfg(&http.origin, EdgeTransportPreference::Meow);
     cfg.meow_endpoint = Some(meow.addr.clone());
     cfg.transport_cooldown = Duration::from_secs(10);
     cfg.fallback = Some(ClickHouseHttpConfig::new(&http.origin, "default", ""));
@@ -563,7 +574,7 @@ async fn explicit_meow_never_touches_grpc_and_falls_back_to_http() {
 }
 
 #[tokio::test]
-async fn raw_values_go_http_without_permanent_400_while_native_uses_meow() {
+async fn all_formats_go_meow_stream_with_agent_sql_query() {
     let meow = start_meow_mock(true).await;
     let caps = caps_json(&meow.addr);
     let http = start_http_mock(200, caps).await;
@@ -572,7 +583,7 @@ async fn raw_values_go_http_without_permanent_400_while_native_uses_meow() {
     cfg.fallback = Some(ClickHouseHttpConfig::new(&http.origin, "default", ""));
     let auto = AutoEgress::new(cfg).unwrap();
 
-    // Сырой `values`: не должен уходить в стрим и получать Permanent 400 от SQL-билдера Edge.
+    // Сырой `values`: с временным guard Блока 2 уходил по HTTP, теперь идёт в стрим с готовым SQL.
     let cols: Arc<[String]> = vec!["id".into(), "tag".into()].into();
     let raw_values = EgressBatch::new(
         sample_meta(PayloadFormat::RawBytes, 2),
@@ -583,61 +594,35 @@ async fn raw_values_go_http_without_permanent_400_while_native_uses_meow() {
     .with_insert_format(InsertFormat::Values)
     .with_columns(Arc::clone(&cols))
     .with_pinned_insert_block();
+    let values_token = raw_values.dedup_token.clone();
     let ack = auto
         .send(raw_values)
         .await
-        .expect("raw values доставлен по HTTP");
+        .expect("raw values доставлен через Meow стрим");
     assert_eq!(ack.status, AckStatus::Delivered);
 
-    // RowBinary с подмножеством колонок: тоже только HTTP (иначе CH заполнил бы позиции неверно).
+    // RowBinary с подмножеством колонок: тоже идёт в стрим с `(<cols>)` в SQL.
     let mut row_bin_meta = sample_meta(PayloadFormat::RowBinary, 1);
     row_bin_meta.compression = Compression::None;
     let row_bin = EgressBatch::new(
         row_bin_meta,
-        Bytes::from_static(b"\x2a\x00\x00\x00"),
+        Bytes::from_static(b"\x2a\x00\x00\x00\x00\x00\x00\x00"),
         0,
         EgressTarget::RouseEdge,
     )
     .with_insert_format(InsertFormat::RowBinary)
     .with_columns(cols);
+    let rb_token = row_bin.dedup_token.clone();
     let ack = auto
         .send(row_bin)
         .await
-        .expect("RowBinary с cols доставлен по HTTP");
+        .expect("RowBinary с cols доставлен через Meow стрим");
     assert_eq!(ack.status, AckStatus::Delivered);
 
-    assert_eq!(
-        meow.batches.load(Ordering::SeqCst),
-        0,
-        "сырые батчи не попали в стрим"
-    );
-    assert_eq!(http.insert_posts.load(Ordering::SeqCst), 2);
-    {
-        let queries = http.queries.lock().unwrap();
-        assert!(queries[0].contains("(`id`,`tag`)") && queries[0].contains("FORMAT Values"));
-        assert!(queries[0].contains("insert_deduplication_token"));
-        assert!(queries[0].contains("min_insert_block_size_rows"));
-        assert!(queries[1].contains("FORMAT RowBinary"));
-    }
-
-    // Колоночный Native при живом Edge продолжает идти по Meow.
-    let ack = auto
-        .send(native_batch(2))
-        .await
-        .expect("Native доставлен по Meow");
+    // Колоночный Native и Arrow→RowBinary (`insert_format = None`, полный `columns`) идут в стрим.
+    let ack = auto.send(native_batch(2)).await.expect("Native через Meow");
     assert_eq!(ack.status, AckStatus::Delivered);
-    assert_eq!(meow.batches.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        meow.formats.lock().unwrap().as_slice(),
-        &[PayloadFormat::Native]
-    );
-    assert_eq!(
-        http.insert_posts.load(Ordering::SeqCst),
-        2,
-        "Native не ушёл дублем в HTTP"
-    );
 
-    // Arrow→RowBinary из DeliveryLoop (`insert_format = None`, полный `columns`) тоже идёт в стрим.
     let cols_rb: Arc<[String]> = vec!["id".into(), "value".into()].into();
     let arrow_rb = EgressBatch::new(
         sample_meta(PayloadFormat::RowBinary, 1),
@@ -651,12 +636,121 @@ async fn raw_values_go_http_without_permanent_400_while_native_uses_meow() {
         .await
         .expect("Arrow RowBinary идёт по Meow");
     assert_eq!(ack.status, AckStatus::Delivered);
-    assert_eq!(meow.batches.load(Ordering::SeqCst), 2);
+
+    assert_eq!(
+        meow.batches.load(Ordering::SeqCst),
+        4,
+        "все 4 батча в стриме"
+    );
+    assert_eq!(
+        meow.formats.lock().unwrap().as_slice(),
+        &[
+            PayloadFormat::RawBytes,
+            PayloadFormat::RowBinary,
+            PayloadFormat::Native,
+            PayloadFormat::RowBinary
+        ]
+    );
     assert_eq!(
         http.insert_posts.load(Ordering::SeqCst),
-        2,
-        "Arrow RowBinary не ушёл в HTTP fallback"
+        0,
+        "ни один батч не ушёл в HTTP fallback"
+    );
+    {
+        let queries = meow.sql_queries.lock().unwrap();
+        assert_eq!(queries.len(), 4, "SQL кадры: {queries:?}");
+        assert!(
+            queries[0].contains("(`id`,`tag`)")
+                && queries[0].contains("FORMAT Values")
+                && queries[0].contains(&format!("insert_deduplication_token = '{values_token}'"))
+                && queries[0].contains("min_insert_block_size_rows = 1000000000"),
+            "SQL raw values: {}",
+            queries[0]
+        );
+        assert!(
+            queries[1].contains("(`id`,`tag`)")
+                && queries[1].contains("FORMAT RowBinary")
+                && queries[1].contains(&format!("insert_deduplication_token = '{rb_token}'")),
+            "SQL raw RowBinary: {}",
+            queries[1]
+        );
+        assert!(
+            queries[2].contains("FORMAT Native"),
+            "SQL Native: {}",
+            queries[2]
+        );
+        assert!(
+            queries[3].contains("(`id`,`value`)") && queries[3].contains("FORMAT RowBinary"),
+            "SQL Arrow RowBinary: {}",
+            queries[3]
+        );
+    }
+
+    auto.edge().shutdown().await;
+}
+
+#[tokio::test]
+async fn http_mode_never_discovers_or_opens_streams() {
+    let meow = start_meow_mock(true).await;
+    let caps = caps_json(&meow.addr);
+    let http = start_http_mock(200, caps).await;
+    let mut cfg = base_cfg(&http.origin, EdgeTransportPreference::Http);
+    cfg.meow_endpoint = Some(meow.addr.clone());
+    cfg.fallback = Some(ClickHouseHttpConfig::new(&http.origin, "default", ""));
+    let auto = AutoEgress::new(cfg).unwrap();
+
+    for i in 0..12 {
+        let batch = if i % 2 == 0 {
+            native_batch(1)
+        } else {
+            EgressBatch::new(
+                sample_meta(PayloadFormat::RawBytes, 1),
+                Bytes::from_static(b"(1,'a')"),
+                0,
+                EgressTarget::DirectHttp,
+            )
+            .with_insert_format(InsertFormat::Values)
+        };
+        let ack = auto.send(batch).await.unwrap();
+        assert_eq!(ack.status, AckStatus::Delivered);
+    }
+    assert_eq!(
+        http.discovery_gets.load(Ordering::SeqCst),
+        0,
+        "0 discovery GET"
+    );
+    assert_eq!(meow.accepts.load(Ordering::SeqCst), 0, "0 Meow подключений");
+    assert_eq!(meow.batches.load(Ordering::SeqCst), 0, "0 Meow батчей");
+    assert_eq!(
+        http.grpc_prefaces.load(Ordering::SeqCst),
+        0,
+        "0 gRPC префиксов"
+    );
+    assert_eq!(
+        http.insert_posts.load(Ordering::SeqCst),
+        12,
+        "все 12 через HTTP POST"
     );
 
     auto.edge().shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_grpc_and_meow_on_non_edge_use_http_without_stream_attempts() {
+    for pref in [EdgeTransportPreference::Grpc, EdgeTransportPreference::Meow] {
+        let http = start_http_mock(404, b"Not Found".to_vec()).await;
+        let mut cfg = base_cfg(&http.origin, pref);
+        cfg.negative_ttl = Duration::from_secs(30);
+        cfg.fallback = Some(ClickHouseHttpConfig::new(&http.origin, "default", ""));
+        let auto = AutoEgress::new(cfg).unwrap();
+
+        for _ in 0..5 {
+            let ack = auto.send(native_batch(1)).await.unwrap();
+            assert_eq!(ack.status, AckStatus::Delivered);
+        }
+        assert_eq!(http.discovery_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(http.insert_posts.load(Ordering::SeqCst), 5);
+        assert_eq!(http.grpc_prefaces.load(Ordering::SeqCst), 0);
+        auto.edge().shutdown().await;
+    }
 }

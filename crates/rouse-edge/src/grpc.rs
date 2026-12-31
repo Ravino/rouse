@@ -204,9 +204,16 @@ fn request_from_wire(frame: v1::StreamRequest) -> Result<EdgeRequest, EdgeError>
                 .ok_or_else(|| EdgeError::InvalidFrame("отсутствует metadata".into()))?;
             let metadata = rouse_core::BatchMetadata::try_from(wire_meta)
                 .map_err(|err| EdgeError::InvalidFrame(err.to_string()))?;
+            let query_params = batch
+                .query_params
+                .into_iter()
+                .map(|p| (p.key, p.value))
+                .collect();
             Ok(EdgeRequest::Batch {
                 metadata: Box::new(metadata),
                 payload: Bytes::from(batch.payload),
+                sql_query: batch.sql_query,
+                query_params,
                 sequence: batch.sequence,
                 transport_permit: None,
                 #[cfg(feature = "otel")]
@@ -364,6 +371,17 @@ fn stream_request_encoded_len(request: &v1::StreamRequest) -> usize {
                 + uint_field_len(3, batch.sequence)
                 + bytes_field_len(4, batch.traceparent.len())
                 + bytes_field_len(5, batch.tracestate.len())
+                + bytes_field_len(6, batch.sql_query.len())
+                + batch
+                    .query_params
+                    .iter()
+                    .map(|p| {
+                        present_message_len(
+                            7,
+                            bytes_field_len(1, p.key.len()) + bytes_field_len(2, p.value.len()),
+                        )
+                    })
+                    .sum::<usize>()
         }
         v1::stream_request::Body::Credits(credits) => credits_encoded_len(credits),
         v1::stream_request::Body::Cancel(cancel) => {
@@ -473,12 +491,19 @@ mod tests {
                 sequence: 9,
                 traceparent: String::new(),
                 tracestate: String::new(),
+                sql_query: "INSERT INTO db.t FORMAT Native".into(),
+                query_params: vec![v1::QueryParam {
+                    key: "log_comment".into(),
+                    value: "tag".into(),
+                }],
             })),
         };
         match request_from_wire(req).unwrap() {
             EdgeRequest::Batch {
                 metadata,
                 payload,
+                sql_query,
+                query_params,
                 sequence,
                 transport_permit: None,
                 #[cfg(feature = "otel")]
@@ -486,6 +511,11 @@ mod tests {
             } => {
                 assert_eq!(*metadata, meta);
                 assert_eq!(payload, Bytes::from_static(b"payload"));
+                assert_eq!(sql_query, "INSERT INTO db.t FORMAT Native");
+                assert_eq!(
+                    query_params,
+                    vec![("log_comment".to_owned(), "tag".to_owned())]
+                );
                 assert_eq!(sequence, 9);
             }
             _ => panic!("ожидался Batch"),

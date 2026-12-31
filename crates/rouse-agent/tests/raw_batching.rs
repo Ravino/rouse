@@ -166,6 +166,7 @@ async fn default_raw_ingress_matrix_over_http_and_grpc() {
         a
     };
     let config = AgentConfig {
+        clickhouse: Default::default(),
         batching: BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: BTreeMap::new(),

@@ -14,7 +14,7 @@ use rouse_proto::meow::{MAGIC, MeowFrame};
 use rouse_proto::v1;
 use rouse_telemetry::{OtelSpan, OtelSpanKind, otel_span};
 use rustls_pki_types::pem::PemObject;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -30,19 +30,7 @@ use crate::egress::{Egress, EgressBatch, EgressError, EgressTarget};
 const CAPABILITIES_PATH: &str = "/.well-known/rouse-edge";
 const STREAM_QUEUE: usize = 512;
 
-/// Предпочтительный транспорт Agent ↔ Edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EdgeTransportPreference {
-    /// Автоматически выбрать по лестнице `Meow` → `gRPC` → `HTTP` (с cooldown проблемных ступеней).
-    Auto,
-    /// Предпочесть bidirectional gRPC поверх HTTP/2, при недоступности — HTTP (никогда не `tcp-meow`).
-    #[serde(alias = "grpc")]
-    GrpcHttp2,
-    /// Предпочесть постоянный бинарный TCP `tcp-meow` (опционально TLS), при недоступности — HTTP (никогда не gRPC).
-    #[serde(alias = "meow")]
-    TcpMeow,
-}
+pub use crate::config::EdgeTransportPreference;
 
 /// Конкретный выбранный транспорт.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,6 +373,7 @@ impl Drop for EdgeEgress {
 pub struct AutoEgress {
     edge: Arc<EdgeEgress>,
     direct: ClickHouseHttpEgress,
+    transport: EdgeTransportPreference,
 }
 
 impl AutoEgress {
@@ -395,8 +384,13 @@ impl AutoEgress {
         })?;
         let direct = ClickHouseHttpEgress::new(direct_cfg.clone())?;
         config.fallback = Some(direct_cfg);
+        let transport = config.transport;
         let edge = EdgeEgress::new(config)?;
-        Ok(Arc::new(Self { edge, direct }))
+        Ok(Arc::new(Self {
+            edge,
+            direct,
+            transport,
+        }))
     }
 
     /// Возвращает клиента Edge.
@@ -407,37 +401,13 @@ impl AutoEgress {
 
 impl Egress for AutoEgress {
     async fn send(&self, mut batch: EgressBatch) -> Result<DeliveryAck, EgressError> {
-        if stream_supports_batch(&batch) && self.edge.discover().await.is_some() {
+        if self.transport != EdgeTransportPreference::Http && self.edge.discover().await.is_some() {
             batch.target = EgressTarget::RouseEdge;
             self.edge.send(batch).await
         } else {
             batch.target = EgressTarget::DirectHttp;
             self.direct.send(batch).await
         }
-    }
-}
-
-/// Пока кадр стрима не несёт `sql_query`/`columns`, старый SQL-билдер Edge безопасно принимает
-/// `FORMAT Native` (шапка колонок внутри блока) и `RowBinary` с `insert_format = None`
-/// (в т.ч. Arrow→RowBinary из `DeliveryLoop` с полным порядком колонок схемы, как до Блока 2).
-/// Сырые `Values`/`RawBytes` и явный `insert_format` с подмножеством колонок или без поддержки
-/// в SQL-билдере Edge идут по HTTP с корректным списком колонок и `FORMAT`.
-fn stream_supports_batch(batch: &EgressBatch) -> bool {
-    if batch.metadata.format == rouse_core::PayloadFormat::RawBytes {
-        return false;
-    }
-    match batch.insert_format {
-        Some(crate::egress::InsertFormat::Values)
-        | Some(crate::egress::InsertFormat::JsonEachRow) => false,
-        Some(crate::egress::InsertFormat::RowBinary) => {
-            batch.metadata.format == rouse_core::PayloadFormat::RowBinary && batch.columns.is_none()
-        }
-        Some(crate::egress::InsertFormat::Native) | None => match batch.metadata.format {
-            rouse_core::PayloadFormat::Native | rouse_core::PayloadFormat::RowBinary => true,
-            rouse_core::PayloadFormat::JsonEachRow => batch.columns.is_none(),
-            rouse_core::PayloadFormat::ArrowIpc => batch.insert_format.is_none(),
-            rouse_core::PayloadFormat::RawBytes => false,
-        },
     }
 }
 
@@ -620,6 +590,10 @@ impl ActiveStream {
         batch: &EgressBatch,
         trace_context: Option<&TraceContext>,
     ) -> Result<(), EgressError> {
+        // SQL и дополнительные параметры строятся тем же билдером, что и прямой HTTP POST;
+        // на повторной попытке `trace_context` нового attempt-спана обновляет `log_comment`,
+        // а `insert_deduplication_token` остаётся стабильным.
+        let (sql_query, extra_params) = crate::ch_http::build_insert_query(batch, trace_context)?;
         match self {
             Self::Grpc { out_tx, .. } => {
                 let mut batch_frame = v1::BatchFrame {
@@ -628,6 +602,11 @@ impl ActiveStream {
                     sequence,
                     traceparent: String::new(),
                     tracestate: String::new(),
+                    sql_query,
+                    query_params: extra_params
+                        .into_iter()
+                        .map(|(key, value)| v1::QueryParam { key, value })
+                        .collect(),
                 };
                 batch_frame.set_trace_context(trace_context);
                 let frame = v1::StreamRequest {
@@ -643,6 +622,8 @@ impl ActiveStream {
                     sequence,
                     metadata: batch.metadata.clone(),
                     payload: batch.payload.clone(),
+                    sql_query,
+                    query_params: extra_params,
                 })
                 .await
                 .map_err(|_| EgressError::Transient("tcp-meow stream closed".into())),
@@ -828,7 +809,6 @@ impl StreamActor {
             while let Ok(item) = self.cmd_rx.try_recv() {
                 pending.push_back(item);
             }
-            self.drain_http_only_items(&mut pending).await;
             if pending.is_empty() {
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
@@ -955,12 +935,6 @@ impl StreamActor {
             }
             // Отправляем столько батчей из очереди, сколько позволяют прикладные кредиты.
             while let Some(front) = pending.front() {
-                if !stream_supports_batch(&front.batch) {
-                    if let Some(item) = pending.pop_front() {
-                        self.send_item_direct(item).await;
-                    }
-                    continue;
-                }
                 let size = front.batch.payload.len() as u64;
                 if (in_flight.len() as u32) >= grant.max_in_flight_batches
                     || in_flight_bytes.saturating_add(size) > grant.max_in_flight_bytes
@@ -978,6 +952,13 @@ impl StreamActor {
                     .instrument(stream.send(seq, &item.batch, trace_context.as_ref()))
                     .await;
                 if let Err(err) = sent {
+                    if let EgressError::Config(_) = &err {
+                        // Ошибка конфигурации SQL/формата батча не рвёт стрим и не уходит в retry:
+                        // идентичный INSERT на прямом HTTP тоже вернул бы Config без отправки.
+                        attempt_span.set_error(err.error_type());
+                        let _ = item.reply.send(Err(err));
+                        continue;
+                    }
                     attempt_span.set_error("transport");
                     pending.push_front(item.into_retry());
                     break 'session err;
@@ -1154,39 +1135,6 @@ impl StreamActor {
         }
     }
 
-    async fn send_item_direct(&self, item: PendingBatch) {
-        let Some(direct) = &self.fallback else {
-            let _ = item.reply.send(Err(EgressError::Config(
-                "формат батча не поддерживается стрим-кадром Edge, а HTTP fallback не настроен"
-                    .into(),
-            )));
-            return;
-        };
-        let mut direct_batch = item.batch;
-        direct_batch.target = EgressTarget::DirectHttp;
-        direct_batch.payload = item.raw_payload;
-        let result = direct.send(direct_batch).await;
-        let _ = item.reply.send(result);
-    }
-
-    async fn drain_http_only_items(&self, pending: &mut VecDeque<PendingBatch>) {
-        if pending
-            .iter()
-            .all(|item| stream_supports_batch(&item.batch))
-        {
-            return;
-        }
-        let mut kept = VecDeque::with_capacity(pending.len());
-        while let Some(item) = pending.pop_front() {
-            if stream_supports_batch(&item.batch) {
-                kept.push_back(item);
-            } else {
-                self.send_item_direct(item).await;
-            }
-        }
-        *pending = kept;
-    }
-
     async fn fail_all(&self, pending: &mut VecDeque<PendingBatch>, err: EgressError) {
         while let Some(item) = pending.pop_front() {
             let _ = item.reply.send(Err(match &err {
@@ -1218,20 +1166,21 @@ fn candidate_transports(
             }
             out
         }
-        EdgeTransportPreference::GrpcHttp2 => {
+        EdgeTransportPreference::Grpc => {
             if has("grpc-http2") && ready(EdgeTransport::GrpcHttp2) {
                 vec![EdgeTransport::GrpcHttp2]
             } else {
                 Vec::new()
             }
         }
-        EdgeTransportPreference::TcpMeow => {
+        EdgeTransportPreference::Meow => {
             if has("tcp-meow") && ready(EdgeTransport::TcpMeow) {
                 vec![EdgeTransport::TcpMeow]
             } else {
                 Vec::new()
             }
         }
+        EdgeTransportPreference::Http => Vec::new(),
     }
 }
 
@@ -1411,7 +1360,7 @@ mod tests {
             Some(EdgeTransport::TcpMeow)
         );
         assert_eq!(
-            pick(EdgeTransportPreference::GrpcHttp2, &caps),
+            pick(EdgeTransportPreference::Grpc, &caps),
             Some(EdgeTransport::GrpcHttp2)
         );
         caps.transports.retain(|t| t != "tcp-meow");
@@ -1421,9 +1370,13 @@ mod tests {
         );
         // Явный `meow` при отсутствии транспорта в caps даёт пустой список кандидатов → HTTP fallback,
         // а НЕ попытку gRPC.
-        assert_eq!(pick(EdgeTransportPreference::TcpMeow, &caps), None);
+        assert_eq!(pick(EdgeTransportPreference::Meow, &caps), None);
         caps.transports = vec!["tcp-meow".into()];
-        assert_eq!(pick(EdgeTransportPreference::GrpcHttp2, &caps), None);
+        assert_eq!(pick(EdgeTransportPreference::Grpc, &caps), None);
+        assert_eq!(
+            candidate_transports(EdgeTransportPreference::Http, &caps, &blocked, now),
+            Vec::<EdgeTransport>::new()
+        );
 
         let mut blocked_meow =
             HashMap::from([(EdgeTransport::TcpMeow, now + Duration::from_secs(5))]);
@@ -1442,21 +1395,31 @@ mod tests {
     fn transport_preference_serde_aliases_keep_legacy_names() {
         for (raw, expected) in [
             ("\"auto\"", EdgeTransportPreference::Auto),
-            ("\"grpc\"", EdgeTransportPreference::GrpcHttp2),
-            ("\"grpc-http2\"", EdgeTransportPreference::GrpcHttp2),
-            ("\"meow\"", EdgeTransportPreference::TcpMeow),
-            ("\"tcp-meow\"", EdgeTransportPreference::TcpMeow),
+            ("\"grpc\"", EdgeTransportPreference::Grpc),
+            ("\"grpc-http2\"", EdgeTransportPreference::Grpc),
+            ("\"meow\"", EdgeTransportPreference::Meow),
+            ("\"tcp-meow\"", EdgeTransportPreference::Meow),
+            ("\"http\"", EdgeTransportPreference::Http),
+            ("\"direct-http\"", EdgeTransportPreference::Http),
         ] {
             let parsed: EdgeTransportPreference = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, expected);
         }
+        for (pref, expected) in [
+            (EdgeTransportPreference::Auto, "\"auto\""),
+            (EdgeTransportPreference::Grpc, "\"grpc\""),
+            (EdgeTransportPreference::Meow, "\"meow\""),
+            (EdgeTransportPreference::Http, "\"http\""),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&pref).unwrap(),
+                expected,
+                "сериализация единого значения транспорта"
+            );
+        }
         assert_eq!(
-            serde_json::to_string(&EdgeTransportPreference::GrpcHttp2).unwrap(),
-            "\"grpc-http2\""
-        );
-        assert_eq!(
-            serde_json::to_string(&EdgeTransportPreference::TcpMeow).unwrap(),
-            "\"tcp-meow\""
+            EdgeTransportPreference::default(),
+            EdgeTransportPreference::Http
         );
     }
 
@@ -1564,17 +1527,20 @@ mod tests {
                 sequence: 7,
                 traceparent: String::new(),
                 tracestate: String::new(),
+                sql_query: "INSERT INTO db.t FORMAT RowBinary".into(),
+                query_params: Vec::new(),
             };
             frame.set_trace_context(Some(&attempt_ctx));
             assert_eq!(frame.trace_context(), Some(attempt_ctx));
 
-            // Литерал без новых полей продолжает компилироваться и даёт пустой контекст.
             let legacy = v1::BatchFrame {
                 metadata: None,
                 payload: Vec::new(),
                 sequence: 0,
                 traceparent: String::new(),
                 tracestate: String::new(),
+                sql_query: String::new(),
+                query_params: Vec::new(),
             };
             assert_eq!(legacy.trace_context(), None);
         });
@@ -1632,7 +1598,7 @@ mod tests {
             route_generation: Generation::INITIAL,
             stream: "db.t".into(),
             target: RouteTarget::DefaultPool,
-            format: PayloadFormat::ArrowIpc,
+            format: PayloadFormat::RowBinary,
             compression: Compression::None,
             row_count: 2,
             uncompressed_bytes: 16,
@@ -1645,6 +1611,7 @@ mod tests {
             0,
             EgressTarget::RouseEdge,
         )
+        .with_insert_format(crate::egress::InsertFormat::RowBinary)
         .with_trace(Some(parent.clone()), Some("pool-retry".to_owned()));
         let first_query_id = batch.query_id.clone();
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1845,41 +1812,66 @@ mod tests {
     }
 
     #[test]
-    fn stream_guard_allows_only_native_or_full_raw_formats() {
+    fn all_prepared_formats_build_stream_sql_and_params() {
         use crate::egress::InsertFormat;
         use rouse_core::PayloadFormat;
 
-        let cols: std::sync::Arc<[String]> = vec!["id".to_owned()].into();
-        let make = |fmt: PayloadFormat| {
-            EgressBatch::new(
+        let cols: std::sync::Arc<[String]> = vec!["id".to_owned(), "v".to_owned()].into();
+        let cases = [
+            (
+                PayloadFormat::RawBytes,
+                InsertFormat::Values,
+                "FORMAT Values",
+            ),
+            (
+                PayloadFormat::RowBinary,
+                InsertFormat::RowBinary,
+                "FORMAT RowBinary",
+            ),
+            (
+                PayloadFormat::JsonEachRow,
+                InsertFormat::JsonEachRow,
+                "FORMAT JSONEachRow",
+            ),
+            (PayloadFormat::Native, InsertFormat::Native, "FORMAT Native"),
+        ];
+        for (fmt, insert_fmt, sql_suffix) in cases {
+            let batch = EgressBatch::new(
                 retry_test_meta(fmt),
-                Bytes::from_static(b"x"),
+                Bytes::from_static(b"0123456789abcdef"),
                 0,
                 EgressTarget::RouseEdge,
             )
-        };
-        assert!(stream_supports_batch(&make(PayloadFormat::Native)));
-        assert!(stream_supports_batch(
-            &make(PayloadFormat::Native).with_columns(std::sync::Arc::clone(&cols))
-        ));
-        assert!(stream_supports_batch(&make(PayloadFormat::RowBinary)));
-        assert!(stream_supports_batch(&make(PayloadFormat::JsonEachRow)));
-        assert!(stream_supports_batch(
-            &make(PayloadFormat::RowBinary).with_columns(std::sync::Arc::clone(&cols))
-        ));
-        assert!(!stream_supports_batch(
-            &make(PayloadFormat::RowBinary)
-                .with_columns(std::sync::Arc::clone(&cols))
-                .with_insert_format(InsertFormat::RowBinary)
-        ));
-        assert!(!stream_supports_batch(
-            &make(PayloadFormat::JsonEachRow).with_columns(std::sync::Arc::clone(&cols))
-        ));
-        assert!(!stream_supports_batch(&make(PayloadFormat::RawBytes)));
-        assert!(!stream_supports_batch(
-            &make(PayloadFormat::Native).with_insert_format(InsertFormat::Values)
-        ));
-        assert!(stream_supports_batch(&make(PayloadFormat::ArrowIpc)));
+            .with_columns(std::sync::Arc::clone(&cols))
+            .with_insert_format(insert_fmt)
+            .with_pinned_insert_block();
+            let (sql, params) = crate::ch_http::build_insert_query(&batch, None).unwrap();
+            assert!(
+                sql.starts_with("INSERT INTO `db`.`events` (`id`,`v`) SETTINGS")
+                    && sql.ends_with(sql_suffix),
+                "неожиданный SQL кадра: {sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "insert_deduplication_token = '{}'",
+                    batch.dedup_token
+                )) && sql.contains("min_insert_block_size_rows = 1000000000"),
+                "dedup/pin должны быть в SQL: {sql}"
+            );
+            assert!(params.iter().all(|(k, _)| k != "query" && k != "query_id"));
+
+            // `into_retry` сохраняет поля SQL и даёт корректный SQL на новой попытке.
+            let (reply, _rx) = oneshot::channel();
+            let retried = PendingBatch {
+                batch: batch.clone(),
+                raw_payload: batch.payload.clone(),
+                reply,
+            }
+            .into_retry();
+            let (sql2, params2) = crate::ch_http::build_insert_query(&retried.batch, None).unwrap();
+            assert_eq!(sql, sql2, "SQL повторной попытки идентичен исходному");
+            assert_eq!(params, params2);
+        }
     }
 
     #[tokio::test]

@@ -28,6 +28,10 @@ admission_timeout_ms = 50
 retry_after_secs = 1
 upstream_timeout_secs = 300
 
+# Отправлять `KILL QUERY ... ASYNC` в ClickHouse при отмене стрима/батча, обрыве HTTP-запроса
+# клиентом или завершении сессии (по умолчанию true). При false запросы догорают на CH сами.
+kill_query_on_cancel = true
+
 # Опциональный TLS на стороне Edge (HTTP/gRPC и TCP Meow при заданном listen_meow)
 # [tls]
 # cert_path = "/etc/rouse/tls/cert.pem"

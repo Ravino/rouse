@@ -399,6 +399,8 @@ fn grpc_batch(sequence: u64, metadata: &BatchMetadata) -> v1::StreamRequest {
             sequence,
             traceparent: String::new(),
             tracestate: String::new(),
+            sql_query: format!("INSERT INTO {} FORMAT RowBinary", metadata.stream),
+            query_params: Vec::new(),
         })),
     }
 }
@@ -785,10 +787,26 @@ async fn grpc_and_meow_streams_deduplicate_batches_and_count_credits() {
 
     let meow_meta = sample_meta();
     let mut raw_batch = BytesMut::new();
-    MeowFrame::Batch {
-        sequence: 1,
-        metadata: meow_meta,
-        payload: Bytes::from_static(b"row-data"),
+    {
+        let m = meow_meta;
+        MeowFrame::Batch {
+            sequence: 1,
+            metadata: m.clone(),
+            payload: Bytes::from_static(b"row-data"),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     }
     .encode(&mut raw_batch)
     .unwrap();

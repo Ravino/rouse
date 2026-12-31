@@ -462,6 +462,7 @@ async fn run_stream_node(
 
     let listener = TcpListener::bind(&listen).await.unwrap();
     let agent_cfg = AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),
@@ -497,7 +498,7 @@ async fn run_stream_node(
     .unwrap();
 
     let mut edge_cfg = EdgeEgressConfig::new(edge_url);
-    edge_cfg.transport = EdgeTransportPreference::GrpcHttp2;
+    edge_cfg.transport = EdgeTransportPreference::Grpc;
     edge_cfg.discovery_timeout = Duration::from_millis(1000);
     edge_cfg.negative_ttl = Duration::from_millis(200);
     edge_cfg.reconnect_min = Duration::from_millis(50);

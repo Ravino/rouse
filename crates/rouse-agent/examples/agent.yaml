@@ -123,3 +123,8 @@ routes:
 #   scheduled_delay_ms: 1000
 #   export_timeout_ms: 2000
 #   shutdown_timeout_ms: 2000
+
+# Транспорт доставки в ClickHouse/Edge (startup-only): http (по умолчанию) | auto | grpc | meow.
+# Переопределяется переменной окружения ROUSE_TRANSPORT.
+clickhouse:
+  transport: "http"

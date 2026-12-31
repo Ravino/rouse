@@ -590,6 +590,7 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
     let addr = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let config = rouse_agent::AgentConfig {
+        clickhouse: Default::default(),
         batching: rouse_agent::BatchingConfig::default(),
         memory_store: rouse_agent::MemoryStoreConfig::default(),
         schema_registries: ::std::collections::BTreeMap::new(),

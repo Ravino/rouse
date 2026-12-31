@@ -178,7 +178,7 @@ async fn http_grpc_and_meow_share_single_port_without_listen_meow() {
 
     // 1. EdgeEgress по TcpMeow без явного meow_endpoint доставляет Native на общий порт http_addr.
     let mut egress_cfg = EdgeEgressConfig::new(&origin);
-    egress_cfg.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg.transport = EdgeTransportPreference::Meow;
     let egress = EdgeEgress::new(egress_cfg).unwrap();
     let (meta, payload) = native_meta_and_payload(42);
     let ack = egress
@@ -229,7 +229,7 @@ async fn http_grpc_and_meow_share_single_port_without_listen_meow() {
 
     // После HTTP-нагрузки открытая Meow-сессия на том же сокете продолжает доставлять.
     let mut egress_cfg2 = EdgeEgressConfig::new(&origin);
-    egress_cfg2.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg2.transport = EdgeTransportPreference::Meow;
     let egress2 = EdgeEgress::new(egress_cfg2).unwrap();
     let (meta2, payload2) = native_meta_and_payload(43);
     let ack2 = egress2

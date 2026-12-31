@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, HeaderMap, HeaderValue};
-use rouse_core::{AckStatus, BatchMetadata, Compression, DeliveryAck, PayloadFormat, TraceContext};
+use rouse_core::{AckStatus, BatchMetadata, Compression, DeliveryAck, TraceContext};
 use rouse_telemetry::{OtelSpanKind, otel_span};
 use serde::Deserialize;
 use thiserror::Error;
@@ -70,6 +70,18 @@ where
     deserializer.deserialize_any(Visitor)
 }
 
+/// Входные данные одного INSERT из стрим-кадра: готовый SQL и параметры от агента.
+pub struct StreamInsert {
+    /// Метаданные батча (для `batch_id`, `compression` и счётчика строк).
+    pub metadata: Box<BatchMetadata>,
+    /// Уже сжатое в соответствии с `metadata.compression` тело.
+    pub payload: Bytes,
+    /// Готовый SQL `INSERT` от агента.
+    pub sql_query: String,
+    /// Дополнительные URL-параметры запроса (системные выставляет Edge).
+    pub query_params: Vec<(String, String)>,
+}
+
 /// Разделяемый HTTP-клиент ClickHouse для HTTP reverse-proxy и RouseStream.
 pub struct UpstreamClient {
     client: reqwest::Client,
@@ -82,6 +94,7 @@ pub struct UpstreamClient {
     max_error_body_bytes: usize,
     admission_timeout: Duration,
     kill_client: reqwest::Client,
+    kill_query_on_cancel: bool,
     telemetry: Telemetry,
 }
 
@@ -142,6 +155,7 @@ impl UpstreamClient {
             max_error_body_bytes: 4096,
             admission_timeout: config.admission_timeout(),
             kill_client,
+            kill_query_on_cancel: config.kill_query_on_cancel,
             telemetry,
         }))
     }
@@ -211,20 +225,40 @@ impl UpstreamClient {
         }
     }
 
-    /// Выполняет INSERT батча в ClickHouse с `wait_end_of_query=1`.
+    /// Выполняет готовый SQL INSERT из стрим-кадра в ClickHouse с `wait_end_of_query=1`.
     ///
-    /// `payload` считается уже сжатым в соответствии с `metadata.compression`.
-    /// При срабатывании `cancel` запрос отменяется, а на upstream отправляется
-    /// `KILL QUERY WHERE query_id = ... ASYNC`.
+    /// Edge не разбирает формат и не строит SQL: берёт `sql_query` и `query_params` из кадра,
+    /// добавляя системные `query`, `wait_end_of_query=1`, `async_insert=0` и свой `query_id`
+    /// (префикс `rouse-edge-`). `payload` считается уже сжатым в соответствии с `metadata.compression`.
+    /// При срабатывании `cancel` запрос отменяется локально, а при включённом `kill_query_on_cancel`
+    /// на upstream отправляется `KILL QUERY WHERE query_id = ... ASYNC`.
     pub async fn execute_insert(
         self: &Arc<Self>,
-        metadata: &BatchMetadata,
-        payload: Bytes,
+        insert: StreamInsert,
         query_id: &str,
-        mut byte_permit: Option<OwnedSemaphorePermit>,
+        byte_permit: Option<OwnedSemaphorePermit>,
         cancel: CancellationToken,
         parent: Option<&TraceContext>,
     ) -> DeliveryAck {
+        let StreamInsert {
+            metadata,
+            payload,
+            sql_query,
+            query_params,
+        } = insert;
+        let metadata = &*metadata;
+        let sql_query = sql_query.as_str();
+        let query_params = query_params.as_slice();
+        if sql_query.trim().is_empty() {
+            return failed_ack(
+                metadata.batch_id,
+                AckStatus::Permanent,
+                400,
+                None,
+                "empty_sql_query",
+            );
+        }
+        let mut byte_permit = byte_permit;
         if byte_permit.is_none() {
             match self.acquire_bytes(payload.len(), &cancel).await {
                 Ok(permit) => byte_permit = permit,
@@ -261,31 +295,6 @@ impl UpstreamClient {
             }
         };
 
-        let format = match metadata.format {
-            PayloadFormat::Native => "Native",
-            PayloadFormat::RowBinary => "RowBinary",
-            PayloadFormat::JsonEachRow => "JSONEachRow",
-            other => {
-                return failed_ack(
-                    metadata.batch_id,
-                    AckStatus::Permanent,
-                    400,
-                    None,
-                    &format!("unsupported payload format {other:?}"),
-                );
-            }
-        };
-        let table = match format_table_name(&metadata.stream) {
-            Ok(table) => table,
-            Err(msg) => {
-                return failed_ack(metadata.batch_id, AckStatus::Permanent, 400, None, &msg);
-            }
-        };
-        let token = metadata.batch_id.dedup_token();
-        let query = format!(
-            "INSERT INTO {table} SETTINGS insert_deduplication_token = '{token}' FORMAT {format}"
-        );
-
         let attempt_span = otel_span!(OtelSpanKind::Client, "rouse.ch_insert_attempt", parent);
         attempt_span.set_str("db.system", "clickhouse");
         attempt_span.set_str("db.operation.name", "INSERT");
@@ -308,22 +317,15 @@ impl UpstreamClient {
         if let Some(ctx) = attempt_span.context() {
             rouse_telemetry::otel::inject_into_headers(&mut headers, &ctx);
         }
-        let mut query_params = vec![
-            ("query", query.as_str()),
-            ("wait_end_of_query", "1"),
-            ("async_insert", "0"),
-            ("query_id", query_id),
-        ];
         let log_comment = sampled_context(&attempt_span).map(|ctx| correlation_tokens(&ctx));
-        if let Some(comment) = &log_comment {
-            query_params.push(("log_comment", comment.as_str()));
-        }
+        let query_params_merged =
+            build_insert_url_params(sql_query, query_params, query_id, log_comment.as_deref());
 
         let send_fut = self
             .client
             .post(format!("{}/", self.base_url))
             .headers(headers)
-            .query(&query_params)
+            .query(&query_params_merged)
             .body(payload)
             .send();
 
@@ -445,6 +447,9 @@ impl UpstreamClient {
     /// даже когда все рабочие слоты заняты зависшими запросами. Гонка «запрос уже завершился» —
     /// нормальный исход, ошибки только логируются на уровне debug.
     pub async fn kill_query(&self, query_id: &str) {
+        if !self.kill_query_on_cancel {
+            return;
+        }
         if query_id.is_empty() || query_id.len() > 256 {
             return;
         }
@@ -486,6 +491,9 @@ impl UpstreamClient {
 
     /// Запускает [`Self::kill_query`] в фоновой задаче (безопасно вызывать из `Drop`).
     pub fn spawn_kill_query(&self, query_id: String) {
+        if !self.kill_query_on_cancel {
+            return;
+        }
         if query_id.is_empty() || query_id.len() > 256 {
             return;
         }
@@ -524,28 +532,40 @@ impl UpstreamClient {
     }
 }
 
+/// Собирает URL-параметры POST в ClickHouse из SQL и дополнительных параметров кадра.
+///
+/// Системные ключи из кадра отбрасываются (а `log_comment` выставляется attempt-спаном Edge),
+/// поэтому они всегда в единственном экземпляре и не могут перебить `query_id`/`query` Edge.
+fn build_insert_url_params(
+    sql_query: &str,
+    extra: &[(String, String)],
+    query_id: &str,
+    log_comment: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = extra
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "query" | "wait_end_of_query" | "async_insert" | "query_id" | "log_comment"
+            )
+        })
+        .cloned()
+        .collect();
+    out.push(("query".to_owned(), sql_query.to_owned()));
+    out.push(("wait_end_of_query".to_owned(), "1".to_owned()));
+    out.push(("async_insert".to_owned(), "0".to_owned()));
+    out.push(("query_id".to_owned(), query_id.to_owned()));
+    if let Some(comment) = log_comment {
+        out.push(("log_comment".to_owned(), comment.to_owned()));
+    }
+    out
+}
+
 fn basic_auth(user: &str, password: &str) -> Option<HeaderValue> {
     use base64::Engine;
     let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
     HeaderValue::from_str(&format!("Basic {token}")).ok()
-}
-
-pub(crate) fn format_table_name(stream: &str) -> Result<String, String> {
-    let base = stream.rsplit_once('@').map_or(stream, |(base, _)| base);
-    let parts: Vec<&str> = base.split('.').collect();
-    if parts.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!(
-            "некорректное имя потока {stream:?}; ожидалось db.table или table"
-        ));
-    }
-    if base.contains([';', '-', '/', '*', '\0']) || base.contains("--") {
-        return Err(format!("недопустимые символы в имени потока {stream:?}"));
-    }
-    let quoted: Vec<String> = parts
-        .iter()
-        .map(|part| format!("`{}`", part.replace('`', "``")))
-        .collect();
-    Ok(quoted.join("."))
 }
 
 fn failed_ack(
@@ -656,7 +676,7 @@ fn parse_code_from_message(message: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rouse_core::{BatchId, BundleHash, Generation, RouteTarget, SchemaId};
+    use rouse_core::{BatchId, BundleHash, Generation, PayloadFormat, RouteTarget, SchemaId};
 
     fn meta() -> BatchMetadata {
         BatchMetadata {
@@ -677,10 +697,58 @@ mod tests {
     }
 
     #[test]
-    fn table_names_are_validated() {
-        assert_eq!(format_table_name("db.events").unwrap(), "`db`.`events`");
-        assert!(format_table_name("db.t; DROP TABLE x").is_err());
-        assert!(format_table_name("a.b.c").is_err());
+    fn url_params_merge_keeps_system_keys_and_extra_params() {
+        let sql = "INSERT INTO `db`.`events` (`b`,`a`) SETTINGS insert_deduplication_token = 'x' FORMAT Values";
+        let extra = vec![
+            ("log_comment".to_owned(), "agent-comment".to_owned()),
+            ("query_id".to_owned(), "evil-override".to_owned()),
+            ("query".to_owned(), "DROP TABLE db.events".to_owned()),
+            ("async_insert".to_owned(), "1".to_owned()),
+            ("wait_end_of_query".to_owned(), "0".to_owned()),
+            (
+                "max_partitions_per_insert_block".to_owned(),
+                "500".to_owned(),
+            ),
+        ];
+        let params = build_insert_url_params(sql, &extra, "rouse-edge-q1", None);
+        assert_eq!(
+            params.iter().filter(|(k, _)| k == "query").count(),
+            1,
+            "ровно один query"
+        );
+        assert_eq!(params.iter().filter(|(k, _)| k == "query_id").count(), 1);
+        assert_eq!(
+            params
+                .iter()
+                .find(|(k, _)| k == "query_id")
+                .map(|(_, v)| v.as_str()),
+            Some("rouse-edge-q1")
+        );
+        assert_eq!(
+            params
+                .iter()
+                .find(|(k, _)| k == "query")
+                .map(|(_, v)| v.as_str()),
+            Some(sql)
+        );
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| k == "max_partitions_per_insert_block" && v == "500")
+        );
+        assert!(!params.iter().any(|(k, _)| k == "log_comment"));
+        let sampled = build_insert_url_params(sql, &extra, "rouse-edge-q1", Some("edge-tokens"));
+        assert_eq!(
+            sampled.iter().filter(|(k, _)| k == "log_comment").count(),
+            1
+        );
+        assert_eq!(
+            sampled
+                .iter()
+                .find(|(k, _)| k == "log_comment")
+                .map(|(_, v)| v.as_str()),
+            Some("edge-tokens")
+        );
     }
 
     #[test]

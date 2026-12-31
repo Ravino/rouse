@@ -347,6 +347,8 @@ fn batch_frame(meta: &BatchMetadata, sequence: u64, traceparent: &str) -> v1::St
             sequence,
             traceparent: traceparent.to_owned(),
             tracestate: String::new(),
+            sql_query: format!("INSERT INTO {} FORMAT RowBinary", meta.stream),
+            query_params: Vec::new(),
         })),
     }
 }
@@ -570,7 +572,7 @@ async fn agent_edge_egress_injects_attempt_context_per_batch() {
     let edge = start_edge(&ch.url()).await;
 
     let mut cfg = EdgeEgressConfig::new(format!("http://{}", edge.http_addr));
-    cfg.transport = EdgeTransportPreference::GrpcHttp2;
+    cfg.transport = EdgeTransportPreference::Grpc;
     cfg.meow_endpoint = None;
     let egress = EdgeEgress::new(cfg).unwrap();
     egress.discover().await.expect("capabilities Edge");
@@ -1075,7 +1077,7 @@ fn attr_str<'a>(span: &'a SpanData, key: &str) -> Option<&'a str> {
 
 fn flaky_egress_config(addr: SocketAddr) -> EdgeEgressConfig {
     let mut cfg = EdgeEgressConfig::new(format!("http://{addr}"));
-    cfg.transport = EdgeTransportPreference::GrpcHttp2;
+    cfg.transport = EdgeTransportPreference::Grpc;
     cfg.discovery_timeout = Duration::from_millis(300);
     cfg.connect_timeout = Duration::from_millis(300);
     cfg.reconnect_min = Duration::from_millis(10);

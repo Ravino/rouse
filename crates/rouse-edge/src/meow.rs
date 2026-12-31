@@ -394,9 +394,13 @@ fn frame_to_request(
             sequence,
             metadata,
             payload,
+            sql_query,
+            query_params,
         } => Some(EdgeRequest::Batch {
             metadata: Box::new(metadata),
             payload,
+            sql_query,
+            query_params,
             sequence,
             transport_permit,
             #[cfg(feature = "otel")]

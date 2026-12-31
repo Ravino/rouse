@@ -56,12 +56,21 @@ message BatchMetadata {
   string dedup_token = 15;
 }
 
+message QueryParam {
+  string key = 1;
+  string value = 2;
+}
+
 message BatchFrame {
   BatchMetadata metadata = 1;
   bytes payload = 2;
   uint64 sequence = 3;
   string traceparent = 4;  // W3C Trace Context, пусто = нет контекста
   string tracestate = 5;   // W3C tracestate, опционально
+  // Готовый SQL INSERT от агента (Edge не строит SQL сам для стрима).
+  string sql_query = 6;
+  // Дополнительные URL-параметры INSERT (без системных query/wait_end_of_query/async_insert/query_id).
+  repeated QueryParam query_params = 7;
 }
 
 // Прикладной кредит на количество и байты неподтверждённых батчей.

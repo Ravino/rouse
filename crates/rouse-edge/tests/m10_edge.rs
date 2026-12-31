@@ -316,9 +316,9 @@ async fn edge_egress_grpc_and_meow_deliver_with_compression_and_credits() {
     let (edge, http_addr, meow_addr) = start_edge(cfg).await;
 
     for (pref, meow_ep) in [
-        (EdgeTransportPreference::GrpcHttp2, None),
+        (EdgeTransportPreference::Grpc, None),
         (
-            EdgeTransportPreference::TcpMeow,
+            EdgeTransportPreference::Meow,
             meow_addr.map(|a| a.to_string()),
         ),
     ] {
@@ -381,7 +381,7 @@ async fn ch_stall_applies_credit_backpressure_without_oom() {
     let (edge, http_addr, meow_addr) = start_edge(cfg).await;
 
     let mut egress_cfg = EdgeEgressConfig::new(format!("http://{http_addr}"));
-    egress_cfg.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg.transport = EdgeTransportPreference::Meow;
     egress_cfg.meow_endpoint = meow_addr.map(|a| a.to_string());
     let egress = EdgeEgress::new(egress_cfg).unwrap();
 
@@ -444,10 +444,26 @@ async fn raw_client_credit_overflow_returns_credit_exhausted() {
     assert!(matches!(grant, MeowFrame::Grant(_)));
 
     for seq in [1u64, 2] {
-        let frame = MeowFrame::Batch {
-            sequence: seq,
-            metadata: sample_meta(1),
-            payload: Bytes::from(vec![1u8; 64]),
+        let frame = {
+            let m = sample_meta(1);
+            MeowFrame::Batch {
+                sequence: seq,
+                metadata: m.clone(),
+                payload: Bytes::from(vec![1u8; 64]),
+                sql_query: format!(
+                    "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                    m.stream
+                        .rsplit_once('@')
+                        .map_or(m.stream.as_str(), |(b, _)| b),
+                    m.batch_id.dedup_token(),
+                    match m.format {
+                        rouse_core::PayloadFormat::Native => "Native",
+                        rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                        _ => "RowBinary",
+                    }
+                ),
+                query_params: Vec::new(),
+            }
         };
         let mut out = BytesMut::new();
         frame.encode(&mut out).unwrap();
@@ -538,10 +554,26 @@ async fn stream_cancel_and_response_after_disconnect_are_safe() {
     let mut sock = TcpStream::connect(meow_addr.unwrap()).await.unwrap();
     let mut init = BytesMut::new();
     init.extend_from_slice(&MAGIC);
-    let batch = MeowFrame::Batch {
-        sequence: 1,
-        metadata: sample_meta(10),
-        payload: Bytes::from(vec![7u8; 128]),
+    let batch = {
+        let m = sample_meta(10);
+        MeowFrame::Batch {
+            sequence: 1,
+            metadata: m.clone(),
+            payload: Bytes::from(vec![7u8; 128]),
+            sql_query: format!(
+                "INSERT INTO {} SETTINGS insert_deduplication_token = '{}' FORMAT {}",
+                m.stream
+                    .rsplit_once('@')
+                    .map_or(m.stream.as_str(), |(b, _)| b),
+                m.batch_id.dedup_token(),
+                match m.format {
+                    rouse_core::PayloadFormat::Native => "Native",
+                    rouse_core::PayloadFormat::JsonEachRow => "JSONEachRow",
+                    _ => "RowBinary",
+                }
+            ),
+            query_params: Vec::new(),
+        }
     };
     batch.encode(&mut init).unwrap();
     sock.write_all(&init).await.unwrap();
@@ -549,7 +581,7 @@ async fn stream_cancel_and_response_after_disconnect_are_safe() {
 
     // Клиент отменяет ожидание Egress::send на лету (Cancel кадр).
     let mut egress_cfg = EdgeEgressConfig::new(format!("http://{http_addr}"));
-    egress_cfg.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg.transport = EdgeTransportPreference::Meow;
     let egress = EdgeEgress::new(egress_cfg).unwrap();
     let send_future = egress.send(EgressBatch::new(
         sample_meta(10),
@@ -600,7 +632,7 @@ async fn edge_restart_recovers_in_flight_batches_without_duplicates() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let mut egress_cfg = EdgeEgressConfig::new(format!("http://{fixed_http}"));
-    egress_cfg.transport = EdgeTransportPreference::GrpcHttp2;
+    egress_cfg.transport = EdgeTransportPreference::Grpc;
     egress_cfg.reconnect_min = Duration::from_millis(20);
     egress_cfg.reconnect_max = Duration::from_millis(100);
     let egress = EdgeEgress::new(egress_cfg).unwrap();
@@ -944,7 +976,7 @@ async fn live_clickhouse_dedup_after_stream_reconnect() {
     let task = tokio::spawn(async move { server.run(child).await });
 
     let mut egress_cfg = EdgeEgressConfig::new(format!("http://{}", handle.http_addr));
-    egress_cfg.transport = EdgeTransportPreference::TcpMeow;
+    egress_cfg.transport = EdgeTransportPreference::Meow;
     egress_cfg.meow_endpoint = handle.meow_addr.map(|a| a.to_string());
     egress_cfg.reconnect_min = Duration::from_millis(20);
     egress_cfg.reconnect_max = Duration::from_millis(100);

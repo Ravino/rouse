@@ -223,6 +223,8 @@ pub async fn run_stream_session_with_telemetry<S: EdgeStream>(
                             EdgeRequest::Batch {
                                 metadata,
                                 payload,
+                                sql_query,
+                                query_params,
                                 sequence,
                                 transport_permit,
                                 #[cfg(feature = "otel")]
@@ -330,7 +332,13 @@ pub async fn run_stream_session_with_telemetry<S: EdgeStream>(
                                         let tx = done_tx.clone();
                                         let batch_parent = batch_span.context();
                                         tasks.spawn(batch_span.instrument(async move {
-                                            let ack = up.execute_insert(&metadata, payload, &query_id, byte_permit, cancel, batch_parent.as_ref()).await;
+                                            let insert = crate::upstream::StreamInsert {
+                                                metadata,
+                                                payload,
+                                                sql_query,
+                                                query_params,
+                                            };
+                                            let ack = up.execute_insert(insert, &query_id, byte_permit, cancel, batch_parent.as_ref()).await;
                                             let _ = tx.send((batch_id, ack)).await;
                                         }));
                                     }
@@ -497,6 +505,8 @@ mod tests {
                 Ok(Some(EdgeRequest::Batch {
                     metadata: Box::new(sample_meta()),
                     payload: Bytes::from_static(b"1234"),
+                    sql_query: "INSERT INTO db.t FORMAT RowBinary".into(),
+                    query_params: Vec::new(),
                     sequence: 1,
                     transport_permit: None,
                     #[cfg(feature = "otel")]
@@ -505,6 +515,8 @@ mod tests {
                 Ok(Some(EdgeRequest::Batch {
                     metadata: Box::new(sample_meta()),
                     payload: Bytes::from_static(b"1234"),
+                    sql_query: "INSERT INTO db.t FORMAT RowBinary".into(),
+                    query_params: Vec::new(),
                     sequence: 2,
                     transport_permit: None,
                     #[cfg(feature = "otel")]

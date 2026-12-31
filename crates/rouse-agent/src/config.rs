@@ -187,6 +187,36 @@ impl ConfigFormat {
     }
 }
 
+/// Единый параметр транспорта доставки в ClickHouse / Rouse Edge (`clickhouse.transport`
+/// в конфиге или env-переопределение `ROUSE_TRANSPORT`).
+///
+/// Значения: `auto` (Meow → gRPC → HTTP с discovery Edge), `grpc` (gRPC → HTTP с discovery),
+/// `meow` (Meow → HTTP с discovery), `http` (только прямой HTTP без discovery и стрима).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeTransportPreference {
+    /// Авто-детект Edge и лестница `Meow` → `gRPC` → `HTTP` с cooldown ступеней.
+    Auto,
+    /// Авто-детект Edge и только `gRPC` → `HTTP` при недоступности (никогда не `tcp-meow`).
+    #[serde(rename = "grpc", alias = "grpc-http2")]
+    Grpc,
+    /// Авто-детект Edge и только `Meow` → `HTTP` при недоступности (никогда не `gRPC`).
+    #[serde(rename = "meow", alias = "tcp-meow")]
+    Meow,
+    /// Только классический прямой HTTP `DirectHttp` без discovery и стрима (дефолт).
+    #[default]
+    #[serde(rename = "http", alias = "direct-http", alias = "direct_http")]
+    Http,
+}
+
+/// Секция `[clickhouse]` локального конфига агента (**startup-only**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ClickHouseSectionConfig {
+    /// Транспорт выгрузки в ClickHouse/Edge (`auto` | `grpc` | `meow` | `http`, по умолчанию `http`).
+    #[serde(default)]
+    pub transport: EdgeTransportPreference,
+}
+
 /// Локальная схема файла конфигурации Rouse Agent (TOML/YAML).
 ///
 /// Поля `listen_http`, `outbox_dir` и `max_outbox_bytes` — **startup-only**: сетевой
@@ -240,6 +270,9 @@ pub struct AgentConfig {
     /// Лимиты RAM in-memory Outbox для маршрутов с `storage = "memory"` (**startup-only**).
     #[serde(default)]
     pub memory_store: MemoryStoreConfig,
+    /// Параметры доставки в ClickHouse / Rouse Edge (**startup-only**, включая `transport`).
+    #[serde(default)]
+    pub clickhouse: ClickHouseSectionConfig,
     /// Именованные профили Schema Registry (переиспользуются push и Kafka, **startup-only**).
     #[serde(default)]
     pub schema_registries: BTreeMap<String, KafkaSchemaRegistryConfigDto>,
@@ -1930,6 +1963,32 @@ weight = 10
     }
 
     #[test]
+    fn clickhouse_transport_defaults_to_http_and_parses_four_modes() {
+        assert_eq!(
+            EdgeTransportPreference::default(),
+            EdgeTransportPreference::Http
+        );
+        for (raw, pref) in [
+            ("http", EdgeTransportPreference::Http),
+            ("auto", EdgeTransportPreference::Auto),
+            ("grpc", EdgeTransportPreference::Grpc),
+            ("meow", EdgeTransportPreference::Meow),
+        ] {
+            let text = format!("{}\n[clickhouse]\ntransport = \"{raw}\"\n", valid_toml(1));
+            let cfg: AgentConfig = toml::from_str(&text).unwrap();
+            assert_eq!(cfg.clickhouse.transport, pref);
+            let yaml = serde_yaml::to_string(&cfg).unwrap();
+            let from_yaml: AgentConfig = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(from_yaml.clickhouse.transport, pref);
+        }
+        let default_cfg: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        assert_eq!(
+            default_cfg.clickhouse.transport,
+            EdgeTransportPreference::Http
+        );
+    }
+
+    #[test]
     fn toml_and_yaml_compile_to_identical_bundle_hash() {
         let store = Arc::new(SnapshotStore::default());
         let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
@@ -1938,6 +1997,7 @@ weight = 10
         assert_eq!(store.load().generation, Generation(1));
 
         let yaml = serde_yaml::to_string(&AgentConfig {
+            clickhouse: Default::default(),
             generation: 1,
             listen_http: "127.0.0.1:13380".parse().unwrap(),
             outbox_dir: PathBuf::from("/var/lib/rouse/outbox"),
@@ -2478,6 +2538,7 @@ otel:
         assert_ne!(quota.bundle_hash, base.bundle_hash);
 
         let yaml_quota = serde_yaml::to_string(&AgentConfig {
+            clickhouse: Default::default(),
             generation: 3,
             listen_http: "127.0.0.1:13380".parse().unwrap(),
             outbox_dir: PathBuf::from("/var/lib/rouse/outbox"),

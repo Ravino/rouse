@@ -65,6 +65,10 @@ pub enum EdgeRequest {
         metadata: Box<BatchMetadata>,
         /// Полезная нагрузка (уже сжатая в соответствии с `metadata.compression`).
         payload: Bytes,
+        /// Готовый SQL INSERT от агента (Edge выполняет без разбора формата).
+        sql_query: String,
+        /// Дополнительные URL-параметры запроса к ClickHouse из кадра.
+        query_params: Vec<(String, String)>,
         /// Порядковый номер в сессии.
         sequence: u64,
         /// Пермит общего байтового бюджета, захваченный транспортом до чтения/копирования
@@ -245,6 +249,12 @@ pub struct EdgeConfig {
     /// Таймаут одного запроса к ClickHouse.
     #[serde(default = "default_upstream_timeout_secs")]
     pub upstream_timeout_secs: u64,
+    /// Отправлять ли `KILL QUERY ... ASYNC` в ClickHouse при отмене стрима/батча,
+    /// обрыве HTTP-запроса клиентом или завершении сессии (по умолчанию `true`).
+    /// При `false` локальная отмена задачи на Edge продолжает работать, но в ClickHouse
+    /// никакие `KILL QUERY` не уходят (запрос догорает на сервере сам).
+    #[serde(default = "default_kill_query_on_cancel")]
+    pub kill_query_on_cancel: bool,
     /// Опциональный TLS для клиентских подключений к Edge.
     #[serde(default)]
     pub tls: Option<EdgeTlsConfig>,
@@ -297,6 +307,10 @@ fn default_upstream_timeout_secs() -> u64 {
     300
 }
 
+fn default_kill_query_on_cancel() -> bool {
+    true
+}
+
 fn default_upstream_user() -> String {
     "default".to_owned()
 }
@@ -318,6 +332,7 @@ impl EdgeConfig {
             admission_timeout_ms: default_admission_timeout_ms(),
             retry_after_secs: default_retry_after_secs(),
             upstream_timeout_secs: default_upstream_timeout_secs(),
+            kill_query_on_cancel: default_kill_query_on_cancel(),
             tls: None,
             otel: None,
         }
@@ -549,7 +564,11 @@ mod tests {
         assert_eq!(cfg.listen, "0.0.0.0:8123".parse().unwrap());
         assert_eq!(cfg.listen_meow, None);
         assert_eq!(cfg.upstream, "http://127.0.0.1:8124");
+        assert!(cfg.kill_query_on_cancel);
         assert!(cfg.validate().is_ok());
+
+        let explicit_false: EdgeConfig = toml::from_str("kill_query_on_cancel = false\n").unwrap();
+        assert!(!explicit_false.kill_query_on_cancel);
     }
 
     #[test]

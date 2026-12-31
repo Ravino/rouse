@@ -175,32 +175,7 @@ impl ClickHouseHttpEgress {
         // ClickHouse принимает insert_deduplication_token только в AST SETTINGS запроса INSERT,
         // URL-параметр с таким именем игнорируется сервером (проверено на CH 25.8).
         // Явный `insert_format` означает, что `payload` уже содержит готовые сырые байты формата.
-        let format = match batch.insert_format {
-            Some(format) => format.sql_name(),
-            None => match batch.metadata.format {
-                PayloadFormat::Native => "Native",
-                PayloadFormat::RowBinary => "RowBinary",
-                PayloadFormat::JsonEachRow => "JSONEachRow",
-                PayloadFormat::ArrowIpc => {
-                    return Err(EgressError::Config(
-                        "ArrowIpc должен быть закодирован в Native/RowBinary до вызова Egress"
-                            .into(),
-                    ));
-                }
-                other => {
-                    return Err(EgressError::Config(format!(
-                        "неподдерживаемый формат payload {other:?}"
-                    )));
-                }
-            },
-        };
-        let query = insert_sql(
-            &batch.metadata.stream,
-            &batch.dedup_token,
-            format,
-            batch.columns.as_deref(),
-            batch.pin_single_insert_block,
-        )?;
+        let (query, extra_params) = build_insert_query(batch, attempt_ctx)?;
 
         let (body, content_encoding) = match batch.metadata.compression {
             Compression::None => (batch.payload.clone(), None),
@@ -218,31 +193,20 @@ impl ClickHouseHttpEgress {
             }
         };
 
-        let base_request = self
+        let mut url_params: Vec<(&str, &str)> = vec![
+            ("query", query.as_str()),
+            ("wait_end_of_query", "1"),
+            ("async_insert", "0"),
+            ("query_id", batch.query_id.as_str()),
+        ];
+        for (k, v) in &extra_params {
+            url_params.push((k.as_str(), v.as_str()));
+        }
+        let request = self
             .client
             .post(self.config.url.as_str())
             .basic_auth(&self.config.username, Some(&self.config.password))
-            .query(&[
-                ("query", query.as_str()),
-                ("wait_end_of_query", "1"),
-                ("async_insert", "0"),
-                ("query_id", batch.query_id.as_str()),
-            ]);
-        // Только sampled attempt получает `log_comment` для поиска в `system.query_log`;
-        // unsampled span не экспортируется и не меняет HTTP-параметры ClickHouse.
-        #[cfg(feature = "otel")]
-        let request = {
-            let mut req = base_request;
-            if let Some(ctx) = attempt_ctx
-                && ctx.is_sampled()
-            {
-                let comment = format_trace_log_comment(ctx);
-                req = req.query(&[("log_comment", comment.as_str())]);
-            }
-            req
-        };
-        #[cfg(not(feature = "otel"))]
-        let request = base_request;
+            .query(&url_params);
         let response = request
             .headers({
                 let mut headers = HeaderMap::new();
@@ -394,6 +358,53 @@ pub(crate) fn format_column_list(columns: &[String]) -> Result<String, EgressErr
         out.push('`');
     }
     Ok(out)
+}
+
+/// Общий билдер SQL `INSERT` и дополнительных URL-параметров для прямого HTTP и стрима Edge.
+///
+/// Возвращает `(sql_query, query_params)`, где `query_params` не содержит системных ключей
+/// (`query`, `wait_end_of_query`, `async_insert`, `query_id`): их выставляет HTTP-клиент/Edge.
+/// `log_comment` включается только для sampled-контекста попытки (с фичей `otel`).
+pub(crate) fn build_insert_query(
+    batch: &EgressBatch,
+    attempt_ctx: Option<&rouse_core::TraceContext>,
+) -> Result<(String, Vec<(String, String)>), EgressError> {
+    let format = match batch.insert_format {
+        Some(format) => format.sql_name(),
+        None => match batch.metadata.format {
+            PayloadFormat::Native => "Native",
+            PayloadFormat::RowBinary => "RowBinary",
+            PayloadFormat::JsonEachRow => "JSONEachRow",
+            PayloadFormat::ArrowIpc => {
+                return Err(EgressError::Config(
+                    "ArrowIpc должен быть закодирован в Native/RowBinary до вызова Egress".into(),
+                ));
+            }
+            other => {
+                return Err(EgressError::Config(format!(
+                    "неподдерживаемый формат payload {other:?}"
+                )));
+            }
+        },
+    };
+    let query = insert_sql(
+        &batch.metadata.stream,
+        &batch.dedup_token,
+        format,
+        batch.columns.as_deref(),
+        batch.pin_single_insert_block,
+    )?;
+    #[cfg_attr(not(feature = "otel"), allow(unused_mut))]
+    let mut params = Vec::with_capacity(1);
+    #[cfg(feature = "otel")]
+    if let Some(ctx) = attempt_ctx
+        && ctx.is_sampled()
+    {
+        params.push(("log_comment".to_owned(), format_trace_log_comment(ctx)));
+    }
+    #[cfg(not(feature = "otel"))]
+    let _ = attempt_ctx;
+    Ok((query, params))
 }
 
 fn insert_sql(
@@ -737,6 +748,34 @@ mod tests {
             "Code: 252. DB::Exception: Too many partitions for single INSERT block".to_owned(),
         );
         assert!(err.is_too_many_partitions_block());
+    }
+
+    #[test]
+    fn build_insert_query_matches_sql_and_extra_params() {
+        let cols: std::sync::Arc<[String]> = vec!["b".to_owned(), "a".to_owned()].into();
+        let batch = EgressBatch::new(
+            meta(PayloadFormat::RawBytes, Compression::None),
+            Bytes::from_static(b"('x',1)"),
+            0,
+            EgressTarget::RouseEdge,
+        )
+        .with_columns(cols)
+        .with_insert_format(crate::egress::InsertFormat::Values)
+        .with_pinned_insert_block();
+        let (sql, params) = build_insert_query(&batch, None).unwrap();
+        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0";
+        assert_eq!(
+            sql,
+            format!(
+                "INSERT INTO `db`.`events` (`b`,`a`) SETTINGS insert_deduplication_token = '{}'{pin} FORMAT Values",
+                batch.dedup_token
+            )
+        );
+        assert!(params.is_empty());
+        for (k, _) in &params {
+            assert_ne!(k, "query");
+            assert_ne!(k, "query_id");
+        }
     }
 
     #[tokio::test]
