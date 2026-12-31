@@ -472,7 +472,12 @@ async fn scrape_without_upstream_excludes_self_and_restores_gauges() {
     );
 
     // Активное HTTP-соединение видно в gauge: во время scrape активны raw-сокет и сам scrape.
+    // Сокет сразу шлёт HTTP-заголовки (без завершающего CRLFCRLF), чтобы транспорт был определён как HTTP.
     let mut raw_http = TcpStream::connect(http_addr).await.unwrap();
+    raw_http
+        .write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
     wait_for_scrape(
         http_addr,
         "http connection = 2 во время scrape",

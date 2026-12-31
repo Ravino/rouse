@@ -575,13 +575,25 @@ async fn edge_restart_recovers_in_flight_batches_without_duplicates() {
     ch.state.delay_ms.store(5500, Ordering::SeqCst);
     let mut cfg = EdgeConfig::default_with_upstream(ch.url());
     cfg.max_in_flight_batches = 16;
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fixed_http = probe.local_addr().unwrap();
-    drop(probe);
-
-    cfg.listen = fixed_http;
     cfg.listen_meow = None;
-    let edge1 = EdgeServer::bind(cfg.clone()).await.unwrap();
+    // Между drop(probe) и bind порт может перехватить параллельный тест — повторяем с новым портом.
+    let mut bound = None;
+    let mut last_err = None;
+    for _ in 0..30 {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        cfg.listen = addr;
+        match EdgeServer::bind(cfg.clone()).await {
+            Ok(server) => {
+                bound = Some((server, addr));
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let (edge1, fixed_http) =
+        bound.unwrap_or_else(|| panic!("не удалось привязать Edge: {last_err:?}"));
     let cancel1 = CancellationToken::new();
     let c1 = cancel1.child_token();
     let task1 = tokio::spawn(async move { edge1.run(c1).await });

@@ -36,6 +36,8 @@ const CAPABILITIES_PATH: &str = "/.well-known/rouse-edge";
 /// Путь экспорта метрик Prometheus / VictoriaMetrics.
 pub const METRICS_PATH: &str = "/metrics";
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const MEOW_PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
+const PARTIAL_MEOW_PEEK_DELAY: Duration = Duration::from_millis(2);
 
 /// Ошибки запуска сервера Rouse Edge.
 #[derive(Debug, Error)]
@@ -71,6 +73,7 @@ pub struct EdgeServer {
     upstream: Arc<UpstreamClient>,
     http_listener: TcpListener,
     meow_listener: Option<TcpListener>,
+    meow_addr: Option<SocketAddr>,
     tls: Option<TlsState>,
     telemetry: Telemetry,
 }
@@ -124,6 +127,8 @@ impl EdgeServer {
                 addr: config.listen_meow.unwrap_or(config.listen),
                 source,
             })?),
+            // Без TLS Meow обслуживается на общем HTTP-слушателе по префиксу RSM1.
+            None if config.tls.is_none() => Some(http_addr),
             None => None,
         };
 
@@ -148,6 +153,7 @@ impl EdgeServer {
             upstream,
             http_listener,
             meow_listener,
+            meow_addr,
             tls,
             telemetry,
         })
@@ -165,10 +171,7 @@ impl EdgeServer {
                 .http_listener
                 .local_addr()
                 .expect("listener local_addr"),
-            meow_addr: self
-                .meow_listener
-                .as_ref()
-                .and_then(|l| l.local_addr().ok()),
+            meow_addr: self.meow_addr,
         }
     }
 
@@ -228,6 +231,13 @@ impl EdgeServer {
             }
         };
 
+        let http_ctx = HttpIoContext {
+            caps: self.capabilities.clone(),
+            upstream: Arc::clone(&self.upstream),
+            retry_after,
+            grpc: grpc_service.clone(),
+            telemetry: self.telemetry.clone(),
+        };
         let http_fut = async {
             loop {
                 tokio::select! {
@@ -241,27 +251,14 @@ impl EdgeServer {
                             );
                             continue;
                         };
-                        let conn_guard = self.telemetry.track_connection(ConnectionTransport::Http);
-                        let caps = self.capabilities.clone();
-                        let upstream = Arc::clone(&self.upstream);
-                        let telemetry = self.telemetry.clone();
-                        let grpc = grpc_service.clone();
+                        let http_ctx = http_ctx.clone();
                         let tls = self.tls.clone();
                         let child = cancel.child_token();
                         tokio::spawn(tracker.track_future(async move {
                             let _permit = permit;
-                            let _conn_guard = conn_guard;
-                            let builder = AutoBuilder::new(TokioExecutor::new());
-                            let svc = service_fn(move |req| {
-                                let caps = caps.clone();
-                                let upstream = Arc::clone(&upstream);
-                                let telemetry = telemetry.clone();
-                                let mut grpc = grpc.clone();
-                                async move {
-                                    handle_http_request(req, caps, upstream, retry_after, &mut grpc, telemetry).await
-                                }
-                            });
                             if let Some(tls) = tls {
+                                let _conn_guard =
+                                    http_ctx.telemetry.track_connection(ConnectionTransport::Http);
                                 let tls_stream = match tls.acceptor.accept(stream).await {
                                     Ok(s) => s,
                                     Err(err) => {
@@ -269,31 +266,33 @@ impl EdgeServer {
                                         return;
                                     }
                                 };
-                                let mut conn = Box::pin(builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc));
-                                tokio::select! {
-                                    res = conn.as_mut() => {
-                                        if let Err(err) = res {
-                                            debug!(%peer, error = %err, "HTTPS соединение завершено с ошибкой");
-                                        }
-                                    }
-                                    _ = child.cancelled() => {
-                                        conn.as_mut().graceful_shutdown();
-                                        let _ = tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, conn).await;
-                                    }
-                                }
-                            } else {
-                                let mut conn = Box::pin(builder.serve_connection_with_upgrades(TokioIo::new(stream), svc));
-                                tokio::select! {
-                                    res = conn.as_mut() => {
-                                        if let Err(err) = res {
-                                            debug!(%peer, error = %err, "HTTP соединение завершено с ошибкой");
-                                        }
-                                    }
-                                    _ = child.cancelled() => {
-                                        conn.as_mut().graceful_shutdown();
-                                        let _ = tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, conn).await;
+                                http_ctx.serve(tls_stream, peer, child).await;
+                                return;
+                            }
+                            match peek_meow_preface(&stream, &child).await {
+                                SocketPreface::Meow => {
+                                    let _conn_guard = http_ctx
+                                        .telemetry
+                                        .track_connection(ConnectionTransport::Meow);
+                                    if let Err(err) = serve_meow_io(
+                                        stream,
+                                        None,
+                                        Arc::clone(&http_ctx.upstream),
+                                        limits,
+                                        child,
+                                        http_ctx.telemetry.clone(),
+                                    )
+                                    .await
+                                    {
+                                        debug!(%peer, error = %err, "tcp-meow соединение на общем порту завершено с ошибкой");
                                     }
                                 }
+                                SocketPreface::Http => {
+                                    let _conn_guard =
+                                        http_ctx.telemetry.track_connection(ConnectionTransport::Http);
+                                    http_ctx.serve(stream, peer, child).await;
+                                }
+                                SocketPreface::Close => {}
                             }
                         }));
                     }
@@ -316,6 +315,89 @@ impl EdgeServer {
         }
         info!(http = %handle.http_addr, "rouse-edge остановлен");
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketPreface {
+    Meow,
+    Http,
+    Close,
+}
+
+/// Определяет протокол сокета по префиксу `RSM1` через `peek` (байты остаются в сокете).
+/// Медленный/молчащий клиент ограничен `MEOW_PREFACE_TIMEOUT` и не блокирует cancel.
+async fn peek_meow_preface(stream: &TcpStream, cancel: &CancellationToken) -> SocketPreface {
+    let magic = rouse_proto::meow::MAGIC;
+    let probe = async {
+        let mut buf = [0u8; 4];
+        loop {
+            let n = match stream.peek(&mut buf).await {
+                Ok(n) => n,
+                Err(_) => return SocketPreface::Close,
+            };
+            if n == 0 {
+                return SocketPreface::Close;
+            }
+            if buf[..n] == magic[..n] {
+                if n == magic.len() {
+                    return SocketPreface::Meow;
+                }
+                tokio::time::sleep(PARTIAL_MEOW_PEEK_DELAY).await;
+                continue;
+            }
+            return SocketPreface::Http;
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => SocketPreface::Close,
+        res = tokio::time::timeout(MEOW_PREFACE_TIMEOUT, probe) => {
+            res.unwrap_or(SocketPreface::Close)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HttpIoContext {
+    caps: EdgeCapabilities,
+    upstream: Arc<UpstreamClient>,
+    retry_after: u64,
+    grpc: rouse_proto::v1::rouse_edge_server::RouseEdgeServer<EdgeGrpcService>,
+    telemetry: Telemetry,
+}
+
+impl HttpIoContext {
+    async fn serve<I>(&self, io: I, peer: SocketAddr, child: CancellationToken)
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let caps = self.caps.clone();
+        let upstream = Arc::clone(&self.upstream);
+        let retry_after = self.retry_after;
+        let telemetry = self.telemetry.clone();
+        let grpc = self.grpc.clone();
+        let builder = AutoBuilder::new(TokioExecutor::new());
+        let svc = service_fn(move |req| {
+            let caps = caps.clone();
+            let upstream = Arc::clone(&upstream);
+            let telemetry = telemetry.clone();
+            let mut grpc = grpc.clone();
+            async move {
+                handle_http_request(req, caps, upstream, retry_after, &mut grpc, telemetry).await
+            }
+        });
+        let mut conn = Box::pin(builder.serve_connection_with_upgrades(TokioIo::new(io), svc));
+        tokio::select! {
+            res = conn.as_mut() => {
+                if let Err(err) = res {
+                    debug!(%peer, error = %err, "HTTP соединение завершено с ошибкой");
+                }
+            }
+            _ = child.cancelled() => {
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(DEFAULT_SHUTDOWN_GRACE, conn).await;
+            }
+        }
     }
 }
 
@@ -446,6 +528,55 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_non_tls_reports_shared_meow_addr_and_capabilities() {
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8124");
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        assert_eq!(cfg.listen_meow, None);
+        let server = EdgeServer::bind(cfg).await.unwrap();
+        let handle = server.handle();
+        assert_eq!(handle.meow_addr, Some(handle.http_addr));
+        assert!(
+            server
+                .capabilities
+                .transports
+                .contains(&"tcp-meow".to_owned())
+        );
+        assert_eq!(
+            server.capabilities.features.get("meow_addr"),
+            Some(&handle.http_addr.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_without_listen_meow_disables_tcp_meow() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("server.pem");
+        let key_path = dir.path().join("server.key");
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8124");
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.listen_meow = None;
+        cfg.tls = Some(crate::EdgeTlsConfig {
+            cert_path,
+            key_path,
+            client_ca_path: None,
+        });
+        let server = EdgeServer::bind(cfg).await.unwrap();
+        assert_eq!(server.handle().meow_addr, None);
+        assert!(
+            !server
+                .capabilities
+                .transports
+                .contains(&"tcp-meow".to_owned())
+        );
+        assert!(!server.capabilities.features.contains_key("meow_addr"));
     }
 
     #[test]

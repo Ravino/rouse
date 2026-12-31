@@ -67,7 +67,7 @@ pub struct EdgeEgressConfig {
     pub origin: String,
     /// Предпочтительный транспорт.
     pub transport: EdgeTransportPreference,
-    /// Явный адрес `host:port` для `tcp-meow` (если не задан — берётся из `meow_addr` или `port + 1`).
+    /// Явный адрес `host:port` для `tcp-meow` (если не задан — берётся из `meow_addr` или общий порт `origin`).
     pub meow_endpoint: Option<String>,
     /// Опциональный fallback на прямой ClickHouse HTTP при длительной недоступности Edge.
     pub fallback: Option<ClickHouseHttpConfig>,
@@ -1136,10 +1136,11 @@ fn resolve_meow_addr(
             }
         })
         .unwrap_or(80);
-    let meow_port = port
-        .checked_add(1)
-        .ok_or_else(|| EgressError::Config("некорректный meow_port".into()))?;
-    Ok(format!("{host}:{meow_port}"))
+    if host.contains(':') && !host.starts_with('[') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
 }
 
 fn build_rustls_client_config(
@@ -1309,8 +1310,8 @@ mod tests {
     }
 
     #[test]
-    fn meow_addr_falls_back_to_origin_port_plus_one() {
-        let caps = EdgeCapabilitiesInfo {
+    fn meow_addr_falls_back_to_origin_port_and_keeps_explicit() {
+        let mut caps = EdgeCapabilitiesInfo {
             transports: vec!["tcp-meow".into()],
             max_batch_bytes: 1024,
             max_in_flight_batches: 8,
@@ -1318,12 +1319,26 @@ mod tests {
             features: HashMap::new(),
         };
         assert_eq!(
-            resolve_meow_addr("http://127.0.0.1:13381", None, &caps).unwrap(),
-            "127.0.0.1:13382"
+            resolve_meow_addr("http://127.0.0.1:8123", None, &caps).unwrap(),
+            "127.0.0.1:8123"
+        );
+        caps.features
+            .insert("meow_addr".to_owned(), "0.0.0.0:9000".to_owned());
+        assert_eq!(
+            resolve_meow_addr("http://edge:9000", None, &caps).unwrap(),
+            "edge:9000"
         );
         assert_eq!(
             resolve_meow_addr("http://edge:9000", Some("edge:9002"), &caps).unwrap(),
             "edge:9002"
+        );
+        let mut explicit_caps = caps.clone();
+        explicit_caps
+            .features
+            .insert("meow_addr".to_owned(), "edge:9100".to_owned());
+        assert_eq!(
+            resolve_meow_addr("http://edge:9000", None, &explicit_caps).unwrap(),
+            "edge:9100"
         );
     }
 

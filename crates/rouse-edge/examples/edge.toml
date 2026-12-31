@@ -1,10 +1,15 @@
-# Адрес HTTP/1.1 + HTTP/2 (gRPC RouseStream) + GET /.well-known/rouse-edge
-listen = "127.0.0.1:13381"
-# Адрес постоянного бинарного TCP Meow (tcp-meow). Закомментируйте или null для отключения.
-listen_meow = "127.0.0.1:13382"
+# Общий порт входа: HTTP/1.1 ClickHouse, HTTP/2 (gRPC RouseStream), GET /.well-known/rouse-edge
+# и (без TLS) бинарный tcp-meow по префиксу RSM1.
+# Укажите IP конкретного внешнего интерфейса (например "10.0.0.5:8123"), чтобы ограничить интерфейс
+# и при необходимости держать ClickHouse на 127.0.0.1:8123 (петля-чек разрешает разные интерфейсы).
+listen = "0.0.0.0:8123"
+# Отдельный порт tcp-meow по умолчанию не открывается: Meow работает на том же порту `listen`.
+# Раскомментируйте только при необходимости отдельного порта (или обязательно при TLS, если нужен Meow):
+# listen_meow = "0.0.0.0:8124"
 
-# Базовый URL ClickHouse HTTP-интерфейса
-upstream = "http://127.0.0.1:8123"
+# Базовый URL настоящего ClickHouse HTTP-интерфейса (любой интерфейс и порт, переопределяется).
+# 8124 выбран по умолчанию, чтобы не пересекаться с локальным ClickHouse на стандартном 8123.
+upstream = "http://127.0.0.1:8124"
 # Опциональные учётные данные upstream (если клиент не передал Authorization)
 upstream_username = "default"
 upstream_password = ""
@@ -23,7 +28,7 @@ admission_timeout_ms = 50
 retry_after_secs = 1
 upstream_timeout_secs = 300
 
-# Опциональный TLS на стороне Edge (HTTP/gRPC и TCP Meow)
+# Опциональный TLS на стороне Edge (HTTP/gRPC и TCP Meow при заданном listen_meow)
 # [tls]
 # cert_path = "/etc/rouse/tls/cert.pem"
 # key_path = "/etc/rouse/tls/key.pem"

@@ -205,13 +205,15 @@ pub struct EdgeTlsConfig {
 /// Конфигурация Rouse Edge (TOML/YAML).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeConfig {
-    /// Адрес прослушивания HTTP/1.1 + HTTP/2 (gRPC) + capability endpoint.
+    /// Адрес прослушивания HTTP/1.1 + HTTP/2 (gRPC) + capability endpoint и, без TLS
+    /// и отдельного `listen_meow`, также TCP Meow по префиксу `RSM1` (по умолчанию `0.0.0.0:8123`).
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// Адрес прослушивания постоянного бинарного протокола `tcp-meow` (`None` — отключён).
+    /// Опциональный отдельный адрес `tcp-meow` (`None` по умолчанию: без TLS Meow идёт на `listen`).
     #[serde(default = "default_listen_meow")]
     pub listen_meow: Option<SocketAddr>,
-    /// Адрес upstream ClickHouse (только HTTP/HTTPS).
+    /// Адрес upstream ClickHouse (только HTTP/HTTPS, по умолчанию `http://127.0.0.1:8124`).
+    #[serde(default = "default_upstream")]
     pub upstream: String,
     /// Имя пользователя upstream, если клиент не передал свои учётные данные.
     #[serde(default = "default_upstream_user")]
@@ -252,11 +254,15 @@ pub struct EdgeConfig {
 }
 
 fn default_listen() -> SocketAddr {
-    "127.0.0.1:13381".parse().expect("валидный SocketAddr")
+    "0.0.0.0:8123".parse().expect("валидный SocketAddr")
 }
 
 fn default_listen_meow() -> Option<SocketAddr> {
-    Some("127.0.0.1:13382".parse().expect("валидный SocketAddr"))
+    None
+}
+
+fn default_upstream() -> String {
+    "http://127.0.0.1:8124".to_owned()
 }
 
 fn default_max_concurrent() -> usize {
@@ -327,6 +333,14 @@ impl EdgeConfig {
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err("upstream должен быть HTTP/HTTPS URL с хостом".to_owned());
         }
+        if self.is_upstream_self_loop(&parsed) {
+            return Err(format!(
+                "обнаружена петля: upstream {} указывает на тот же адрес и порт, что и listen {} \
+                 (задайте upstream настоящего ClickHouse на другом порту или укажите в listen \
+                 конкретный IP внешнего интерфейса, отличный от адреса ClickHouse)",
+                self.upstream, self.listen
+            ));
+        }
         if self.max_concurrent_requests == 0
             || self.max_batch_bytes == 0
             || self.max_buffer_bytes == 0
@@ -372,6 +386,27 @@ impl EdgeConfig {
         Ok(config)
     }
 
+    /// Петля допустима только если `upstream` попадает ровно в сокет `listen`:
+    /// совпадает порт и адрес сокета (либо loopback при wildcard `listen`).
+    fn is_upstream_self_loop(&self, parsed: &reqwest::Url) -> bool {
+        let Some(upstream_port) = parsed.port_or_known_default() else {
+            return false;
+        };
+        if upstream_port != self.listen.port() {
+            return false;
+        }
+        let raw_host = parsed.host_str().unwrap_or_default();
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let host_ip = host.parse::<std::net::IpAddr>().ok();
+        let listen_ip = self.listen.ip();
+        let host_is_localhost = host.eq_ignore_ascii_case("localhost");
+
+        host_ip == Some(listen_ip)
+            || (listen_ip.is_unspecified()
+                && (host_is_localhost || host_ip.is_some_and(|ip| ip.is_loopback())))
+            || (host_is_localhost && listen_ip.is_loopback())
+    }
+
     /// Строит описание возможностей с учётом фактически включённых транспортов.
     pub fn capabilities(&self) -> EdgeCapabilities {
         let mut caps = EdgeCapabilities {
@@ -380,7 +415,8 @@ impl EdgeConfig {
             max_in_flight_bytes: self.max_in_flight_bytes,
             ..EdgeCapabilities::default()
         };
-        if self.listen_meow.is_none() {
+        // Без TLS при listen_meow = None Meow обслуживается на общем сокете `listen`.
+        if self.listen_meow.is_none() && self.tls.is_some() {
             caps.transports.retain(|t| t != "tcp-meow");
         }
         caps
@@ -429,7 +465,7 @@ mod tests {
         let wire: rouse_proto::v1::CapabilitiesResponse = caps.into();
         assert_eq!(wire.product, "rouse-edge");
         assert!(
-            EdgeConfig::default_with_upstream("http://127.0.0.1:8123")
+            EdgeConfig::default_with_upstream("http://127.0.0.1:8124")
                 .validate()
                 .is_ok()
         );
@@ -440,22 +476,80 @@ mod tests {
                 .is_err()
         );
 
-        let mut no_meow = EdgeConfig::default_with_upstream("http://127.0.0.1:8123");
-        no_meow.listen_meow = None;
-        assert_eq!(no_meow.capabilities().transports, vec!["grpc-http2"]);
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8124");
+        assert_eq!(cfg.listen, "0.0.0.0:8123".parse().unwrap());
+        assert_eq!(cfg.upstream, "http://127.0.0.1:8124");
+        assert_eq!(cfg.listen_meow, None);
+        // Без TLS и отдельного listen_meow Meow работает на общем сокете listen.
+        assert_eq!(
+            cfg.capabilities().transports,
+            vec!["grpc-http2", "tcp-meow"]
+        );
+        cfg.listen_meow = Some("127.0.0.1:0".parse().unwrap());
+        assert_eq!(
+            cfg.capabilities().transports,
+            vec!["grpc-http2", "tcp-meow"]
+        );
+        cfg.listen_meow = None;
+        cfg.tls = Some(EdgeTlsConfig {
+            cert_path: "cert.pem".into(),
+            key_path: "key.pem".into(),
+            client_ca_path: None,
+        });
+        assert_eq!(cfg.capabilities().transports, vec!["grpc-http2"]);
+        cfg.tls = None;
 
         #[cfg(feature = "otel")]
         assert_eq!(
-            no_meow.capabilities().features.get("trace_context"),
+            cfg.capabilities().features.get("trace_context"),
             Some(&"w3c-v1".to_owned())
         );
         #[cfg(not(feature = "otel"))]
-        assert!(
-            !no_meow
-                .capabilities()
-                .features
-                .contains_key("trace_context")
-        );
+        assert!(!cfg.capabilities().features.contains_key("trace_context"));
+    }
+
+    #[test]
+    fn upstream_loop_guard_allows_default_different_ports() {
+        let cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8124");
+        assert_eq!(cfg.listen, "0.0.0.0:8123".parse().unwrap());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn upstream_loop_guard_allows_same_port_on_different_interfaces() {
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8123");
+        cfg.listen = "10.0.0.5:8123".parse().unwrap();
+        assert!(cfg.validate().is_ok(), "разные интерфейсы — не петля");
+    }
+
+    #[test]
+    fn upstream_loop_guard_rejects_wildcard_listen_with_loopback_upstream() {
+        let mut cfg = EdgeConfig::default_with_upstream("http://127.0.0.1:8123");
+        cfg.listen = "0.0.0.0:8123".parse().unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("петля"), "{err}");
+        cfg.upstream = "http://localhost:8123".to_owned();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn upstream_loop_guard_rejects_matching_interface_ip() {
+        let mut cfg = EdgeConfig::default_with_upstream("http://10.0.0.5:8123");
+        cfg.listen = "10.0.0.5:8123".parse().unwrap();
+        assert!(cfg.validate().is_err());
+        // 127.0.0.1 в listen разрешён (используется тестами), но петля с ним запрещена.
+        cfg.listen = "127.0.0.1:8123".parse().unwrap();
+        cfg.upstream = "http://localhost:8123".to_owned();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn toml_omitted_listen_and_upstream_use_defaults() {
+        let cfg: EdgeConfig = toml::from_str("upstream_username = \"default\"\n").unwrap();
+        assert_eq!(cfg.listen, "0.0.0.0:8123".parse().unwrap());
+        assert_eq!(cfg.listen_meow, None);
+        assert_eq!(cfg.upstream, "http://127.0.0.1:8124");
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -463,14 +557,16 @@ mod tests {
         let config: EdgeConfig = toml::from_str(EdgeConfig::default_toml_example()).unwrap();
         assert!(config.validate().is_ok());
         assert_eq!(config.max_concurrent_requests, 256);
-        assert!(config.listen_meow.is_some());
+        assert_eq!(config.listen, "0.0.0.0:8123".parse().unwrap());
+        assert_eq!(config.upstream, "http://127.0.0.1:8124");
+        assert!(config.listen_meow.is_none());
         assert!(config.otel.is_none());
     }
 
     #[test]
     fn otel_section_is_validated_without_starting_sdk() {
         let toml_cfg = r#"
-upstream = "http://127.0.0.1:8123"
+upstream = "http://127.0.0.1:8124"
 [otel]
 enabled = true
 service_name = "rouse-edge"
@@ -500,7 +596,7 @@ service_name = "rouse-edge"
         }
 
         let disabled = r#"
-upstream = "http://127.0.0.1:8123"
+upstream = "http://127.0.0.1:8124"
 [otel]
 enabled = false
 "#;
@@ -508,7 +604,7 @@ enabled = false
         assert!(cfg.validate().is_ok());
 
         let bad_ratio = r#"
-upstream = "http://127.0.0.1:8123"
+upstream = "http://127.0.0.1:8124"
 [otel]
 sample_ratio = 1.5
 "#;

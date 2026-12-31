@@ -21,9 +21,12 @@ struct Cli {
     /// Путь к конфигу TOML или YAML.
     #[arg(short, long)]
     config: Option<std::path::PathBuf>,
-    /// Адрес upstream ClickHouse (по умолчанию http://127.0.0.1:8123).
-    #[arg(long, default_value = "http://127.0.0.1:8123")]
+    /// Адрес upstream ClickHouse (по умолчанию http://127.0.0.1:8124).
+    #[arg(long, default_value = "http://127.0.0.1:8124")]
     upstream: String,
+    /// Адрес прослушивания HTTP + Meow (по умолчанию 0.0.0.0:8123 или listen из конфига).
+    #[arg(long)]
+    listen: Option<std::net::SocketAddr>,
     /// Только проверить конфигурацию и выйти.
     #[arg(long)]
     check_config: bool,
@@ -51,9 +54,19 @@ async fn run() -> Result<()> {
     }
 
     let config = match &cli.config {
-        Some(path) => EdgeConfig::from_path(path).map_err(anyhow::Error::msg)?,
+        Some(path) => {
+            let mut cfg = EdgeConfig::from_path(path).map_err(anyhow::Error::msg)?;
+            if let Some(listen) = cli.listen {
+                cfg.listen = listen;
+                cfg.validate().map_err(anyhow::Error::msg)?;
+            }
+            cfg
+        }
         None => {
-            let cfg = EdgeConfig::default_with_upstream(&cli.upstream);
+            let mut cfg = EdgeConfig::default_with_upstream(&cli.upstream);
+            if let Some(listen) = cli.listen {
+                cfg.listen = listen;
+            }
             cfg.validate().map_err(anyhow::Error::msg)?;
             cfg
         }
