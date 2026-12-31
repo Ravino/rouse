@@ -999,7 +999,12 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
     let batch_id = metadata.batch_id;
     wal.append(NewOutboxEntry {
         metadata,
-        payload: Bytes::from_static(b"\x02\x02\x01\x00"),
+        payload: Bytes::from({
+            let mut b = vec![1u8, 1u8, 2u8, b'i', b'd', 6u8];
+            b.extend_from_slice(b"UInt64");
+            b.extend_from_slice(&42u64.to_le_bytes());
+            b
+        }),
         durability: Durability::Relaxed,
         table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(root_ctx.clone()),
@@ -1022,7 +1027,11 @@ async fn direct_ch_insert_retry_log_comment_query_id_and_span_hierarchy() {
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
     wait_until(|| stats.delivered() == 1).await;
@@ -1147,7 +1156,12 @@ async fn direct_ch_insert_unsampled_omits_log_comment_and_exports_no_spans() {
     let metadata = sample_native_batch();
     wal.append(NewOutboxEntry {
         metadata,
-        payload: Bytes::from_static(b"\x02\x02\x01\x00"),
+        payload: Bytes::from({
+            let mut b = vec![1u8, 1u8, 2u8, b'i', b'd', 6u8];
+            b.extend_from_slice(b"UInt64");
+            b.extend_from_slice(&42u64.to_le_bytes());
+            b
+        }),
         durability: Durability::Relaxed,
         table_quota: rouse_store::TableQuota::default(),
         trace_context: Some(unsampled.clone()),
@@ -1168,7 +1182,11 @@ async fn direct_ch_insert_unsampled_omits_log_comment_and_exports_no_spans() {
         },
         cancel.clone(),
     )
-    .unwrap();
+    .unwrap()
+    .with_coalesce(rouse_agent::BatchingConfig {
+        enabled: false,
+        ..Default::default()
+    });
     let stats = loop_.stats();
     let handle = tokio::spawn(loop_.run());
     wait_until(|| stats.delivered() == 1).await;

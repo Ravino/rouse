@@ -503,8 +503,8 @@ Rouse склеивает кадры **после** записи в очеред�
     каждая уходит своим правильным `INSERT`). Ключ группы также включает шард (`@N`/`Shard(N)`
     строго отдельно от `DefaultPool`), пул/маршрут и эффективные пороги. Порог `max_rows`
     срабатывает только если число строк известно по `row_count` всех кадров группы (иначе флаш по
-    `max_bytes` или `max_wait_ms`). `native` остаётся одиночным passthrough, `arrow_ipc` — на
-    Arrow-склейке.
+    `max_bytes` или `max_wait_ms`). `arrow_ipc` — на Arrow-склейке, а сырой `native` при включённой
+    склейке группируется и собирается по колонкам со сканером границ (см. ниже).
   - При `schema_validation: false` форматы `avro`/`protobuf` отклоняются синхронно `422`
     (`schema_validation_required`), а `raw`/`raw_lines` без явного `values` — `422`
     (`unsupported_raw_body`). Поэтому сырые UDP-пакеты `RU1` (приходят как `RawLines`) получают
@@ -557,7 +557,51 @@ Rouse склеивает кадры **после** записи в очеред�
   детерминированный токен от множества исходных `batch_id` (1 кадр — исходный токен). Дробление ограничено
   бюджетом `B_max = 128` неудачных узлов: остаток (`Permanent`/`Config`, 1-кадровый 252 или исчерпание
   бюджета) передаётся в штатный одиночный `fallback` с исходными токенами. Ошибки `Too many parts`,
-  таймауты и `Backpressure`/`Transient` не запускают дробление и работают прежним backoff.
+  таймауты и `Backpressure`/`Transient` не запускают дробление и работают прежним backoff. Для
+  склеенного `native` подкуски не режутся байтовыми смещениями, а пересобираются из дескрипторов
+  колонок половин участников (у каждого подблока ровно одна шапка и своё число строк).
+
+##### Сырой `native`: склейка блоков и фильтр битых пакетов post-WAL
+
+- **Вход быстрый (`202` + WAL).** При `schema_validation: false` и `X-Rouse-Format: native` ingress не
+  декодирует пакет и пишет в WAL как есть, сразу отвечая `202 Accepted` (клиенту не возвращается `400`
+  по сканеру). `X-Rouse-Columns` для `native` по-прежнему даёт `400 columns_unsupported_for_native`.
+- **Фильтр при сборке доставки.** Перед постановкой в coalescer или `Direct` (и при `batching.enabled: false`)
+  каждый кадр `Native` прогоняется через структурный сканер layout (`rouse_codec::native_scan`): проверяются
+  границы блоков/шапок, varint длин и оффсетов `Array`, вложенность ≤ 32 и совпадение конца последней
+  колонки с EOF пакета. `Malformed` (`truncated`/`bad_varint`/`trailing_bytes`) и неподдерживаемый тип
+  (`unsupported_type`) **не уходят в ClickHouse ни склейкой, ни `Direct` и не пишутся в DLQ**: кадры
+  сразу терминально снимаются из Outbox пакетным `mark_delivered_many` (тем же вызовом, что у доставленных:
+  продвигает WAL `contiguous_sequence`, физически удаляет из `InMemoryOutbox`, вызывает `completion_listener`
+  `Delivered`, который снимает и Kafka offsets — коммит offsets не застревает на дыре битого кадра). Они не
+  ретраятся, не попадают в `unresolved_ids` задач и после перезапуска процесса не воскресают. Здоровые соседи
+  той же выборки продолжают склейку/доставку штатно.
+- **Группа и сборщик.** Ключ группы включает таблицу/шард (`RouteTarget::Shard(N)` отдельно от `DefaultPool` и
+  других `N`), пул/бакет, `route_generation`, лимиты и отсортированный список пар `(name_bytes, type_verbatim)`:
+  `(b,a)` и `(a,b)` попадают в одну группу, разные подмножества — нет. Собранный блок содержит одну шапку в
+  каноническом порядке имён с исходными байтами `name`+`type` verbatim и данные колонок от всех участников
+  по порядку: у `Nullable` null-map'ы объединяются отдельно от вложенных значений (NULL-слоты тоже занимают
+  байты `T`), у `Array` оффсеты — `u64 LE`, сдвигаемые на суммарное число элементов предыдущих сегментов.
+  Пакет может содержать несколько подряд идущих Native-блоков одного набора (их строки суммируются); пакеты с
+  разными наборами колонок между блоками или `nc = 0` проходят фильтр, но идут одиночным `Direct` без склейки.
+  В ClickHouse уходит `INSERT INTO <table> SETTINGS ... FORMAT Native` **без `(cols)`** и без перекодирования
+  в Arrow; группа из одного кадра сохраняет исходные байты и `batch_id`/`dedup_token`.
+- **Поддерживаемые сканером типы** (ширины и layout подтверждены побайтовыми golden-блоками ClickHouse 26.12):
+  `Int8/16/32/64/128/256`, `UInt8/16/32/64/128/256`, `Bool`, `Float32/64`, `BFloat16`, `Decimal(P,S)` (P ≤ 76) и
+  `Decimal32/64/128/256`, `Date`, `DateTime` (4 байта, также `DateTime('TZ')`), `DateTime64` (8 байт), `UUID`,
+  `IPv4`, `Enum8`, `Enum16`, `FixedString(N)`, `String`, `Nothing`, `Nullable(T)`, `Array(T)` — где `T` из этого
+  же набора. Всё остальное (`LowCardinality`, `Tuple`, `Map`, `Nested`, `Variant`, `Float16`, неизвестные типы)
+  — `unsupported_type` и отбрасывается post-WAL до ClickHouse.
+- **Метрики и логи.** `rouse_delivery_native_dropped_total{reason="truncated"|"bad_varint"|"trailing_bytes"|"unsupported_type"}`
+  (только этот один лейбл, все 4 значения всегда экспортируются; инкремент после успешного снятия из Outbox, на
+  каждый отброшенный пакет) и `rouse_delivery_native_accepted_total` без лейблов (кадры, прошедшие фильтр в
+  склейку или `Direct`). Структурный `warn!` с `batch_id`, `stream`, `reason`, `offset`, `payload_bytes` (без
+  сырых байтов) ограничен 1 строкой в секунду на `reason` на процесс. Примеры PromQL-алертов:
+  всплеск `sum by (reason) (rate(rouse_delivery_native_dropped_total[5m])) > 0.5` и доля потерь
+  `sum(rate(rouse_delivery_native_dropped_total[5m])) / (sum(rate(rouse_delivery_native_dropped_total[5m])) + sum(rate(rouse_delivery_native_accepted_total[5m]))) > 0.01`.
+  При расследовании учитывайте: клиент уже получил `202` и ACK из WAL, но отброшенные строки в ClickHouse
+  отсутствуют и в DLQ их нет — источник отбрасывания виден по `reason` метрике, `stream`/`batch_id` в логах и
+  сравнению `rate(dropped)` с `rate(accepted)`; исправлять нужно продюсера/формат типа либо переотправлять данные из источника.
 
 Пример YAML новых секций (ключи и значения по умолчанию совпадают с `config.rs` и `route.rs`):
 
@@ -642,7 +686,7 @@ metadata, дубликаты и пустые имена колонок откл�
 | `row_binary`, `rowbinary` | — | Декодируется декодером `rouse-codec` по схеме маршрута |
 | `arrow_ipc`, `arrow` | — | Проверяется и приводится к каноническому Arrow IPC с метаданными `ch_type` маршрута |
 | `avro`, `protobuf` (`proto`), `json_schema` через SR | `application/avro`, `application/protobuf`, `application/json` | Схема из Schema Registry (`push_schema.registry`) + локальный маппинг колонок |
-| `native` | — | Только passthrough: не декодируется и не склеивается; с явным списком колонок возвращает ошибку |
+| `native` | — | Passthrough в WAL (`202`); при `schema_validation: false` на доставке проходит сканер layout и склейку (см. ниже); с `X-Rouse-Columns` — `400` |
 | `values` | — | Кортежи `(…),(…)` без `INSERT ... VALUES`; при `schema_validation: false` сырая склейка через `,` → `FORMAT Values` |
 
 Строки таблицы про декодирование в Arrow IPC относятся к режиму `schema_validation: true`; при
@@ -1072,8 +1116,8 @@ let engine = KafkaPullEngine::from_snapshot(
 - **Таблицы `storage: "memory"`:** данные в RAM подтверждаются с `Durability::Relaxed` и теряются
   при падении/рестарте до доставки; для Kafka pull на таких маршрутах commit offsets идёт тиком
   (500 мс) по доставленному префиксу без `kafka_dedup.log`, поэтому возможны повторные чтения хвоста.
-- **Склейка и форматы push:** post-WAL coalescer не склеивает формат `native` (passthrough),
-  а при аварии между `INSERT` в ClickHouse и подтверждением в WAL новая сборка merged-группы может
+- **Склейка и форматы push:** склеенный `native` при аварии между `INSERT` в ClickHouse и
+  подтверждением в WAL новая сборка merged-группы может
   повторить строки с новым общим токеном. В сыром режиме (`schema_validation: false`, дефолт)
   возможен частичный коммит большого raw `INSERT` до ошибки ClickHouse, а `raw_lines` при
   включённой валидации разделяется по запятой без CSV-кавычек. Перед откатом на старый бинарь

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use rouse_codec::native_scan::NativeRejectReason;
 use rouse_store::Checkpoint;
 use rouse_telemetry::{
     Counter, Gauge, ProcessCollector, Registry, render_counter, render_counter_family,
@@ -114,6 +115,8 @@ struct TelemetryInner {
     delivery_ch_transient: Counter,
     delivery_ch_backpressure: Counter,
     delivery_attempt_duration: Histogram,
+    delivery_native_dropped: [Counter; 4],
+    delivery_native_accepted: Counter,
 
     wal_pending_batches: Gauge,
     wal_pending_bytes: Gauge,
@@ -155,6 +158,8 @@ impl Default for TelemetryInner {
             delivery_ch_transient: Counter::new(),
             delivery_ch_backpressure: Counter::new(),
             delivery_attempt_duration: Histogram::new(DELIVERY_ATTEMPT_BUCKETS),
+            delivery_native_dropped: std::array::from_fn(|_| Counter::new()),
+            delivery_native_accepted: Counter::new(),
             wal_pending_batches: Gauge::new(),
             wal_pending_bytes: Gauge::new(),
             wal_dlq_batches: Gauge::new(),
@@ -246,6 +251,16 @@ impl Telemetry {
     /// Увеличивает счётчик успешно доставленных батчей на `count` (пакетное подтверждение).
     pub fn inc_delivery_delivered_by(&self, count: u64) {
         self.inner.delivery_delivered.add(count);
+    }
+
+    /// Увеличивает счётчик отброшенных post-WAL фильтром Native пакетов по bounded `reason`.
+    pub fn inc_delivery_native_dropped(&self, reason: NativeRejectReason) {
+        self.inner.delivery_native_dropped[reason.index()].inc();
+    }
+
+    /// Увеличивает счётчик Native пакетов, прошедших post-WAL фильтр в склейку/доставку.
+    pub fn inc_delivery_native_accepted(&self) {
+        self.inner.delivery_native_accepted.inc();
     }
 
     /// Учитывает флаш группы из буфера coalescer'а по индексу причины (`0..5`).
@@ -480,6 +495,32 @@ impl Telemetry {
             "rouse_delivery_attempt_duration_seconds",
             "Duration of a single ClickHouse or Edge delivery attempt",
             &[(&[], &inner.delivery_attempt_duration)],
+        );
+        let native_drop_samples: Vec<_> = NativeRejectReason::ALL
+            .iter()
+            .map(|reason| {
+                (
+                    [("reason", reason.as_str())],
+                    inner.delivery_native_dropped[reason.index()].get(),
+                )
+            })
+            .collect();
+        let native_drop_refs: Vec<_> = native_drop_samples
+            .iter()
+            .map(|(labels, value)| (labels.as_slice(), *value))
+            .collect();
+        render_counter_family(
+            &mut out,
+            "rouse_delivery_native_dropped_total",
+            "Total number of post-WAL Native packets dropped by layout filter without CH/DLQ send, by bounded reason",
+            &native_drop_refs,
+        );
+        render_counter(
+            &mut out,
+            "rouse_delivery_native_accepted_total",
+            "Total number of post-WAL Native packets that passed layout filter into coalesce or direct delivery",
+            &[],
+            inner.delivery_native_accepted.get(),
         );
 
         render_gauge_u64(

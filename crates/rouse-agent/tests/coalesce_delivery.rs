@@ -690,11 +690,21 @@ async fn permanent_merged_failure_falls_back_and_dlqs_only_poison() {
 #[tokio::test]
 async fn native_passthrough_without_row_count_is_sent_without_coalesce_wait() {
     let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
-    let bodies = [
-        Bytes::from_static(b"native-body-1"),
-        Bytes::from_static(b"native-body-2"),
-        Bytes::from_static(b"native-body-3"),
-    ];
+    // Валидные мультиблочные Native пакеты с разными наборами колонок -> Direct passthrough без склейки.
+    let block = |name: &[u8], val: u64| {
+        let mut b = vec![1u8, 1u8, name.len() as u8];
+        b.extend_from_slice(name);
+        b.push(6);
+        b.extend_from_slice(b"UInt64");
+        b.extend_from_slice(&val.to_le_bytes());
+        b
+    };
+    let make_direct = |i: u64| {
+        let mut b = block(b"a", i * 2);
+        b.extend_from_slice(&block(b"b", i * 2 + 1));
+        Bytes::from(b)
+    };
+    let bodies = [make_direct(1), make_direct(2), make_direct(3)];
     let mut ids = Vec::new();
     for body in &bodies {
         ids.push(append_raw(&outbox, PayloadFormat::Native, 0, body.clone()).await);

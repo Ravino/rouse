@@ -19,6 +19,10 @@ use bytes::{Bytes, BytesMut};
 use rouse_codec::arrow::{decode_arrow_ipc, field_ch_type};
 use rouse_codec::ch_type::CH_TYPE_METADATA_KEY;
 use rouse_codec::clickhouse::encode_clickhouse_batch;
+use rouse_codec::native_scan::{
+    NativeBuildError, NativeColumnInput, NativeDataRef, NativeDisposition, NativeScanResult,
+    NativeValueSpan, build_native_block, scan_native,
+};
 use rouse_core::{
     BatchId, BatchMetadata, Compression, Generation, PayloadFormat, PinnedRoute, RouteTarget,
 };
@@ -31,6 +35,8 @@ use crate::ingress::{trim_ndjson_chunk, trim_values_chunk};
 
 const MERGED_TOKEN_DOMAIN: &[u8] = b"rouse-coalesce-v1\0";
 const MERGED_RAW_TOKEN_DOMAIN: &[u8] = b"rouse-coalesce-raw-v1\0";
+const MERGED_NATIVE_TOKEN_DOMAIN: &[u8] = b"rouse-coalesce-native-v1\0";
+const NATIVE_SCHEMA_DOMAIN: &[u8] = b"rouse-coalesce-native-schema-v1\0";
 const SCHEMA_FINGERPRINT_DOMAIN: &[u8] = b"rouse-coalesce-schema-v1\0";
 
 /// Причина вытеснения открытой группы из буфера coalescer'а (метка `reason` метрики флашей).
@@ -82,6 +88,7 @@ pub(super) enum CoalesceMode {
     RawValues,
     RawRowBinary,
     RawJsonEachRow,
+    Native,
 }
 
 /// Эффективные пороги группы после применения `routes.<stream>.batching` поверх глобального
@@ -315,6 +322,125 @@ enum GroupPayload {
         batches: Vec<RecordBatch>,
     },
     Raw,
+    Native(NativeGroupData),
+}
+
+/// Сегментные дескрипторы участников одной Native-группы в каноническом (отсортированном) порядке колонок.
+///
+/// Не копирует сами данные значений: хранит `Bytes`-ссылки на исходные пакеты участников и диапазоны спанов.
+/// Освобождается вместе с `FlushedGroup`/`SplitLayout` по завершении задачи доставки группы.
+#[derive(Clone)]
+pub(super) struct NativeGroupData {
+    headers: Vec<Bytes>,
+    payloads: Vec<Bytes>,
+    /// `spans_by_col[col_idx][entry_idx]` = спаны этой колонки по всем блокам участника в их порядке.
+    spans_by_col: Vec<Vec<Vec<NativeValueSpan>>>,
+    rows: Vec<u64>,
+}
+
+fn native_fingerprint(buf: &[u8], scan: &NativeScanResult) -> BatchId {
+    let mut material = Vec::with_capacity(64);
+    material.extend_from_slice(NATIVE_SCHEMA_DOMAIN);
+    if let Some(first) = scan.blocks.first() {
+        for col in &first.columns {
+            let name = buf.get(col.name.clone()).unwrap_or(&[]);
+            let ty = buf.get(col.ch_type.clone()).unwrap_or(&[]);
+            append_len_prefixed(&mut material, name);
+            append_len_prefixed(&mut material, ty);
+        }
+    }
+    BatchId::from_dedup_key(&material)
+}
+
+fn native_col_names(buf: &[u8], scan: &NativeScanResult) -> Vec<String> {
+    scan.blocks
+        .first()
+        .map(|b| {
+            b.columns
+                .iter()
+                .map(|c| {
+                    String::from_utf8_lossy(buf.get(c.name.clone()).unwrap_or(&[])).into_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl NativeGroupData {
+    fn from_scan(entry: &OutboxEntry, scan: &NativeScanResult) -> Self {
+        let mut s = Self {
+            headers: Vec::new(),
+            payloads: Vec::new(),
+            spans_by_col: Vec::new(),
+            rows: Vec::new(),
+        };
+        if let Some(first) = scan.blocks.first() {
+            s.headers = first
+                .columns
+                .iter()
+                .map(|c| entry.payload.slice(c.header.clone()))
+                .collect();
+            for _ in 0..first.columns.len() {
+                s.spans_by_col.push(Vec::new());
+            }
+        }
+        s.append(&entry.payload, scan);
+        s
+    }
+
+    fn append(&mut self, payload: &Bytes, scan: &NativeScanResult) {
+        self.payloads.push(payload.clone());
+        self.rows.push(scan.total_rows);
+        for (c, col_spans) in self.spans_by_col.iter_mut().enumerate() {
+            let mut per_blocks: Vec<NativeValueSpan> = Vec::with_capacity(scan.blocks.len());
+            for blk in &scan.blocks {
+                if let Some(col) = blk.columns.get(c) {
+                    per_blocks.push(col.span.clone());
+                }
+            }
+            col_spans.push(per_blocks);
+        }
+    }
+
+    /// Собирает валидный одноблочный Native-пакет из участников диапазона `[i, j)`.
+    fn build_range(&self, i: usize, j: usize) -> Result<(Bytes, u64), NativeBuildError> {
+        if i >= j || j > self.rows.len() {
+            return Err(NativeBuildError::OutOfBounds);
+        }
+        let num_rows = self.rows[i..j]
+            .iter()
+            .try_fold(0u64, |acc, &r| acc.checked_add(r))
+            .ok_or(NativeBuildError::Overflow)?;
+        let mut inputs: Vec<NativeColumnInput<'_>> = Vec::with_capacity(self.headers.len());
+        for c in 0..self.headers.len() {
+            let Some(header) = self.headers.get(c) else {
+                return Err(NativeBuildError::OutOfBounds);
+            };
+            let mut segments: Vec<NativeDataRef<'_>> = Vec::new();
+            if let Some(by_entry) = self.spans_by_col.get(c) {
+                for k in i..j {
+                    let payload = self
+                        .payloads
+                        .get(k)
+                        .map(Bytes::as_ref)
+                        .ok_or(NativeBuildError::OutOfBounds)?;
+                    if let Some(block_spans) = by_entry.get(k) {
+                        for sp in block_spans {
+                            segments.push(NativeDataRef {
+                                buf: payload,
+                                span: sp,
+                            });
+                        }
+                    }
+                }
+            }
+            inputs.push(NativeColumnInput {
+                header: header.as_ref(),
+                segments,
+            });
+        }
+        build_native_block(num_rows, &inputs).map(|b| (b, num_rows))
+    }
 }
 
 /// Группа кадров, извлечённая из буфера открытых групп и готовая к слиянию.
@@ -380,6 +506,7 @@ impl FlushedGroup {
             ids.sort_unstable();
             let domain: &[u8] = match self.mode {
                 CoalesceMode::Arrow => MERGED_TOKEN_DOMAIN,
+                CoalesceMode::Native => MERGED_NATIVE_TOKEN_DOMAIN,
                 _ => MERGED_RAW_TOKEN_DOMAIN,
             };
             let mut material =
@@ -453,6 +580,39 @@ impl FlushedGroup {
                     insert_format: None,
                     skip_empty_insert: encoded.rows == 0,
                     split_layout,
+                })
+            }
+            GroupPayload::Native(native) => {
+                metadata.format = PayloadFormat::Native;
+                if entries.len() == 1 {
+                    // Группа из одного участника сохраняет исходные байты пакета и его batch_id/dedup.
+                    let rows = native.rows.first().copied().unwrap_or(metadata.row_count);
+                    metadata.row_count = rows;
+                    metadata.uncompressed_bytes = entries[0].payload.len() as u64;
+                    return Ok(MergedUnitData {
+                        metadata,
+                        payload: entries[0].payload.clone(),
+                        columns: None,
+                        insert_format: None,
+                        skip_empty_insert: false,
+                        split_layout: None,
+                    });
+                }
+                let Ok((built, num_rows)) = native.build_range(0, entries.len()) else {
+                    tracing::warn!(
+                        "сборка merged Native блока не удалась; fallback на одиночные кадры"
+                    );
+                    return Err(entries.clone());
+                };
+                metadata.row_count = num_rows;
+                metadata.uncompressed_bytes = built.len() as u64;
+                Ok(MergedUnitData {
+                    metadata,
+                    payload: built,
+                    columns: None,
+                    insert_format: None,
+                    skip_empty_insert: false,
+                    split_layout: Some(SplitLayout::Native(native.clone())),
                 })
             }
             GroupPayload::Raw => {
@@ -551,7 +711,7 @@ impl FlushedGroup {
                             split_layout,
                         })
                     }
-                    CoalesceMode::Arrow => Err(entries.clone()),
+                    CoalesceMode::Arrow | CoalesceMode::Native => Err(entries.clone()),
                 }
             }
         }
@@ -578,6 +738,8 @@ pub(super) enum SplitLayout {
         row_offsets: Vec<usize>,
         batch: RecordBatch,
     },
+    /// Дескрипторы участников Native-группы: подкуски пересобираются `build_range`, а не байтовым срезом.
+    Native(NativeGroupData),
     /// Начало каждого чанка `(…)` внутри `body`; перед каждым чанком с индексом > 0 стоит ровно `,`.
     RawValues {
         chunk_starts: Vec<usize>,
@@ -595,6 +757,8 @@ pub(super) enum SplitLayout {
 pub(super) enum SplitSlice {
     Raw(Bytes),
     Arrow(RecordBatch),
+    /// Пересобранный валидный Native-блок половины участников и его точное число строк.
+    Native(Bytes, u64),
 }
 
 impl SplitLayout {
@@ -604,6 +768,13 @@ impl SplitLayout {
             return None;
         }
         match self {
+            Self::Native(data) => {
+                if j > data.rows.len() {
+                    return None;
+                }
+                let (built, rows) = data.build_range(i, j).ok()?;
+                Some(SplitSlice::Native(built, rows))
+            }
             Self::Arrow { row_offsets, batch } => {
                 let &start = row_offsets.get(i)?;
                 let &end = row_offsets.get(j)?;
@@ -733,6 +904,7 @@ impl OpenGroup {
                 Some(c),
             ) => canonical_schema.as_ref() == c.schema.as_ref(),
             (GroupPayload::Raw, None) => true,
+            (GroupPayload::Native(_), None) => true,
             _ => false,
         }
     }
@@ -758,6 +930,41 @@ impl OpenGroup {
             self.unknown_rows_count += 1;
         } else {
             self.rows_total = self.rows_total.saturating_add(entry.metadata.row_count);
+        }
+        self.entries.push(entry);
+    }
+
+    fn new_native(
+        columns: Arc<[String]>,
+        entry: OutboxEntry,
+        scan: &NativeScanResult,
+        limits: GroupLimits,
+        max_wait: Duration,
+        now: Instant,
+    ) -> Self {
+        let bytes_total = entry.payload.len() as u64;
+        let rows_total = scan.total_rows;
+        let data = NativeGroupData::from_scan(&entry, scan);
+        Self {
+            mode: CoalesceMode::Native,
+            columns,
+            entries: vec![entry],
+            payload: GroupPayload::Native(data),
+            rows_total,
+            unknown_rows_count: 0,
+            bytes_total,
+            deadline: now + max_wait,
+            limits,
+        }
+    }
+
+    fn push_native(&mut self, entry: OutboxEntry, scan: &NativeScanResult) {
+        self.bytes_total = self
+            .bytes_total
+            .saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
+        self.rows_total = self.rows_total.saturating_add(scan.total_rows);
+        if let GroupPayload::Native(data) = &mut self.payload {
+            data.append(&entry.payload, scan);
         }
         self.entries.push(entry);
     }
@@ -890,6 +1097,18 @@ impl CoalesceBuffer {
         }
 
         if !is_raw_batchable(&entry) {
+            if entry.body_kind == BodyKind::Standard
+                && entry.metadata.format == PayloadFormat::Native
+            {
+                return self.add_native(
+                    entry,
+                    limits,
+                    limits_hash,
+                    eff.max_wait_ms,
+                    global_cfg,
+                    route_hint,
+                );
+            }
             return CoalesceAdd::Direct(Box::new(entry));
         }
         let (mode, key_format) = match (entry.body_kind, entry.metadata.format) {
@@ -962,6 +1181,73 @@ impl CoalesceBuffer {
                 self.evict_oldest(&mut flushed);
             }
             let group = OpenGroup::new_raw(mode, raw_columns, entry, limits, max_wait, now);
+            self.groups.insert(key.clone(), group);
+            self.buffered_bytes = self.buffered_bytes.saturating_add(added_bytes);
+        }
+
+        self.check_group_thresholds(&key, now, &mut flushed);
+        self.enforce_global_byte_cap(global_cfg, &mut flushed);
+        CoalesceAdd::Buffered(flushed)
+    }
+
+    fn add_native(
+        &mut self,
+        entry: OutboxEntry,
+        limits: GroupLimits,
+        limits_hash: u64,
+        max_wait_ms: u64,
+        global_cfg: &BatchingConfig,
+        route_hint: Option<(String, Option<u32>)>,
+    ) -> CoalesceAdd {
+        // Повторный скан уже лежащих в WAL кадров (ingress сканер не гоняет); битые кадры сюда
+        // обычно уже отфильтрованы в `DeliveryLoop`, но страховка возвращает их как Direct.
+        let Ok(scan) = scan_native(&entry.payload) else {
+            return CoalesceAdd::Direct(Box::new(entry));
+        };
+        if scan.disposition != NativeDisposition::Coalesce || scan.total_rows == 0 {
+            return CoalesceAdd::Direct(Box::new(entry));
+        }
+        let names: Arc<[String]> = Arc::from(native_col_names(&entry.payload, &scan));
+        let fingerprint = native_fingerprint(&entry.payload, &scan);
+        let key = CoalesceKey::new(
+            &entry.metadata,
+            CoalesceMode::Native,
+            PayloadFormat::Native,
+            fingerprint,
+            names.clone(),
+            limits_hash,
+            route_hint,
+        );
+        let added_bytes = u64::try_from(entry.payload.len()).unwrap_or(u64::MAX);
+        if added_bytes >= limits.max_bytes {
+            let mut flushed = Vec::new();
+            if self.groups.contains_key(&key) {
+                self.remove_group(&key, &mut flushed, FlushReason::Bytes);
+            }
+            return CoalesceAdd::FlushedAndDirect(flushed, Box::new(entry));
+        }
+
+        let max_wait = Duration::from_millis(max_wait_ms.max(1));
+        let now = Instant::now();
+        let mut flushed = Vec::new();
+        let compatible_existing = self
+            .groups
+            .get(&key)
+            .is_some_and(|group| group.can_append(&entry, None));
+        if !compatible_existing && self.groups.contains_key(&key) {
+            self.remove_group(&key, &mut flushed, FlushReason::Pressure);
+        }
+        if compatible_existing {
+            if let Some(group) = self.groups.get_mut(&key) {
+                group.push_native(entry, &scan);
+                self.buffered_bytes = self.buffered_bytes.saturating_add(added_bytes);
+            }
+        } else {
+            let max_open = global_cfg.max_open_groups.max(1);
+            if !self.groups.contains_key(&key) && self.groups.len() >= max_open {
+                self.evict_oldest(&mut flushed);
+            }
+            let group = OpenGroup::new_native(names, entry, &scan, limits, max_wait, now);
             self.groups.insert(key.clone(), group);
             self.buffered_bytes = self.buffered_bytes.saturating_add(added_bytes);
         }
@@ -2040,5 +2326,331 @@ mod tests {
             batch: batch.clone(),
         };
         assert!(inverted.slice(&m.payload, 1, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use rouse_codec::native_scan::{NativeColumnSpan, NativeSpanKind};
+    use rouse_core::{BundleHash, SchemaId};
+
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    /// Один блок с колонками `a UInt64` и `b String` (либо переставленными в обратном порядке).
+    fn ab_packet(rows: &[(u64, &str)], a_first: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_varint(&mut out, 2);
+        push_varint(&mut out, rows.len() as u64);
+        let col_a = |out: &mut Vec<u8>| {
+            push_varint(out, 1);
+            out.push(b'a');
+            push_varint(out, 6);
+            out.extend_from_slice(b"UInt64");
+            for (id, _) in rows {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        };
+        let col_b = |out: &mut Vec<u8>| {
+            push_varint(out, 1);
+            out.push(b'b');
+            push_varint(out, 6);
+            out.extend_from_slice(b"String");
+            for (_, s) in rows {
+                push_varint(out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            }
+        };
+        if a_first {
+            col_a(&mut out);
+            col_b(&mut out);
+        } else {
+            col_b(&mut out);
+            col_a(&mut out);
+        }
+        out
+    }
+
+    fn n_entry(seq: u64, target: RouteTarget, payload: Vec<u8>) -> OutboxEntry {
+        OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: BatchId::from_dedup_key(&seq.to_le_bytes()),
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(0),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.native_t".to_owned(),
+                target,
+                format: PayloadFormat::Native,
+                compression: Compression::None,
+                row_count: 0, // как после HTTP ingress до нормализации строк
+                uncompressed_bytes: payload.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from(payload),
+            sequence: seq,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: Vec::new(),
+            body_kind: BodyKind::Standard,
+        }
+    }
+
+    fn cfg() -> BatchingConfig {
+        BatchingConfig {
+            enabled: true,
+            max_rows: 100_000,
+            max_bytes: 64 << 20,
+            max_wait_ms: 60_000,
+            max_buffered_bytes: 256 << 20,
+            max_open_groups: 128,
+        }
+    }
+
+    /// Возвращает Vec строковых значений одной плоской колонки (`UInt64` или `String`).
+    fn flat_values(buf: &[u8], col: &NativeColumnSpan) -> Vec<String> {
+        let ty = std::str::from_utf8(&buf[col.ch_type.clone()]).unwrap();
+        let NativeSpanKind::Flat = &col.span.kind else {
+            panic!("expected flat")
+        };
+        if ty == "UInt64" {
+            buf[col.data_range()]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c).to_string())
+                .collect()
+        } else {
+            let mut pos = col.span.range.start;
+            let end = col.span.range.end;
+            let mut out = Vec::new();
+            while pos < end {
+                let mut len = 0usize;
+                let mut shift = 0;
+                loop {
+                    let b = buf[pos];
+                    pos += 1;
+                    len |= ((b & 0x7f) as usize) << shift;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                out.push(String::from_utf8(buf[pos..pos + len].to_vec()).unwrap());
+                pos += len;
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn permuted_native_headers_merge_values_aligned_by_name() {
+        let mut buffer = CoalesceBuffer::default();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let rows_spec = [(11u64, "one"), (22, "two"), (33, "three"), (44, "four")];
+        for (i, &(id, s)) in rows_spec.iter().enumerate() {
+            let pkt = ab_packet(&[(id, s)], i % 2 == 0);
+            let e = n_entry(i as u64 + 1, RouteTarget::DefaultPool, pkt);
+            let res = buffer.add(e, &c, eff, PayloadFormat::Native, None);
+            assert!(matches!(res, CoalesceAdd::Buffered(ref v) if v.is_empty()));
+        }
+        assert_eq!(
+            buffer.len(),
+            1,
+            "одинаковый набор колонок в разном порядке даёт одну группу"
+        );
+        let flushed = buffer.flush_all();
+        assert_eq!(flushed.len(), 1);
+        let data = flushed[0].encode(PayloadFormat::Native).unwrap();
+        assert_eq!(data.metadata.format, PayloadFormat::Native);
+        assert_eq!(data.metadata.row_count, 4);
+        assert!(
+            data.columns.is_none(),
+            "Native merged не несёт список колонок SQL"
+        );
+        assert!(data.insert_format.is_none());
+        assert!(data.split_layout.is_some());
+
+        let scan = scan_native(&data.payload).unwrap();
+        assert_eq!(scan.blocks.len(), 1);
+        assert_eq!(scan.total_rows, 4);
+        let cols = &scan.blocks[0].columns;
+        // Канонический порядок: a, b. Заголовок колонки a взят verbatim из первого встречного пакета.
+        let names: Vec<&[u8]> = cols.iter().map(|c| &data.payload[c.name.clone()]).collect();
+        assert_eq!(names, vec![b"a".as_slice(), b"b".as_slice()]);
+        assert_eq!(
+            flat_values(&data.payload, &cols[0]),
+            ["11", "22", "33", "44"]
+        );
+        assert_eq!(
+            flat_values(&data.payload, &cols[1]),
+            ["one", "two", "three", "four"]
+        );
+
+        // Подблоки сплиттера пересобираются с одной шапкой и правильными строками.
+        let layout = data.split_layout.as_ref().unwrap();
+        let Some(SplitSlice::Native(left_b, left_rows)) = layout.slice(&data.payload, 0, 2) else {
+            panic!("expected left Native slice")
+        };
+        let Some(SplitSlice::Native(right_b, right_rows)) = layout.slice(&data.payload, 2, 4)
+        else {
+            panic!("expected right Native slice")
+        };
+        assert_eq!((left_rows, right_rows), (2, 2));
+        let ls = scan_native(&left_b).unwrap();
+        let rs = scan_native(&right_b).unwrap();
+        assert_eq!(ls.blocks.len(), 1);
+        assert_eq!(rs.blocks.len(), 1);
+        assert_eq!(flat_values(&left_b, &ls.blocks[0].columns[0]), ["11", "22"]);
+        assert_eq!(
+            flat_values(&right_b, &rs.blocks[0].columns[1]),
+            ["three", "four"]
+        );
+        assert!(layout.slice(&data.payload, 4, 2).is_none());
+        assert!(layout.slice(&data.payload, 0, 5).is_none());
+
+        // Группа из 1 участника при flush сохраняет исходные байты пакета и batch_id.
+        let mut b1 = CoalesceBuffer::default();
+        let orig = ab_packet(&[(99, "solo")], false);
+        let e1 = n_entry(77, RouteTarget::DefaultPool, orig.clone());
+        let orig_id = e1.metadata.batch_id;
+        let _ = b1.add(e1, &c, eff, PayloadFormat::Native, None);
+        let f1 = b1.flush_all();
+        let m1 = f1[0].encode(PayloadFormat::Native).unwrap();
+        assert_eq!(m1.payload.as_ref(), orig.as_slice());
+        assert_eq!(m1.metadata.batch_id, orig_id);
+        assert!(m1.split_layout.is_none());
+    }
+
+    #[test]
+    fn native_subsets_and_shards_stay_in_separate_groups_and_multi_block_sums_rows() {
+        let mut buffer = CoalesceBuffer::default();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        let ab = ab_packet(&[(1, "x")], true);
+        // Пакет с одной колонкой a:
+        let a_only = {
+            let mut v = vec![1u8, 1u8, 1u8, b'a', 6u8];
+            v.extend_from_slice(b"UInt64");
+            v.extend_from_slice(&5u64.to_le_bytes());
+            v
+        };
+        // Мультиблочный пакет: два блока одного набора {a,b} в разном порядке (1 + 2 строки).
+        let mut multi = ab_packet(&[(10, "p")], true);
+        multi.extend_from_slice(&ab_packet(&[(20, "q"), (30, "r")], false));
+
+        let _ = buffer.add(
+            n_entry(1, RouteTarget::DefaultPool, ab),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        let _ = buffer.add(
+            n_entry(2, RouteTarget::DefaultPool, a_only),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        let _ = buffer.add(
+            n_entry(3, RouteTarget::Shard(1), ab_packet(&[(2, "y")], false)),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        let _ = buffer.add(
+            n_entry(4, RouteTarget::Shard(2), multi),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        assert_eq!(
+            buffer.len(),
+            4,
+            "разные подмножества и разные шарды не смешиваются"
+        );
+
+        // Слияние двух мультиблочных/одноблочных пакетов одного набора {a,b} в группе Shard(1).
+        let mut b2 = CoalesceBuffer::default();
+        let _ = b2.add(
+            n_entry(5, RouteTarget::Shard(1), ab_packet(&[(1, "x")], true)),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        let mut multi2 = ab_packet(&[(10, "p")], false);
+        multi2.extend_from_slice(&ab_packet(&[(20, "q"), (30, "r")], true));
+        let _ = b2.add(
+            n_entry(6, RouteTarget::Shard(1), multi2),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        assert_eq!(b2.len(), 1);
+        let fl = b2.flush_all();
+        let m = fl[0].encode(PayloadFormat::Native).unwrap();
+        assert_eq!(
+            m.metadata.row_count, 4,
+            "1 + (1 + 2) строк из всех блоков всех участников"
+        );
+        let s = scan_native(&m.payload).unwrap();
+        assert_eq!(s.blocks.len(), 1);
+        assert_eq!(s.blocks[0].num_rows, 4);
+        assert_eq!(
+            flat_values(&m.payload, &s.blocks[0].columns[0]),
+            ["1", "10", "20", "30"]
+        );
+        assert_eq!(
+            flat_values(&m.payload, &s.blocks[0].columns[1]),
+            ["x", "p", "q", "r"]
+        );
+    }
+
+    #[test]
+    fn invalid_or_direct_disposition_native_in_buffer_is_direct() {
+        let mut buffer = CoalesceBuffer::default();
+        let c = cfg();
+        let eff = EffectiveBatching::from_global(&c);
+        // Мусорные байты -> Direct (страховка; основной отброс происходит в DeliveryLoop).
+        let bad = buffer.add(
+            n_entry(1, RouteTarget::DefaultPool, b"garbage".to_vec()),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        assert!(matches!(bad, CoalesceAdd::Direct(_)));
+        // Tuple тип -> сканер UnsupportedType -> Direct в буфере (DeliveryLoop отбросит до буфера).
+        let tuple_hex =
+            "01030163145475706c652855496e74382c20537472696e6729000102027430027431027432";
+        let mut bytes = Vec::new();
+        for i in (0..tuple_hex.len()).step_by(2) {
+            bytes.push(u8::from_str_radix(&tuple_hex[i..i + 2], 16).unwrap());
+        }
+        let tup = buffer.add(
+            n_entry(2, RouteTarget::DefaultPool, bytes),
+            &c,
+            eff,
+            PayloadFormat::Native,
+            None,
+        );
+        assert!(matches!(tup, CoalesceAdd::Direct(_)));
     }
 }

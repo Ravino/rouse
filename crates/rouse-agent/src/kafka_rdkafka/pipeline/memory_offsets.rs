@@ -569,6 +569,60 @@ mod tests {
         assert_eq!(next_offset(&tracker, &p), Some(4));
     }
 
+    #[tokio::test]
+    async fn dropped_native_batch_ack_resolves_kafka_offsets_past_bad_hole() {
+        let outbox = std::sync::Arc::new(InMemoryOutbox::new(1 << 20));
+        let tracker = MemoryCommitTracker::new();
+        let _reg = attach_memory_listener(&outbox, &tracker);
+        let p = part(0);
+
+        let good1 = BatchId::new();
+        let bad = BatchId::new();
+        let good2 = BatchId::new();
+        for (id, off) in [(good1, 10), (bad, 11), (good2, 12)] {
+            tracker.register_batch(id, &pairs(0, &[off]));
+            let mut e = new_test_entry();
+            e.metadata.batch_id = id;
+            e.metadata.format = PayloadFormat::Native;
+            outbox.append(e).await.unwrap();
+        }
+        assert_eq!(next_offset(&tracker, &p), Some(10));
+
+        // Хороший первый кадр доставлен в CH.
+        outbox.mark_delivered(good1).await.unwrap();
+        assert_eq!(next_offset(&tracker, &p), Some(11));
+
+        // Битый второй кадр отброшен post-WAL фильтром и снят тем же mark_delivered_many:
+        // Kafka offset 11 разрешается, несмотря на то что good2 (offset 12) ещё не доставлен (застрял в ретраях).
+        outbox.mark_delivered_many(&[bad]).await.unwrap();
+        assert_eq!(
+            next_offset(&tracker, &p),
+            Some(12),
+            "отброшенный и подтверждённый кадр не держит дырку в коммите Kafka offsets"
+        );
+        assert_eq!(
+            tracker.pending_offset_count(),
+            1,
+            "открыт только ещё не доставленный good2"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+        assert_eq!(
+            outbox.checkpoint().await.unwrap().dlq_count,
+            0,
+            "отброс идёт без DLQ"
+        );
+
+        // Повторный ack битого кадра идемпотентен и не двигает offsets назад/случайно.
+        outbox.mark_delivered(bad).await.unwrap();
+        assert_eq!(next_offset(&tracker, &p), Some(12));
+
+        // После доставки good2 все offsets партиции разрешены (следующий next_offset = 13).
+        outbox.mark_delivered(good2).await.unwrap();
+        assert_eq!(tracker.pending_offset_count(), 0);
+        assert_eq!(next_offset(&tracker, &p), Some(13));
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+    }
+
     fn new_test_entry() -> NewOutboxEntry {
         NewOutboxEntry {
             metadata: BatchMetadata {

@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use rouse_codec::arrow::decode_arrow_ipc;
 use rouse_codec::clickhouse::encode_clickhouse_batch;
+use rouse_codec::native_scan::{NativeRejectReason, scan_native};
 use rouse_core::{
     AckStatus, BatchId, BatchMetadata, BundleHash, Compression, PayloadFormat, StorageBackend,
 };
@@ -36,6 +37,42 @@ use self::coalesce::{
     CoalesceAdd, CoalesceBuffer, EffectiveBatching, FlushedGroup, MergedUnitData, SplitLayout,
     SplitSlice, append_len_prefixed, is_raw_batchable,
 };
+
+/// Окна rate-limit логов отброшенных Native пакетов: не чаще 1 строки в секунду на `reason` на процесс.
+static NATIVE_DROP_LOG_WINDOW_SEC: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+struct DroppedNative {
+    batch_id: BatchId,
+    sequence: u64,
+    reason: NativeRejectReason,
+    offset: usize,
+    payload_len: usize,
+    stream: String,
+}
+
+fn is_native_wire(entry: &OutboxEntry) -> bool {
+    entry.body_kind == BodyKind::Standard && entry.metadata.format == PayloadFormat::Native
+}
+
+fn should_log_native_drop(reason: NativeRejectReason) -> bool {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if now_sec == 0 {
+        return false;
+    }
+    let slot = &NATIVE_DROP_LOG_WINDOW_SEC[reason.index()];
+    let prev = slot.load(Ordering::Relaxed);
+    now_sec > prev
+        && slot
+            .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
 
 /// Верхний предел базовой паузы перед повторным чтением Outbox после исчерпания попыток.
 /// Ограничивает шторм запросов к недоступному ClickHouse при небольшом `max_attempts`,
@@ -448,15 +485,35 @@ where
             }
 
             let mut spawned = 0usize;
+            let mut dropped: Vec<DroppedNative> = Vec::new();
             for entry in entries {
                 let batch_id = entry.metadata.batch_id;
                 let sequence = entry.sequence;
+                cursor.from_sequence = sequence.saturating_add(1);
+                if is_native_wire(&entry) {
+                    match scan_native(&entry.payload) {
+                        Ok(_) => {
+                            if let Some(t) = &self.telemetry {
+                                t.inc_delivery_native_accepted();
+                            }
+                        }
+                        Err(scan_err) => {
+                            dropped.push(DroppedNative {
+                                batch_id,
+                                sequence,
+                                reason: scan_err.reason,
+                                offset: scan_err.offset,
+                                payload_len: entry.payload.len(),
+                                stream: entry.metadata.stream.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 if !pending_ids.insert(batch_id) {
                     // Уже обрабатывается in-flight задачей: безопасно пропускаем до её завершения.
-                    cursor.from_sequence = sequence.saturating_add(1);
                     continue;
                 }
-                cursor.from_sequence = sequence.saturating_add(1);
                 active += 1;
                 spawned += 1;
                 let outbox = self.outbox.clone();
@@ -513,6 +570,9 @@ where
                     };
                     (batch_id, sequence, completion)
                 });
+            }
+            if let Some(min_seq) = self.ack_dropped_native(&dropped).await {
+                cursor.from_sequence = cursor.from_sequence.min(min_seq);
             }
             if spawned == 0 && active > 0 {
                 tokio::select! {
@@ -739,18 +799,41 @@ where
                 }
             }
 
+            let mut dropped_native: Vec<DroppedNative> = Vec::new();
             for entry in entries {
                 cursor.from_sequence = entry.sequence.saturating_add(1);
                 if pending_ids.contains(&entry.metadata.batch_id) {
                     // Уже в open_groups/ready_groups/fallback_queue или in-flight задаче.
                     continue;
                 }
+                if is_native_wire(&entry) {
+                    match scan_native(&entry.payload) {
+                        Ok(_) => {
+                            if let Some(t) = &self.telemetry {
+                                t.inc_delivery_native_accepted();
+                            }
+                        }
+                        Err(scan_err) => {
+                            dropped_native.push(DroppedNative {
+                                batch_id: entry.metadata.batch_id,
+                                sequence: entry.sequence,
+                                reason: scan_err.reason,
+                                offset: scan_err.offset,
+                                payload_len: entry.payload.len(),
+                                stream: entry.metadata.stream.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 pending_ids.insert(entry.metadata.batch_id);
 
                 // Для legacy-записей без pinned_route фиксируем фактический пул/бакет в ключе,
                 // чтобы кадры разных hash-бакетов не попали в одну merged группу.
                 let mut route_hint = None;
-                if (entry.metadata.format == PayloadFormat::ArrowIpc || is_raw_batchable(&entry))
+                if (entry.metadata.format == PayloadFormat::ArrowIpc
+                    || is_raw_batchable(&entry)
+                    || is_native_wire(&entry))
                     && entry.metadata.pinned_route.is_none()
                     && let Some(router) = &self.router
                 {
@@ -810,6 +893,10 @@ where
                     }
                 }
             }
+            if let Some(min_seq) = self.ack_dropped_native(&dropped_native).await {
+                cursor.from_sequence = cursor.from_sequence.min(min_seq);
+                reread.backoff_needed = true;
+            }
             self.update_batching_gauges(&buffer);
         }
 
@@ -864,6 +951,55 @@ where
             drain_cancel.cancel();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    /// Терминально снимает отброшенные фильтром Native кадры из Outbox через `mark_delivered_many`
+    /// (тот же путь, что у доставленных: снимает запись из `memory`, продвигает WAL checkpoint,
+    /// идемпотентно помечает Delivered в WAL и через `completion_listener` снимает Kafka offsets).
+    ///
+    /// Возвращает `None`, если все кадры сняты (и метрики `dropped` увеличены ровно на 1 на кадр).
+    /// При отмене/останове/невозможности записи в Outbox возвращает `Some(min_sequence)` ещё не
+    /// подтверждённых кадров для отката курсора — они остаются `Pending` и будут перечитаны позже.
+    async fn ack_dropped_native(&self, dropped: &[DroppedNative]) -> Option<u64> {
+        if dropped.is_empty() {
+            return None;
+        }
+        let mut min_seq = dropped.iter().map(|d| d.sequence).min().unwrap_or(0);
+        let ids: Vec<BatchId> = dropped.iter().map(|d| d.batch_id).collect();
+        loop {
+            match self.outbox.mark_delivered_many(&ids).await {
+                Ok(()) => {
+                    for d in dropped {
+                        if let Some(t) = &self.telemetry {
+                            t.inc_delivery_native_dropped(d.reason);
+                        }
+                        if should_log_native_drop(d.reason) {
+                            tracing::warn!(
+                                batch_id = %d.batch_id,
+                                sequence = d.sequence,
+                                stream = %d.stream,
+                                reason = d.reason.as_str(),
+                                offset = d.offset,
+                                payload_bytes = d.payload_len,
+                                "native пакет отброшен post-WAL фильтром доставки без отправки в CH/DLQ"
+                            );
+                        }
+                    }
+                    return None;
+                }
+                Err(OutboxError::Stopped) => return Some(min_seq),
+                Err(_) => {
+                    min_seq = dropped.iter().map(|d| d.sequence).min().unwrap_or(min_seq);
+                    if let Some(t) = &self.telemetry {
+                        t.inc_delivery_outbox_error();
+                    }
+                    match wait_after_outbox_error(&self.config, &self.cancel).await {
+                        EntryCompletion::OutboxRetry => continue,
+                        _ => return Some(min_seq),
+                    }
+                }
+            }
         }
     }
 
@@ -1821,9 +1957,9 @@ async fn run_split_tree<O: Outbox + ?Sized, E: Egress + ?Sized>(
             },
         };
     }
-    // Для Arrow срезы кодируются из RecordBatch: предварительно закодированное тело корня больше не нужно.
+    // Для Arrow и Native срезы строятся из сохранённых дескрипторов, закодированное тело корня не нужно.
     let root_body = match &layout {
-        SplitLayout::Arrow { .. } => {
+        SplitLayout::Arrow { .. } | SplitLayout::Native(_) => {
             drop(root_body);
             Bytes::new()
         }
@@ -2002,6 +2138,7 @@ async fn send_split_node<E: Egress + ?Sized>(
         return NodeStep::Unresolvable;
     };
     let (body, row_count) = match slice {
+        SplitSlice::Native(bytes, count) => (bytes, count),
         SplitSlice::Raw(bytes) => {
             let count = if j - i == 1 {
                 entries.get(i).map_or(0, |e| e.metadata.row_count)
@@ -3104,7 +3241,19 @@ mod tests {
             let mut metadata = meta(id);
             metadata.format = PayloadFormat::Native;
             metadata.row_count = 0;
-            let body = Bytes::from_static(b"native-payload-without-row-count");
+            // Структурно валидный мультиблочный Native пакет с разными наборами колонок (Direct passthrough):
+            // битый мусор теперь отсекается post-WAL фильтром доставки, поэтому фикстура обязана быть валидной.
+            let block = |name: &[u8], val: u64| {
+                let mut b = vec![1u8, 1u8, name.len() as u8];
+                b.extend_from_slice(name);
+                b.push(6);
+                b.extend_from_slice(b"UInt64");
+                b.extend_from_slice(&val.to_le_bytes());
+                b
+            };
+            let mut raw = block(b"a", 7);
+            raw.extend_from_slice(&block(b"b", 9));
+            let body = Bytes::from(raw);
             outbox
                 .append(NewOutboxEntry {
                     metadata,
