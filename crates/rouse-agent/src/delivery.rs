@@ -204,34 +204,143 @@ enum RetryDecision {
     Cancelled,
 }
 
+/// Запись ожидания одного зависшего кадра до его собственного срока повторной попытки (`due`).
+#[derive(Debug, Clone, Copy)]
+struct StrandedWait {
+    sequence: u64,
+    due: TokioInstant,
+    /// Назначена ли уже конкретная пауза для этой волны ожидания.
+    scheduled: bool,
+    /// Кадр уже возвращён в работу (прочитан и принят в буфер/очередь/задачу) на эту попытку.
+    queued: bool,
+    /// Индекс следующего раунда экспоненциального backoff этого кадра.
+    next_round: u32,
+}
+
 /// Состояние отложенного повторного чтения батчей, оставшихся `Pending` в Outbox.
+///
+/// Не блокирует главный цикл глобальной паузой: каждый зависший кадр хранит свой `due`
+/// (`max(экспоненциальный backoff его раунда, retry_after)`), а цикл продолжает реапить чужие
+/// задачи, склеивать буфер и читать новые записи Outbox.
 #[derive(Debug, Default)]
 struct PendingReread {
     /// Зависшие неподтверждённые батчи и `retry_after` их последней ошибки.
     stranded: HashMap<BatchId, Option<Duration>>,
-    /// Требуется пауза перед следующим чтением Outbox после отката курсора.
+    /// Информационный флаг наличия отложенного повтора (глобального сна по нему больше нет).
     backoff_needed: bool,
-    /// Номер подряд идущего цикла повторного чтения без прогресса по зависшим записям.
+    /// Максимальный раунд активных зависших кадров (диагностика; сбрасывается в 0 при пустом stranded).
     round: u32,
+    due: HashMap<BatchId, StrandedWait>,
 }
 
 impl PendingReread {
-    /// Рассчитывает паузу перед повторным чтением с учётом роста циклов и `retry_after` зависших батчей.
-    fn next_delay(&mut self, initial: Duration, max: Duration) -> Duration {
-        // Обрезаем уже джиттерованный базовый backoff: иначе множитель до 1.5 после clamp'а
-        // позволял бы базовой паузе превысить `min(max_backoff, MAX_PENDING_REREAD_BACKOFF)`.
+    fn add_stranded(&mut self, id: BatchId, sequence: u64, retry_after: Option<Duration>) {
+        self.stranded.insert(id, retry_after);
+        match self.due.get_mut(&id) {
+            Some(w) => {
+                w.sequence = sequence;
+                w.scheduled = false;
+                w.queued = false;
+            }
+            None => {
+                self.due.insert(
+                    id,
+                    StrandedWait {
+                        sequence,
+                        due: TokioInstant::now(),
+                        scheduled: false,
+                        queued: false,
+                        next_round: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    fn clear_stranded(&mut self, id: BatchId) {
+        self.stranded.remove(&id);
+        self.due.remove(&id);
+    }
+
+    fn clear_if_idle(&mut self) {
+        if self.stranded.is_empty() {
+            self.round = 0;
+        }
+    }
+
+    /// Вычисляет задержку раунда `round` для кадра с учётом `retry_after` и капов.
+    fn delay_for_round(
+        round: u32,
+        initial: Duration,
+        max: Duration,
+        retry_after: Option<Duration>,
+    ) -> Duration {
         let base_cap = max.min(MAX_PENDING_REREAD_BACKOFF);
-        let delay = backoff_with_jitter(self.round, initial, base_cap).min(base_cap);
-        self.round = self.round.saturating_add(1);
-        self.backoff_needed = false;
-        let retry_after = self
-            .stranded
+        let exp = backoff_with_jitter(round, initial, base_cap).min(base_cap);
+        let ra = retry_after.map(|r| r.min(MAX_PENDING_REREAD_RETRY_AFTER));
+        ra.map_or(exp, |r| r.max(exp))
+    }
+
+    /// Назначает `due` для новых/перерегистрированных `stranded` кадров (один раз на волну ошибки).
+    fn prepare(&mut self, now: TokioInstant, initial: Duration, max: Duration) {
+        for (id, ra) in &self.stranded {
+            if let Some(w) = self.due.get_mut(id)
+                && !w.scheduled
+            {
+                w.due = now + Self::delay_for_round(w.next_round, initial, max, *ra);
+                w.next_round = w.next_round.saturating_add(1);
+                w.scheduled = true;
+            }
+        }
+        self.round = self.due.values().map(|w| w.next_round).max().unwrap_or(0);
+    }
+
+    /// Перед чтением Outbox откатывает курсор только к уже наступившим `due` и ещё не поставленным в работу.
+    fn rewind_due_cursor(&self, cursor: &mut rouse_store::OutboxCursor, now: TokioInstant) {
+        let min_seq = self
+            .due
             .values()
-            .flatten()
-            .copied()
-            .max()
-            .map(|ra| ra.min(MAX_PENDING_REREAD_RETRY_AFTER));
-        retry_after.map_or(delay, |ra| ra.max(delay))
+            .filter(|w| w.scheduled && !w.queued && w.due <= now)
+            .map(|w| w.sequence)
+            .min();
+        if let Some(seq) = min_seq {
+            cursor.from_sequence = cursor.from_sequence.min(seq);
+        }
+    }
+
+    /// Фильтр на чтении: `true` означает пропустить кадр (он ещё ждёт своего `due` либо уже в работе).
+    fn skip_not_due(&mut self, batch_id: &BatchId, now: TokioInstant) -> bool {
+        match self.due.get_mut(batch_id) {
+            Some(w) => {
+                if w.queued || now < w.due {
+                    true
+                } else {
+                    w.queued = true;
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Ближайший дедлайн пробуждения при пустом чтении: `min(ближайший due, ограниченный poll)`.
+    /// Без ожидающих непоставленных кадров — обычный `idle_poll`, без горячего busy-spin.
+    fn next_wake_at(&self, now: TokioInstant, idle_poll: Duration) -> TokioInstant {
+        let nearest_due = self
+            .due
+            .values()
+            .filter(|w| w.scheduled && !w.queued)
+            .map(|w| w.due)
+            .min();
+        match nearest_due {
+            Some(due) => {
+                let poll_cap = idle_poll
+                    .max(Duration::from_millis(25))
+                    .min(Duration::from_millis(200));
+                due.min(now + poll_cap)
+            }
+            None => now + idle_poll,
+        }
     }
 }
 
@@ -251,23 +360,21 @@ fn on_task_finished(
                 cursor.from_sequence = cursor.from_sequence.min(sequence);
             }
             EntryCompletion::Pending { retry_after } => {
-                // Батч остался неподтверждённым в Outbox: возвращаем курсор к его позиции,
-                // чтобы без рестарта процесса перечитать запись после паузы с backoff.
+                // Батч остался неподтверждённым в Outbox: отложим его повтор до собственного due.
                 cursor.from_sequence = cursor.from_sequence.min(sequence);
-                reread.stranded.insert(batch_id, retry_after);
+                reread.add_stranded(batch_id, sequence, retry_after);
                 reread.backoff_needed = true;
             }
             EntryCompletion::Delivered | EntryCompletion::Dlq => {
                 // Успехи других маршрутов не сбрасывают backoff, пока есть зависшие записи.
-                reread.stranded.remove(&batch_id);
-                if reread.stranded.is_empty() {
-                    reread.round = 0;
-                }
+                reread.clear_stranded(batch_id);
             }
             EntryCompletion::Cancelled => {
+                reread.clear_stranded(batch_id);
                 cursor.from_sequence = cursor.from_sequence.min(sequence);
             }
         }
+        reread.clear_if_idle();
     }
     false
 }
@@ -441,16 +548,12 @@ where
                 continue;
             }
 
-            if reread.backoff_needed {
-                // Пауза перед повторным чтением после исчерпания попыток защищает от busy-loop,
-                // а отмена через `cancel` прерывает ожидание немедленно.
-                let delay = reread.next_delay(self.config.initial_backoff, self.config.max_backoff);
-                tokio::select! {
-                    _ = self.cancel.cancelled() => break,
-                    _ = sleep_until_opt(route_check_at) => {},
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
+            reread.prepare(
+                TokioInstant::now(),
+                self.config.initial_backoff,
+                self.config.max_backoff,
+            );
+            reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             // Читаем не больше записей, чем свободных слотов параллелизма: курсор продвигается
             // только для реально запущенных задач, поэтому лишние записи не теряются.
@@ -477,16 +580,19 @@ where
             };
 
             if entries.is_empty() {
+                let reread_wake =
+                    reread.next_wake_at(TokioInstant::now(), self.config.idle_poll_interval);
                 if active == 0 {
                     tokio::select! {
                         _ = self.cancel.cancelled() => break,
                         _ = sleep_until_opt(route_check_at) => {},
-                        _ = tokio::time::sleep(self.config.idle_poll_interval) => {}
+                        _ = tokio::time::sleep_until(reread_wake) => {}
                     }
                 } else {
                     tokio::select! {
                         _ = self.cancel.cancelled() => break,
                         _ = sleep_until_opt(route_check_at) => {},
+                        _ = tokio::time::sleep_until(reread_wake) => {},
                         res = tasks.join_next() => {
                             if on_task_finished(
                                 &mut cursor,
@@ -528,6 +634,10 @@ where
                             continue;
                         }
                     }
+                }
+                if reread.skip_not_due(&batch_id, TokioInstant::now()) {
+                    // Кадр ждёт своего due (пауза не занимает слот и не мешает остальным записям).
+                    continue;
                 }
                 if !pending_ids.insert(batch_id) {
                     // Уже обрабатывается in-flight задачей: безопасно пропускаем до её завершения.
@@ -594,9 +704,12 @@ where
                 cursor.from_sequence = cursor.from_sequence.min(min_seq);
             }
             if spawned == 0 && active > 0 {
+                let reread_wake =
+                    reread.next_wake_at(TokioInstant::now(), self.config.idle_poll_interval);
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
                     _ = sleep_until_opt(route_check_at) => {},
+                    _ = tokio::time::sleep_until(reread_wake) => {},
                     res = tasks.join_next() => {
                         if on_task_finished(
                             &mut cursor,
@@ -731,38 +844,12 @@ where
                 continue;
             }
 
-            if reread.backoff_needed {
-                let delay = reread.next_delay(self.config.initial_backoff, self.config.max_backoff);
-                // Пауза выдерживается полностью до повторного Outbox.read: флаш по дедлайну буфера
-                // может вытолкнуть готовые группы раньше, но не прерывает ожидание зависших кадров.
-                let until = TokioInstant::now() + delay;
-                loop {
-                    if self.cancel.is_cancelled() || TokioInstant::now() >= until {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = self.cancel.cancelled() => break,
-                        _ = tokio::time::sleep_until(until) => break,
-                        _ = sleep_until_opt(buffer.min_deadline()) => {
-                            enqueue_flushed_groups(
-                                &mut ready_groups,
-                                buffer.flush_expired(TokioInstant::now()),
-                                self.telemetry.as_ref(),
-                            );
-                            self.update_batching_gauges(&buffer);
-                        }
-                    }
-                }
-                if self.cancel.is_cancelled() {
-                    break;
-                }
-                enqueue_flushed_groups(
-                    &mut ready_groups,
-                    buffer.flush_expired(TokioInstant::now()),
-                    self.telemetry.as_ref(),
-                );
-                self.update_batching_gauges(&buffer);
-            }
+            reread.prepare(
+                TokioInstant::now(),
+                self.config.initial_backoff,
+                self.config.max_backoff,
+            );
+            reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             let read_limits = ReadLimits {
                 max_entries: self.config.read_limits.max_entries.max(1),
@@ -800,6 +887,8 @@ where
             };
 
             if entries.is_empty() {
+                let reread_wake =
+                    reread.next_wake_at(TokioInstant::now(), self.config.idle_poll_interval);
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
                     res = tasks.join_next_with_id(), if active > 0 => {
@@ -815,7 +904,7 @@ where
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(self.config.idle_poll_interval) => {}
+                    _ = tokio::time::sleep_until(reread_wake) => {}
                     _ = sleep_until_opt(buffer.min_deadline()) => {}
                 }
                 enqueue_flushed_groups(
@@ -862,6 +951,10 @@ where
                             continue;
                         }
                     }
+                }
+                if reread.skip_not_due(&entry.metadata.batch_id, TokioInstant::now()) {
+                    // Зависший кадр ещё не достиг своего due — не ставим его ни в буфер, ни в задачу.
+                    continue;
                 }
                 pending_ids.insert(entry.metadata.batch_id);
 
@@ -1447,17 +1540,18 @@ fn on_unit_task_finished(
             {
                 for id in failed_ids {
                     pending_ids.remove(&id);
-                    reread.stranded.remove(&id);
+                    reread.clear_stranded(id);
                 }
                 cursor.from_sequence = cursor.from_sequence.min(failed_min_seq);
                 reread.backoff_needed = true;
             }
+            reread.clear_if_idle();
             return false;
         }
     };
     for id in resolved_ids {
         pending_ids.remove(&id);
-        reread.stranded.remove(&id);
+        reread.clear_stranded(id);
     }
     match completion {
         UnitCompletion::Stopped => {
@@ -1472,6 +1566,7 @@ fn on_unit_task_finished(
             for entry in entries {
                 fallback_queue.push_back(entry);
             }
+            reread.clear_if_idle();
             return false;
         }
         UnitCompletion::OutboxRetry => {
@@ -1486,28 +1581,26 @@ fn on_unit_task_finished(
             }
             cursor.from_sequence = cursor.from_sequence.min(min_sequence);
             for id in ids {
-                reread.stranded.insert(id, retry_after);
+                reread.add_stranded(id, min_sequence, retry_after);
             }
             reread.backoff_needed = true;
         }
         UnitCompletion::Delivered | UnitCompletion::Dlq => {
             for id in &ids {
                 pending_ids.remove(id);
-                reread.stranded.remove(id);
-            }
-            if reread.stranded.is_empty() {
-                reread.round = 0;
+                reread.clear_stranded(*id);
             }
         }
         UnitCompletion::Cancelled => {
             for id in &ids {
                 pending_ids.remove(id);
-                reread.stranded.remove(id);
+                reread.clear_stranded(*id);
             }
             cursor.from_sequence = cursor.from_sequence.min(min_sequence);
             reread.backoff_needed = true;
         }
     }
+    reread.clear_if_idle();
     false
 }
 
@@ -1702,9 +1795,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     delivery.set_error("deferred_retry_ack");
                     let delay =
                         note_deferred_retry(observers, None, config, &delivery, "transient");
-                    return UnitCompletion::Pending {
-                        retry_after: Some(delay),
-                    };
+                    return UnitCompletion::Pending { retry_after: delay };
                 }
                 if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
                     delivery.set_error("value_parse_ack");
@@ -1761,9 +1852,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     }
                     let delay =
                         note_deferred_retry(observers, None, config, &delivery, "transient");
-                    UnitCompletion::Pending {
-                        retry_after: Some(delay),
-                    }
+                    UnitCompletion::Pending { retry_after: delay }
                 }
             }
         }
@@ -1778,9 +1867,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                 }
                 delivery.set_error("deferred_retry_permanent");
                 let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
-                return UnitCompletion::Pending {
-                    retry_after: Some(delay),
-                };
+                return UnitCompletion::Pending { retry_after: delay };
             }
             if is_value_parse_failure(code, &message) {
                 delivery.set_error("value_parse");
@@ -1906,9 +1993,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
             delivery.set_error(err.error_type());
             let delay =
                 note_deferred_retry(observers, retry_after, config, &delivery, err.error_type());
-            UnitCompletion::Pending {
-                retry_after: Some(delay),
-            }
+            UnitCompletion::Pending { retry_after: delay }
         }
     }
 }
@@ -1927,7 +2012,7 @@ fn note_deferred_retry(
     config: &DeliveryConfig,
     delivery: &OtelSpan,
     error_type: &'static str,
-) -> Duration {
+) -> Option<Duration> {
     observers.stats.retries.fetch_add(1, Ordering::Relaxed);
     if let Some(t) = observers.telemetry {
         t.inc_delivery_retry();
@@ -1948,8 +2033,8 @@ fn note_deferred_retry(
         );
     }
     #[cfg(not(feature = "otel"))]
-    let _ = (delivery, error_type);
-    delay
+    let _ = (delivery, error_type, delay);
+    retry_after
 }
 
 /// Терминально снимает выброшенные кадры из Outbox через `mark_delivered_many` (тот же путь,
@@ -2337,12 +2422,11 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         "transient"
                     },
                 );
-                early_completion = Some(UnitCompletion::Pending {
-                    retry_after: Some(delay),
-                });
+                early_completion = Some(UnitCompletion::Pending { retry_after: delay });
                 break;
             }
             WindowStep::FallbackPermanent => {
+                delivery.set_error("permanent");
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Permanent);
                 }
@@ -3041,9 +3125,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     }
                     let delay =
                         note_deferred_retry(observers, None, config, &delivery, "transient");
-                    return EntryCompletion::Pending {
-                        retry_after: Some(delay),
-                    };
+                    return EntryCompletion::Pending { retry_after: delay };
                 }
                 if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
                     if let Some(t) = telemetry {
@@ -3083,9 +3165,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     }
                     let delay =
                         note_deferred_retry(observers, None, config, &delivery, "transient");
-                    EntryCompletion::Pending {
-                        retry_after: Some(delay),
-                    }
+                    EntryCompletion::Pending { retry_after: delay }
                 }
             }
         }
@@ -3099,9 +3179,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     t.inc_delivery_ch_error(ChErrorClass::Transient);
                 }
                 let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
-                return EntryCompletion::Pending {
-                    retry_after: Some(delay),
-                };
+                return EntryCompletion::Pending { retry_after: delay };
             }
             if is_value_parse_failure(code, &message) {
                 if let Some(t) = telemetry {
@@ -3161,9 +3239,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
             delivery.set_error(err.error_type());
             let delay =
                 note_deferred_retry(observers, retry_after, config, &delivery, err.error_type());
-            EntryCompletion::Pending {
-                retry_after: Some(delay),
-            }
+            EntryCompletion::Pending { retry_after: delay }
         }
     }
 }
@@ -6125,54 +6201,238 @@ mod tests {
     }
 
     #[test]
-    fn pending_reread_next_delay_grows_exponentially_and_respects_retry_after_and_cap() {
-        let mut reread = PendingReread {
-            backoff_needed: true,
-            ..Default::default()
-        };
+    fn pending_reread_per_entry_due_backoff_and_no_global_block() {
         let initial = Duration::from_millis(100);
         let max = Duration::from_secs(2);
-        // При отсутствии retry_after задержка каждого раунда растёт по экспоненте (с учётом джиттера
-        // сравниваем детерминированные нижние границы и значения дальних раундов) и не превышает max.
-        let d0 = reread.next_delay(initial, max);
-        assert!(
-            !reread.backoff_needed,
-            "next_delay сбрасывает backoff_needed"
-        );
-        // Джиттер [0.5, 1.5): d0 в [50, 150) мс, а после clamp на base_cap (2 с) — в [0.5*base, cap].
-        assert!(d0 >= Duration::from_millis(50) && d0 < Duration::from_millis(150));
-        for round in 1..12 {
-            reread.backoff_needed = true;
-            let d = reread.next_delay(initial, max);
-            assert!(!reread.backoff_needed);
-            assert!(d <= max, "round {round} превысил max_backoff: {d:?}");
+        for round in 0..12u32 {
+            let d = PendingReread::delay_for_round(round, initial, max, None);
             let base_ms = (100u64 * (1u64 << round)).min(2000);
             let upper_ms = (base_ms * 3 / 2).min(2000);
             assert!(
                 d >= Duration::from_millis(base_ms / 2) && d <= Duration::from_millis(upper_ms),
-                "round {round}: ожидался интервал [{}, {upper_ms}] мс, получено {d:?}",
+                "round {round}: {d:?} вне [{}, {upper_ms}] мс",
                 base_ms / 2
             );
+            assert!(d <= max);
         }
-        reread.backoff_needed = true;
-        let d_late = reread.next_delay(initial, max);
-        assert!(
-            d_late > d0,
-            "отложенная пауза растёт по экспоненте: {d0:?} -> {d_late:?}"
+        let ra = PendingReread::delay_for_round(0, initial, max, Some(Duration::from_millis(900)));
+        assert!(ra >= Duration::from_millis(900));
+        let capped =
+            PendingReread::delay_for_round(0, initial, max, Some(Duration::from_secs(120)));
+        assert_eq!(capped, MAX_PENDING_REREAD_RETRY_AFTER);
+
+        let now = TokioInstant::now();
+        let a = BatchId::new();
+        let b = BatchId::new();
+        let mut reread = PendingReread {
+            backoff_needed: true,
+            ..Default::default()
+        };
+        reread.add_stranded(a, 5, Some(Duration::from_secs(20)));
+        reread.add_stranded(b, 6, None);
+        reread.prepare(now, initial, max);
+
+        // До due ни один зависший кадр не возвращается в курсор и пропускается при чтении.
+        let mut cursor = rouse_store::OutboxCursor { from_sequence: 100 };
+        reread.rewind_due_cursor(&mut cursor, now);
+        assert_eq!(cursor.from_sequence, 100);
+        assert!(reread.skip_not_due(&a, now));
+        assert!(reread.skip_not_due(&b, now));
+        let wake = reread.next_wake_at(now, Duration::from_millis(1));
+        assert!(wake <= now + Duration::from_millis(200));
+
+        // После due кадр берётся в работу ровно один раз до завершения его задачи.
+        let later = now + Duration::from_secs(20) + Duration::from_millis(10);
+        assert!(!reread.skip_not_due(&b, later));
+        assert!(reread.skip_not_due(&b, later));
+        reread.rewind_due_cursor(&mut cursor, later);
+        assert_eq!(
+            cursor.from_sequence, 5,
+            "курсор откатился только к due кадру a (seq=5)"
         );
-        // retry_after учитывается через max и ограничивается сверху MAX_PENDING_REREAD_RETRY_AFTER.
-        reread
-            .stranded
-            .insert(BatchId::new(), Some(Duration::from_millis(900)));
-        reread.backoff_needed = true;
-        let with_ra = reread.next_delay(initial, max);
-        assert!(with_ra >= Duration::from_millis(900));
-        reread
-            .stranded
-            .insert(BatchId::new(), Some(Duration::from_secs(120)));
-        reread.backoff_needed = true;
-        let capped_ra = reread.next_delay(initial, max);
-        assert!(capped_ra <= MAX_PENDING_REREAD_RETRY_AFTER.max(max));
+
+        reread.clear_stranded(a);
+        reread.clear_stranded(b);
+        reread.clear_if_idle();
+        assert!(reread.stranded.is_empty() && reread.due.is_empty());
+        assert_eq!(reread.round, 0);
+    }
+
+    struct RetryAfter20Egress {
+        stuck_calls: AtomicU64,
+        initial_ok_calls: AtomicU64,
+        new_ok_calls: AtomicU64,
+        other_calls: AtomicU64,
+    }
+
+    impl Egress for RetryAfter20Egress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            match batch.metadata.stream.as_str() {
+                "db.stuck" => {
+                    self.stuck_calls.fetch_add(1, Ordering::Relaxed);
+                    Err(EgressError::Backpressure {
+                        retry_after: Duration::from_secs(20),
+                        reason: "injected Retry-After 20s on stuck table".into(),
+                    })
+                }
+                "db.ok" => {
+                    self.initial_ok_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(rouse_core::DeliveryAck::delivered(
+                        batch.metadata.batch_id,
+                        batch.metadata.row_count,
+                    ))
+                }
+                "db.new_ok" => {
+                    self.new_ok_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(rouse_core::DeliveryAck::delivered(
+                        batch.metadata.batch_id,
+                        batch.metadata.row_count,
+                    ))
+                }
+                _ => {
+                    self.other_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(rouse_core::DeliveryAck::delivered(
+                        batch.metadata.batch_id,
+                        batch.metadata.row_count,
+                    ))
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reread_retry_after_20s_does_not_block_healthy_tasks_reads_or_spin() {
+        for coalesce in [false, true] {
+            let outbox = Arc::new(RecordingOutbox {
+                inner: InMemoryOutbox::new(16 << 20),
+                reads: Mutex::new(Vec::new()),
+            });
+            let append_stream = |stream: &str| {
+                let outbox = outbox.clone();
+                let mut m = meta(BatchId::new());
+                m.stream = stream.to_owned();
+                async move {
+                    outbox
+                        .append(NewOutboxEntry {
+                            metadata: m,
+                            payload: sample_arrow_ipc(),
+                            durability: Durability::Relaxed,
+                            table_quota: rouse_store::TableQuota::default(),
+                            #[cfg(feature = "otel")]
+                            trace_context: None,
+                            columns: Vec::new(),
+                            body_kind: rouse_store::BodyKind::default(),
+                        })
+                        .await
+                        .unwrap();
+                }
+            };
+            for _ in 0..6 {
+                append_stream("db.stuck").await;
+            }
+            for _ in 0..4 {
+                append_stream("db.ok").await;
+            }
+
+            let egress = Arc::new(RetryAfter20Egress {
+                stuck_calls: AtomicU64::new(0),
+                initial_ok_calls: AtomicU64::new(0),
+                new_ok_calls: AtomicU64::new(0),
+                other_calls: AtomicU64::new(0),
+            });
+            let cancel = CancellationToken::new();
+            let loop_ = DeliveryLoop::new(
+                outbox.clone(),
+                egress.clone(),
+                DeliveryConfig {
+                    max_concurrency: 4,
+                    initial_backoff: Duration::from_millis(20),
+                    max_backoff: Duration::from_secs(30),
+                    idle_poll_interval: Duration::from_millis(3),
+                    compression: Compression::None,
+                    ..Default::default()
+                },
+                cancel.clone(),
+            )
+            .unwrap()
+            .with_coalesce(crate::config::BatchingConfig {
+                enabled: coalesce,
+                max_rows: 1,
+                max_wait_ms: 5,
+                ..Default::default()
+            });
+            let stats = loop_.stats();
+            let handle = tokio::spawn(loop_.run());
+
+            // Ждём, пока все 6 stuck кадров получили 20s Backpressure и вернулись в Pending,
+            // а все 4 стартовых здоровых доставлены (слоты освобождены и задачи реапнуты).
+            let deadline = TokioInstant::now() + Duration::from_secs(4);
+            loop {
+                let cp = outbox.checkpoint().await.unwrap();
+                if cp.pending_count == 6 && stats.delivered() == 4 {
+                    break;
+                }
+                assert!(
+                    TokioInstant::now() < deadline,
+                    "coalesce={coalesce}: ожидание исходного Pending=6: cp={cp:?} delivered={}",
+                    stats.delivered()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stuck_baseline = egress.stuck_calls.load(Ordering::Relaxed);
+            assert!(stuck_baseline >= 6);
+
+            // Во время 20-секундной паузы добавляем 20 НОВЫХ здоровых кадров другого маршрута.
+            for _ in 0..20 {
+                append_stream("db.new_ok").await;
+            }
+            let phase_start = TokioInstant::now();
+            loop {
+                let cp = outbox.checkpoint().await.unwrap();
+                if egress.new_ok_calls.load(Ordering::Relaxed) == 20 && cp.pending_count == 6 {
+                    break;
+                }
+                assert!(
+                    TokioInstant::now() < phase_start + Duration::from_secs(4),
+                    "coalesce={coalesce}: новые здоровые кадры заблокированы 20s паузой: new_ok={} cp={:?}",
+                    egress.new_ok_calls.load(Ordering::Relaxed),
+                    cp
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                egress.stuck_calls.load(Ordering::Relaxed),
+                stuck_baseline,
+                "stuck НЕ повторялся раньше своих 20 с"
+            );
+            assert_eq!(
+                egress.initial_ok_calls.load(Ordering::Relaxed),
+                4,
+                "стартовые ok не переотправлялись"
+            );
+
+            // 500 мс холостого окна с далёким due: нет busy-spin чтениями и нет новых попыток stuck.
+            let reads_before = outbox.reads.lock().unwrap().len();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let reads_delta = outbox.reads.lock().unwrap().len() - reads_before;
+            assert!(
+                reads_delta < 60,
+                "coalesce={coalesce}: горячий холостой цикл за 500 мс сделал {reads_delta} чтений Outbox"
+            );
+            assert_eq!(egress.stuck_calls.load(Ordering::Relaxed), stuck_baseline);
+            assert_eq!(egress.other_calls.load(Ordering::Relaxed), 0);
+            eprintln!(
+                "FACT reread20s coalesce={coalesce} phase2_ms={} idle_reads_500ms={reads_delta} stuck_baseline={stuck_baseline}",
+                phase_start.elapsed().as_millis()
+            );
+
+            // Отмена закрывает цикл сразу, без ожидания остатка 20-секундной паузы.
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_millis(800), handle)
+                .await
+                .expect("cancel обязан закрыть DeliveryLoop быстро, не дожидаясь 20 с")
+                .unwrap();
+        }
     }
 
     #[tokio::test]

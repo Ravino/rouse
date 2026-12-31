@@ -118,6 +118,11 @@ enum Step {
     Ok(u64),
 }
 
+type TableScripts = Arc<(
+    Vec<(String, Vec<Step>)>,
+    Mutex<std::collections::HashMap<String, usize>>,
+)>;
+
 struct MockCh {
     url: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
@@ -126,6 +131,23 @@ struct MockCh {
 
 impl MockCh {
     async fn start(steps: Vec<Step>) -> Self {
+        Self::start_inner(steps, None).await
+    }
+
+    /// Сценарии `Step` отдельно для таблицы (подстрока `INSERT INTO` SQL): индекс шага считается
+    /// per `dedup_token`, поэтому параллельная/чередующаяся доставка батчей не ломает скрипт.
+    async fn start_for_tables(scripts: Vec<(&str, Vec<Step>)>) -> Self {
+        let table_scripts: TableScripts = Arc::new((
+            scripts
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+            Mutex::new(std::collections::HashMap::new()),
+        ));
+        Self::start_inner(vec![Step::Ok(0)], Some(table_scripts)).await
+    }
+
+    async fn start_inner(steps: Vec<Step>, table_scripts: Option<TableScripts>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -145,8 +167,9 @@ impl MockCh {
                 let reqs = server_reqs.clone();
                 let steps = steps.clone();
                 let idx = idx.clone();
+                let table_scripts = table_scripts.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, reqs, steps, idx).await;
+                    let _ = handle_conn(stream, reqs, steps, idx, table_scripts).await;
                 });
             }
         });
@@ -174,11 +197,13 @@ async fn handle_conn(
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     steps: Arc<Vec<Step>>,
     idx: Arc<AtomicU64>,
+    table_scripts: Option<TableScripts>,
 ) -> Result<(), hyper::Error> {
     let service = service_fn(move |req: Request<hyper::body::Incoming>| {
         let requests = requests.clone();
         let steps = steps.clone();
         let idx = idx.clone();
+        let table_scripts = table_scripts.clone();
         async move {
             let at = Instant::now();
             let (parts, body) = req.into_parts();
@@ -205,19 +230,42 @@ async fn handle_conn(
                 .map(str::to_owned);
             requests.lock().unwrap().push(CapturedRequest {
                 at,
-                query,
+                query: query.clone(),
                 query_id,
-                dedup_token,
+                dedup_token: dedup_token.clone(),
                 content_encoding,
                 body: raw_body,
             });
 
-            let step_idx = idx.fetch_add(1, Ordering::SeqCst) as usize;
-            let step = steps.get(step_idx).unwrap_or_else(|| steps.last().unwrap());
+            let step = if let Some(ts) = &table_scripts {
+                let found = ts.0.iter().find(|(k, _)| query.contains(k));
+                if let Some((_, script)) = found {
+                    let mut map = ts.1.lock().unwrap();
+                    let n = map.entry(dedup_token.clone()).or_insert(0);
+                    let step = script
+                        .get(*n)
+                        .unwrap_or_else(|| script.last().unwrap())
+                        .clone();
+                    *n += 1;
+                    step
+                } else {
+                    let step_idx = idx.fetch_add(1, Ordering::SeqCst) as usize;
+                    steps
+                        .get(step_idx)
+                        .unwrap_or_else(|| steps.last().unwrap())
+                        .clone()
+                }
+            } else {
+                let step_idx = idx.fetch_add(1, Ordering::SeqCst) as usize;
+                steps
+                    .get(step_idx)
+                    .unwrap_or_else(|| steps.last().unwrap())
+                    .clone()
+            };
             let (status, code, body_text, delay, rows) = match step {
-                Step::Error { status, code, body } => (*status, *code, *body, Duration::ZERO, 0),
-                Step::Slow { delay, then_status } => (*then_status, None, "", *delay, 3),
-                Step::Ok(rows) => (200, None, "", Duration::ZERO, *rows),
+                Step::Error { status, code, body } => (status, code, body, Duration::ZERO, 0),
+                Step::Slow { delay, then_status } => (then_status, None, "", delay, 3),
+                Step::Ok(rows) => (200, None, "", Duration::ZERO, rows),
             };
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -447,26 +495,36 @@ async fn transient_and_backpressure_codes_retry_with_backoff_and_stable_dedup() 
 
 #[tokio::test]
 async fn slow_response_defers_retry_and_permanent_16_goes_to_dlq() {
-    let mock = MockCh::start(vec![
-        Step::Slow {
-            delay: Duration::from_millis(250),
-            then_status: 200,
-        },
-        Step::Slow {
-            delay: Duration::from_millis(250),
-            then_status: 200,
-        },
-        Step::Ok(3),
-        Step::Error {
-            status: 400,
-            code: Some(16),
-            body: "Code: 16. No such column",
-        },
+    // Сценарии по таблицам: db.t — два медленных ответа (таймаут) и Ok; db.missing — сразу Permanent 16.
+    // При неблокируемом reread запросы таблиц могут чередоваться — группируем проверки по dedup_token.
+    let mock = MockCh::start_for_tables(vec![
+        (
+            "`db`.`t`",
+            vec![
+                Step::Slow {
+                    delay: Duration::from_millis(250),
+                    then_status: 200,
+                },
+                Step::Slow {
+                    delay: Duration::from_millis(250),
+                    then_status: 200,
+                },
+                Step::Ok(3),
+            ],
+        ),
+        (
+            "`db`.`missing`",
+            vec![Step::Error {
+                status: 400,
+                code: Some(16),
+                body: "Code: 16. No such column",
+            }],
+        ),
     ])
     .await;
     let outbox = Arc::new(InMemoryOutbox::new(16 << 20));
     let ipc = encode_arrow_ipc(&sample_batch()).unwrap();
-    append_ipc(&*outbox, "db.t", ipc.clone(), 3).await;
+    let t_id = append_ipc(&*outbox, "db.t", ipc.clone(), 3).await;
     let bad_id = append_ipc(&*outbox, "db.missing", ipc, 3).await;
 
     let mut cfg = ClickHouseHttpConfig::new(&mock.url, "default", "");
@@ -480,6 +538,7 @@ async fn slow_response_defers_retry_and_permanent_16_goes_to_dlq() {
     )
     .await;
     wait_for(|| stats.dlq() == 1).await;
+    wait_for(|| stats.delivered() == 1).await;
     cancel.cancel();
 
     assert_eq!(stats.delivered(), 1);
@@ -496,12 +555,31 @@ async fn slow_response_defers_retry_and_permanent_16_goes_to_dlq() {
 
     let reqs = mock.captured();
     assert_eq!(reqs.len(), 4);
-    assert_ne!(reqs[0].query_id, reqs[1].query_id);
-    assert_ne!(reqs[1].query_id, reqs[2].query_id);
-    assert_eq!(reqs[0].dedup_token, reqs[1].dedup_token);
-    assert_eq!(reqs[0].content_encoding.as_deref(), Some("lz4"));
+    let t_token = t_id.dedup_token();
+    let bad_token = bad_id.dedup_token();
+    let reqs_t: Vec<_> = reqs.iter().filter(|r| r.dedup_token == t_token).collect();
+    let reqs_bad: Vec<_> = reqs.iter().filter(|r| r.dedup_token == bad_token).collect();
+    assert_eq!(
+        reqs_t.len(),
+        3,
+        "2 отложенных ретрая таймаута + 1 успех батча db.t"
+    );
+    assert_eq!(reqs_bad.len(), 1, "Permanent 16 повторяется 0 раз");
+    let mut qids = std::collections::HashSet::new();
+    for r in &reqs_t {
+        assert_eq!(
+            r.dedup_token, t_token,
+            "dedup_token стабилен на отложенных ретраях"
+        );
+        assert!(
+            qids.insert(&r.query_id),
+            "query_id уникален на каждую попытку"
+        );
+        assert_eq!(r.content_encoding.as_deref(), Some("lz4"));
+    }
+    assert_eq!(reqs_bad[0].dedup_token, bad_token);
     let mut decoded = Vec::new();
-    lz4_flex::frame::FrameDecoder::new(reqs[2].body.as_ref())
+    lz4_flex::frame::FrameDecoder::new(reqs_t[2].body.as_ref())
         .read_to_end(&mut decoded)
         .unwrap();
     // UInt64 (8) + Nullable(Int64): Some=9 байт, NULL=1 байт -> 24 + 9 + 1 + 9 = 43.
