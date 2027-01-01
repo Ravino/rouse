@@ -30,6 +30,12 @@ use super::config::{KafkaRdkafkaConfig, KafkaSecurityConfig};
 pub(crate) enum ContextRebalance {
     Assigned(KafkaAssignment),
     Revoke(Vec<KafkaPartition>),
+    /// librdkafka не принял `incremental_assign`/`assign` в rebalance callback: actor
+    /// обязан убрать эти партиции из активного назначения, а не считать их назначенными.
+    AssignFailed {
+        partitions: Vec<KafkaPartition>,
+        message: String,
+    },
     Lost(String),
 }
 
@@ -155,6 +161,32 @@ impl ConsumerContext for RdkafkaContext {
                 };
                 if let Err(error) = result {
                     tracing::error!(%error, "не удалось применить назначение партиций Kafka");
+                    // C rebalance callback имеет тип `void`: librdkafka переводит cgrp из
+                    // `WAIT_ASSIGN_CALL` только при успешном вызове assign-метода. Повторный
+                    // вызов с пустым списком проходит проверки дубликатов/конфликтов в
+                    // `rd_kafka_assignment_add` и подтверждает протокол пустой дельтой.
+                    let empty = TopicPartitionList::new();
+                    let ack = if self.inner.cooperative {
+                        base_consumer.incremental_assign(&empty)
+                    } else {
+                        base_consumer.assign(&empty)
+                    };
+                    if let Err(ack_error) = ack {
+                        tracing::error!(%ack_error, "не удалось подтвердить ребаланс пустым назначением");
+                    }
+                    let partitions = tpl_partitions(tpl).unwrap_or_default();
+                    if let Ok(mut assigned_since) = self.inner.assigned_since.lock() {
+                        for part in &partitions {
+                            assigned_since.remove(part);
+                        }
+                    }
+                    let _ = self
+                        .inner
+                        .rebalance_tx
+                        .send(ContextRebalance::AssignFailed {
+                            partitions,
+                            message: error.to_string(),
+                        });
                     return;
                 }
                 // При cooperative-sticky в `tpl` приходит только дельта: агенту нужно полное
@@ -163,6 +195,19 @@ impl ConsumerContext for RdkafkaContext {
                     Ok(assignment) => assignment,
                     Err(error) => {
                         tracing::error!(%error, "не удалось прочитать полное назначение Kafka");
+                        let partitions = tpl_partitions(tpl).unwrap_or_default();
+                        if let Ok(mut assigned_since) = self.inner.assigned_since.lock() {
+                            for part in &partitions {
+                                assigned_since.remove(part);
+                            }
+                        }
+                        let _ = self
+                            .inner
+                            .rebalance_tx
+                            .send(ContextRebalance::AssignFailed {
+                                partitions,
+                                message: error.to_string(),
+                            });
                         return;
                     }
                 };
@@ -591,13 +636,16 @@ impl ConsumerBackend for RdkafkaBackend {
         // При таймауте JoinHandle остаётся в `inflight_commit`: повторный вызов с теми же offsets
         // дождётся того же native-вызова. Если запрошены другие offsets, результат предыдущего
         // вызова нельзя выдавать за подтверждение нового: ждём завершения старого и отправляем новый.
+        // Единый бюджет одного `commit_timeout` на весь вызов (ожидание предыдущего
+        // native-вызова плюс ожидание нового), чтобы actor не блокировался дольше commit_timeout.
+        let deadline = tokio::time::Instant::now() + self.commit_timeout;
         let mut inflight = self.inflight_commit.lock().await;
         let same_request = inflight
             .as_ref()
             .is_some_and(|active| active.offsets == canonical);
         if !same_request {
             if let Some(active) = inflight.as_mut() {
-                if tokio::time::timeout(self.commit_timeout, &mut active.handle)
+                if tokio::time::timeout_at(deadline, &mut active.handle)
                     .await
                     .is_err()
                 {
@@ -618,7 +666,7 @@ impl ConsumerBackend for RdkafkaBackend {
         let active = inflight
             .as_mut()
             .expect("inflight commit только что создан");
-        match tokio::time::timeout(self.commit_timeout, &mut active.handle).await {
+        match tokio::time::timeout_at(deadline, &mut active.handle).await {
             Ok(Ok(Ok(()))) => {
                 *inflight = None;
                 Ok(())

@@ -48,6 +48,7 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<(), KafkaSourceError>>,
     },
     RevokeFinished {
+        epoch: u64,
         partitions: Vec<KafkaPartition>,
         outcome: Result<RevocationOutcome, RevocationCancelled>,
     },
@@ -384,9 +385,12 @@ struct ActorState {
     /// оно не меняется при добавлении соседних партиций в cooperative rebalance.
     partition_generations: HashMap<KafkaPartition, i32>,
     agent_paused: HashSet<KafkaPartition>,
-    revoking: HashSet<KafkaPartition>,
+    /// Партиции, ожидающие завершения revoke, с монотонной эпохой своей волны отзыва.
+    revoking: HashMap<KafkaPartition, u64>,
+    revoke_epoch: u64,
     lag: LagTracker,
     batch_limits: KafkaBatchLimits,
+    commit_timeout: Duration,
     revocation_timeout: Duration,
     batch: Vec<KafkaRecord>,
     batch_bytes: usize,
@@ -406,9 +410,11 @@ impl ActorState {
             assigned: HashSet::new(),
             partition_generations: HashMap::new(),
             agent_paused: HashSet::new(),
-            revoking: HashSet::new(),
+            revoking: HashMap::new(),
+            revoke_epoch: 0,
             lag: LagTracker::new(config.lag_limits, slot),
             batch_limits: config.batch_limits,
+            commit_timeout: config.commit_timeout,
             revocation_timeout: config.revocation_timeout,
             batch: Vec::new(),
             batch_bytes: 0,
@@ -419,7 +425,7 @@ impl ActorState {
     /// Проверяет, что запись из очереди backend относится к текущему поколению назначения
     /// её партиции: партиция закреплена за consumer, не ожидает revoke и не была переназначена.
     fn should_accept_record(&self, generation: i32, partition: &KafkaPartition) -> bool {
-        !self.revoking.contains(partition)
+        !self.revoking.contains_key(partition)
             && self.partition_generations.get(partition).copied() == Some(generation)
     }
 
@@ -469,7 +475,9 @@ impl ActorState {
                     .and_then(|()| {
                         let to_resume: Vec<_> = partitions
                             .into_iter()
-                            .filter(|p| !self.revoking.contains(p) && self.agent_paused.remove(p))
+                            .filter(|p| {
+                                !self.revoking.contains_key(p) && self.agent_paused.remove(p)
+                            })
                             .collect();
                         if self.lag.paused {
                             Ok(())
@@ -485,41 +493,92 @@ impl ActorState {
                 offsets,
                 reply,
             } => {
-                let res = self.handle_commit(backend, &assignment, &offsets).await;
+                // Не держим цикл событий actor на commit дольше половины revocation_timeout:
+                // иначе `rebalance_rx` и `RevokeFinished` голодали бы при зависшем брокере.
+                // Native commit при таймауте продолжает жить в `inflight_commit` backend и
+                // будет безопасно переиспользован следующим `commit_offsets` (offsets commit
+                // идемпотентен, fencing по поколению повторяется перед каждой попыткой).
+                let budget = self
+                    .commit_timeout
+                    .min(self.revocation_timeout / 2)
+                    .max(Duration::from_millis(50));
+                let res = match tokio::time::timeout(
+                    budget,
+                    self.handle_commit(backend, &assignment, &offsets),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(KafkaSourceError::Commit(format!(
+                        "превышен бюджет ожидания commit в actor ({budget:?})"
+                    ))),
+                };
                 let _ = reply.send(res);
                 false
             }
             ActorCommand::RevokeFinished {
+                epoch,
                 partitions,
                 outcome,
             } => {
-                for part in &partitions {
-                    self.revoking.remove(part);
-                    self.agent_paused.remove(part);
-                    self.lag.on_partition_revoked(part);
+                // Снимаем с назначения в librdkafka только те партиции, чей отзыв всё ещё
+                // принадлежит ЭТОЙ эпохе revoke и которые не были переназначены новым Assigned.
+                let mut to_unassign: Vec<KafkaPartition> = partitions
+                    .into_iter()
+                    .filter(|p| {
+                        self.revoking.get(p).copied() == Some(epoch) && !self.assigned.contains(p)
+                    })
+                    .collect();
+                to_unassign.sort_by(|a, b| (&a.topic, a.partition).cmp(&(&b.topic, b.partition)));
+                to_unassign.dedup();
+
+                if to_unassign.is_empty() {
+                    tracing::debug!(
+                        epoch,
+                        "запоздалый RevokeFinished проигнорирован: партиции уже переназначены"
+                    );
+                    return false;
                 }
+
                 match outcome {
                     Ok(RevocationOutcome::Appended) => {
                         tracing::info!(
-                            partitions = partitions.len(),
+                            partitions = to_unassign.len(),
                             "агент подтвердил запись в WAL перед отзывом партиций"
                         );
                     }
                     Ok(RevocationOutcome::Aborted) => {
                         tracing::warn!(
-                            partitions = partitions.len(),
+                            partitions = to_unassign.len(),
                             "append при отзыве партиций отменён: offsets не коммитятся"
                         );
                     }
                     Err(RevocationCancelled) => {
                         tracing::warn!(
-                            partitions = partitions.len(),
+                            partitions = to_unassign.len(),
                             "токен отзыва партиций отброшен или истёк таймаут: offsets не коммитятся"
                         );
                     }
                 }
-                if let Err(err) = backend.incremental_unassign(&partitions) {
-                    tracing::error!(%err, "ошибка incremental_unassign отозванных партиций");
+
+                if let Err(err) = backend.incremental_unassign(&to_unassign) {
+                    // Один немедленный повтор. Повторный вызов с теми же TPL безопасен, если
+                    // первый не применился; даже при сбое не оставляем `revoking` навсегда,
+                    // потому что непустой `revoking` блокирует чтение всех партиций actor.
+                    if let Err(retry_err) = backend.incremental_unassign(&to_unassign) {
+                        tracing::warn!(
+                            %err,
+                            %retry_err,
+                            "ошибка incremental_unassign отозванных партиций после повтора"
+                        );
+                    } else {
+                        tracing::warn!(%err, "incremental_unassign отозванных партиций удался с повтора");
+                    }
+                }
+                for part in &to_unassign {
+                    self.revoking.remove(part);
+                    self.agent_paused.remove(part);
+                    self.lag.on_partition_revoked(part);
                 }
                 if self.lag.paused && self.lag.should_resume() {
                     self.lag.set_paused(false);
@@ -555,7 +614,7 @@ impl ActorState {
                 return Err(KafkaSourceError::InvalidOffset(offset.next_offset));
             }
             if !self.assigned.contains(&offset.partition)
-                || self.revoking.contains(&offset.partition)
+                || self.revoking.contains_key(&offset.partition)
             {
                 return Err(KafkaSourceError::Commit(format!(
                     "{REVOKED_COMMIT_MESSAGE}: {}:{}",
@@ -610,7 +669,8 @@ impl ActorState {
                     // Непрерывно удерживаемая партиция сохраняет поколение своего назначения:
                     // её записи в record_rx/backlog остаются валидными. Новое или ранее
                     // отозванное назначение получает текущее поколение rebalance.
-                    let since = if self.assigned.contains(part) && !self.revoking.contains(part) {
+                    let since = if self.assigned.contains(part) && !self.revoking.contains_key(part)
+                    {
                         self.partition_generations
                             .get(part)
                             .copied()
@@ -624,7 +684,7 @@ impl ActorState {
                 self.assigned = assignment.partitions.iter().cloned().collect();
                 self.lag.sync_assigned(self.assigned.len());
                 self.agent_paused.retain(|p| self.assigned.contains(p));
-                self.revoking.retain(|p| !self.assigned.contains(p));
+                self.revoking.retain(|p, _| !self.assigned.contains(p));
                 // Сохраняем lag-учёт для удерживаемых партиций: их неподтверждённые записи
                 // всё ещё занимают память и должны учитываться при последующем commit.
                 let removed: Vec<KafkaPartition> = self
@@ -637,13 +697,29 @@ impl ActorState {
                 for part in removed {
                     self.lag.on_partition_revoked(&part);
                 }
+                // Rebalance callback librdkafka приостанавливал партиции (`pause` при revoke)
+                // в обход `agent_paused`: явно возобновляем все активные к чтению назначенные
+                // партиции, сохраняя паузу агента (`agent_paused`) и lag backpressure.
                 let to_pause: Vec<_> = self
                     .assigned
                     .iter()
-                    .filter(|p| self.agent_paused.contains(*p))
+                    .filter(|p| self.agent_paused.contains(*p) || self.lag.paused)
                     .cloned()
                     .collect();
-                let _ = backend.pause(&to_pause);
+                if let Err(err) = backend.pause(&to_pause) {
+                    tracing::warn!(%err, "не удалось применить паузу назначенных партиций после назначения");
+                }
+                if !self.lag.paused {
+                    let to_resume: Vec<_> = self
+                        .assigned
+                        .iter()
+                        .filter(|p| !self.agent_paused.contains(*p))
+                        .cloned()
+                        .collect();
+                    if let Err(err) = backend.resume(&to_resume) {
+                        tracing::warn!(%err, "не удалось возобновить назначенные партиции после назначения");
+                    }
+                }
                 if event_tx
                     .send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
                         assignment,
@@ -655,22 +731,24 @@ impl ActorState {
                 }
             }
             ContextRebalance::Revoke(partitions) => {
+                self.revoke_epoch = self.revoke_epoch.wrapping_add(1);
+                let epoch = self.revoke_epoch;
                 for part in &partitions {
                     self.assigned.remove(part);
                     self.partition_generations.remove(part);
-                    self.revoking.insert(part.clone());
+                    self.revoking.insert(part.clone(), epoch);
                 }
                 self.lag.sync_assigned(self.assigned.len());
                 // Буферизованные записи отозванных партиций отбрасываем без отправки после
                 // `Revoked`: offsets за них не коммитились, поэтому Kafka доставит их повторно.
                 if let Some(pending) = self.pending_send.as_mut() {
-                    pending.retain(|record| !self.revoking.contains(&record.partition));
+                    pending.retain(|record| !self.revoking.contains_key(&record.partition));
                     if pending.is_empty() {
                         self.pending_send = None;
                     }
                 }
                 self.batch
-                    .retain(|record| !self.revoking.contains(&record.partition));
+                    .retain(|record| !self.revoking.contains_key(&record.partition));
                 self.batch_bytes = self.batch.iter().map(|record| record.payload.len()).sum();
                 let assignment = KafkaAssignment {
                     generation: self.generation.load(Ordering::Acquire),
@@ -697,11 +775,35 @@ impl ActorState {
                     };
                     let _ = cmd_tx
                         .send(ActorCommand::RevokeFinished {
+                            epoch,
                             partitions,
                             outcome,
                         })
                         .await;
                 });
+            }
+            ContextRebalance::AssignFailed {
+                partitions,
+                message,
+            } => {
+                tracing::warn!(%message, partitions = partitions.len(), "назначение партиций в librdkafka не применено: сброс в actor");
+                for part in &partitions {
+                    self.assigned.remove(part);
+                    self.partition_generations.remove(part);
+                    self.agent_paused.remove(part);
+                    self.revoking.remove(part);
+                    self.lag.on_partition_revoked(part);
+                }
+                self.lag.sync_assigned(self.assigned.len());
+                if let Some(pending) = self.pending_send.as_mut() {
+                    pending.retain(|record| !self.assigned.contains(&record.partition));
+                    if pending.is_empty() {
+                        self.pending_send = None;
+                    }
+                }
+                self.batch
+                    .retain(|record| self.assigned.contains(&record.partition));
+                self.batch_bytes = self.batch.iter().map(|record| record.payload.len()).sum();
             }
             ContextRebalance::Lost(message) => {
                 tracing::error!(%message, "потеряно назначение партиций Kafka");
@@ -721,7 +823,6 @@ impl<B: ConsumerBackend> Actor<B> {
         let mut flush_deadline: Option<tokio::time::Instant> = None;
         loop {
             if self.state.cancel.is_cancelled() {
-                let _ = self.io.backend.unassign_all();
                 break;
             }
             let now = tokio::time::Instant::now();
@@ -770,12 +871,16 @@ impl<B: ConsumerBackend> Actor<B> {
                     match cmd {
                         Some(cmd) => {
                             if self.state.handle_command(backend, cmd).await {
-                                let _ = backend.unassign_all();
+                                if !self.state.cancel.is_cancelled() {
+                                    let _ = backend.unassign_all();
+                                }
                                 break;
                             }
                         }
                         None => {
-                            let _ = backend.unassign_all();
+                            if !self.state.cancel.is_cancelled() {
+                                let _ = backend.unassign_all();
+                            }
                             break;
                         }
                     }
@@ -826,9 +931,18 @@ impl<B: ConsumerBackend> Actor<B> {
                             self.state.lag.on_emit(&record);
                             self.state.batch.push(record);
                         }
+                        Err(err) if self.state.cancel.is_cancelled() => {
+                            // Штатная отмена (SIGTERM/Drop/shutdown): librdkafka уже снял
+                            // партиции в revoke-callback при cancelled токене — не дублируем
+                            // `unassign_all` и не логируем штатную остановку как ERROR.
+                            tracing::debug!(%err, "чтение из Kafka завершено при штатной отмене источника");
+                            break;
+                        }
                         Err(err) => {
                             tracing::error!(%err, "ошибка чтения сообщения из Kafka");
-                            let _ = backend.unassign_all();
+                            if !self.state.cancel.is_cancelled() {
+                                let _ = backend.unassign_all();
+                            }
                             break;
                         }
                     }
@@ -857,6 +971,10 @@ mod tests {
         committed: std::sync::Mutex<Vec<Vec<KafkaCommitOffset>>>,
         commit_fails: AtomicBool,
         commits_attempted: AtomicUsize,
+        unassign_fails: AtomicBool,
+        unassign_all_calls: AtomicUsize,
+        close_rx: std::sync::atomic::AtomicBool,
+        close_notify: tokio::sync::Notify,
     }
 
     impl MockState {
@@ -883,6 +1001,10 @@ mod tests {
                 committed: std::sync::Mutex::new(Vec::new()),
                 commit_fails: AtomicBool::new(false),
                 commits_attempted: AtomicUsize::new(0),
+                unassign_fails: AtomicBool::new(false),
+                unassign_all_calls: AtomicUsize::new(0),
+                close_rx: std::sync::atomic::AtomicBool::new(false),
+                close_notify: tokio::sync::Notify::new(),
             });
             (
                 Self {
@@ -903,6 +1025,11 @@ mod tests {
             &self,
             partitions: &[KafkaPartition],
         ) -> Result<(), KafkaSourceError> {
+            if self.state.unassign_fails.load(Ordering::Relaxed) {
+                return Err(KafkaSourceError::Broker(
+                    "injected incremental_unassign failure".to_owned(),
+                ));
+            }
             self.state
                 .unassigned
                 .lock()
@@ -912,6 +1039,9 @@ mod tests {
         }
 
         fn unassign_all(&self) -> Result<(), KafkaSourceError> {
+            self.state
+                .unassign_all_calls
+                .fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -944,8 +1074,18 @@ mod tests {
         }
 
         async fn recv(&self) -> Result<KafkaRecordMsg, KafkaSourceError> {
+            if self.state.close_rx.load(Ordering::Relaxed) {
+                return Err(KafkaSourceError::Stopped);
+            }
             let mut rx = self.rx.lock().await;
-            rx.recv().await.ok_or(KafkaSourceError::Stopped)
+            tokio::select! {
+                biased;
+                () = self.state.close_notify.notified() => {
+                    self.state.close_rx.store(true, Ordering::Relaxed);
+                    Err(KafkaSourceError::Stopped)
+                }
+                msg = rx.recv() => msg.ok_or(KafkaSourceError::Stopped),
+            }
         }
     }
 
@@ -1523,5 +1663,240 @@ mod tests {
             .await
             .expect("shutdown завис при полном канале событий");
         assert!(state.committed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn actor_ignores_stale_revoke_finished_after_reassign() {
+        let (backend, state) = MockBackend::new();
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0, 1])))
+            .unwrap();
+        let gen1 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 1, получено {other:?}"),
+        };
+        assert_eq!(gen1.generation, 1);
+
+        // Начинаем revoke [p0, p1]: токен отзыва получен агентом, но решение ещё не принято.
+        reb_tx
+            .send(ContextRebalance::Revoke(vec![partition(0), partition(1)]))
+            .unwrap();
+        let revocation = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(token)) => token,
+            other => panic!("ожидался Revoked, получено {other:?}"),
+        };
+
+        // До завершения старого revoke приходит новое назначение тех же партиций (gen 2).
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[0, 1])))
+            .unwrap();
+        let gen2 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 2, получено {other:?}"),
+        };
+        assert_eq!(gen2.generation, 2);
+
+        // Запоздалый RevokeFinished от старого отзыва не должен снимать с назначения
+        // партиции, которые уже активно переназначены новым поколением.
+        revocation.complete(RevocationOutcome::Appended);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        {
+            let unassigned = state.unassigned.lock().unwrap();
+            assert!(
+                unassigned.is_empty(),
+                "запоздалый RevokeFinished вызвал incremental_unassign переназначенных партиций: {unassigned:?}"
+            );
+        }
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_resumes_callback_paused_partitions_on_assign() {
+        let (backend, state) = MockBackend::new();
+        // Состояние после base_consumer.pause(tpl) в rebalance-callback (backend.rs):
+        // партиции уже стоят на паузе в librdkafka, но ActorState.agent_paused о них не знает.
+        backend
+            .pause(&[partition(0), partition(1)])
+            .expect("pause в моке не падает");
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[0, 1])))
+            .unwrap();
+        let gen2 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 2, получено {other:?}"),
+        };
+        assert_eq!(gen2.generation, 2);
+
+        // При новом назначении партиции вне agent_paused обязаны быть возобновлены,
+        // иначе librdkafka оставит их на паузе навсегда.
+        let mut resumed: Vec<KafkaPartition> = state
+            .resumed
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        resumed.sort_by_key(|p| p.partition);
+        assert_eq!(resumed, vec![partition(0), partition(1)]);
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_revoke_finished_with_stale_epoch_does_not_unassign_new_revoke_wave() {
+        let (backend, state) = MockBackend::new();
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0, 1])))
+            .unwrap();
+        let _ = source.next_event().await.unwrap();
+
+        // Первая волна revoke p0.
+        reb_tx
+            .send(ContextRebalance::Revoke(vec![partition(0)]))
+            .unwrap();
+        let rev1 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(token)) => token,
+            _ => unreachable!(),
+        };
+        // p0 переназначена в gen 2 и тут же отозвана уже второй волной revoke (epoch 2).
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[0])))
+            .unwrap();
+        let _ = source.next_event().await.unwrap();
+        reb_tx
+            .send(ContextRebalance::Revoke(vec![partition(0)]))
+            .unwrap();
+        let rev2 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(token)) => token,
+            _ => unreachable!(),
+        };
+
+        // Запоздалый результат ПЕРВОЙ эпохи не должен снять p0 во время второго отзыва.
+        rev1.complete(RevocationOutcome::Appended);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(state.unassigned.lock().unwrap().is_empty());
+
+        // Завершение второй эпохи штатно снимает партицию ровно один раз.
+        rev2.complete(RevocationOutcome::Appended);
+        wait_for(|| state.unassigned.lock().unwrap().len() == 1).await;
+        assert_eq!(state.unassigned.lock().unwrap()[0], vec![partition(0)]);
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_revoke_finished_unassign_error_does_not_wedge_recv_or_reassigned_partitions() {
+        let (backend, state) = MockBackend::new();
+        state.unassign_fails.store(true, Ordering::Relaxed);
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0, 1])))
+            .unwrap();
+        let gen1 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            _ => unreachable!(),
+        };
+
+        reb_tx
+            .send(ContextRebalance::Revoke(vec![partition(0), partition(1)]))
+            .unwrap();
+        let token = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(token)) => token,
+            _ => unreachable!(),
+        };
+        // До завершения revoke p1 переназначена: снимать нужно только p0, а при ошибке
+        // unassign actor не должен зависнуть в `revoking` навсегда.
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[1])))
+            .unwrap();
+        let _ = source.next_event().await.unwrap();
+        token.complete(RevocationOutcome::Appended);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Чтение продолжает работать (revoking очищен, не завис).
+        state.send(2, record(1, 5, 8));
+        let batch = tokio::time::timeout(Duration::from_millis(300), source.next_event())
+            .await
+            .expect("actor завис после ошибки incremental_unassign")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(batch, KafkaSourceEvent::Records(_)));
+        assert!(gen1.generation < 2);
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_assign_failed_clears_failed_partitions_from_active_state() {
+        let (backend, state) = MockBackend::new();
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0, 1])))
+            .unwrap();
+        let _ = source.next_event().await.unwrap();
+
+        reb_tx
+            .send(ContextRebalance::AssignFailed {
+                partitions: vec![partition(0)],
+                message: "injected incremental_assign failure".to_owned(),
+            })
+            .unwrap();
+        // p0 больше не назначена actor: записи с поколением 1 для p0 отбрасываются, а p1 работает.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        state.send(1, record(0, 0, 8));
+        state.send(1, record(1, 0, 8));
+        let batch = tokio::time::timeout(Duration::from_secs(1), source.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match batch {
+            KafkaSourceEvent::Records(records) => {
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].partition, partition(1));
+            }
+            other => panic!("ожидались записи только p1, получено {other:?}"),
+        }
+        assert!(state.unassigned.lock().unwrap().is_empty());
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_cancel_during_recv_stops_without_unassign_all() {
+        let (backend, state) = MockBackend::new();
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let source = RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, cancel.clone());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0])))
+            .unwrap();
+        let _ = source.next_event().await.unwrap();
+
+        // Актор уже спит в backend.recv(): отменяем источник и сразу будим recv ошибкой Stopped.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.cancel();
+        state.close_rx.store(true, Ordering::Relaxed);
+        state.close_notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while source.next_event().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("actor не завершился после отмены");
+        assert_eq!(state.unassign_all_calls.load(Ordering::Relaxed), 0);
+        assert!(state.unassigned.lock().unwrap().is_empty());
     }
 }
