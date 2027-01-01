@@ -18,6 +18,7 @@ mod control;
 mod error;
 mod feedback;
 mod id;
+pub mod overlay;
 mod route;
 mod schema;
 mod snapshot;
@@ -35,6 +36,7 @@ pub use control::{
 pub use error::{BalanceError, CoreError, ManifestError, RouteError, SnapshotError};
 pub use feedback::{BalancePolicy, NodeFeedback, NodeStats, RequestOutcome};
 pub use id::{BatchId, BundleHash, Generation, SchemaId};
+pub use overlay::{BatchingOverlay, ConfigOverlay};
 pub use route::{
     MissingHashKeyPolicy, PinnedRoute, PoolConfig, PushSchemaRouteConfig, PushWireFormat,
     ReplicaConfig, ResolvedRoute, RouteBatchingOverride, RouteDurability, RouteSnapshot,
