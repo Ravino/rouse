@@ -16,7 +16,10 @@ pub use actor::{
     LocalRouteContext, ManifestSource, ManifestWatch, PreparedRuntime, PreparedTransform,
     RecoveryMode, RuntimePreparer,
 };
-pub use cache::{CacheState, CachedBundle, DiskBundleCache};
+pub use cache::{
+    BootstrapPaths, CacheState, CachedBundle, DiskBundleCache, bootstrap_sidecar_path,
+    load_bootstrap_paths, save_bootstrap_paths,
+};
 #[cfg(feature = "control-http")]
 pub use http::{HttpBundleFetcher, HttpControlReporter, HttpManifestSource, HttpTransportConfig};
 #[cfg(feature = "control-nats")]

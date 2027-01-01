@@ -255,7 +255,7 @@ fn verify_existing_blob(path: &Path, expected: &[u8]) -> Result<(), ConfigError>
     }
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     let parent = target.parent().ok_or_else(|| {
         ConfigError::Cache(format!("нет родительского каталога у {}", target.display()))
     })?;
@@ -335,6 +335,37 @@ fn remove_if_exists(path: &Path) -> Result<(), ConfigError> {
             source,
         }),
     }
+}
+
+/// Не-секретные пути старта для восстановления путей WAL и `listen_http` при битом конфиге.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapPaths {
+    /// Каталог локального Outbox/WAL.
+    pub outbox_dir: PathBuf,
+    /// Каталог durable-состояния и кэша бандлов (`state_dir`).
+    pub state_dir: PathBuf,
+    /// Адрес HTTP ingest/метрик последнего рабочего старта.
+    pub listen_http: std::net::SocketAddr,
+}
+
+/// Путь sidecar-файла `<config>.bootstrap.json` рядом с локальным конфигом.
+pub fn bootstrap_sidecar_path(config_path: &Path) -> PathBuf {
+    let mut name = config_path.as_os_str().to_os_string();
+    name.push(".bootstrap.json");
+    PathBuf::from(name)
+}
+
+/// Читает sidecar `<config>.bootstrap.json` (при отсутствии или повреждении возвращает `None`).
+pub fn load_bootstrap_paths(config_path: &Path) -> Option<BootstrapPaths> {
+    let bytes = std::fs::read(bootstrap_sidecar_path(config_path)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Атомарно записывает sidecar `<config>.bootstrap.json` через `atomic_write` с fsync.
+pub fn save_bootstrap_paths(config_path: &Path, paths: &BootstrapPaths) -> Result<(), ConfigError> {
+    let bytes = serde_json::to_vec_pretty(paths)
+        .map_err(|err| ConfigError::Cache(format!("сериализация bootstrap sidecar: {err}")))?;
+    atomic_write(&bootstrap_sidecar_path(config_path), &bytes)
 }
 
 #[cfg(test)]

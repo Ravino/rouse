@@ -437,6 +437,9 @@ pub enum RecoveryMode {
     FullCachePreferred,
     /// Старт из локального файла: кэш не активируется поверх файла и его повреждение не роняет старт.
     LocalTomlPreferred,
+    /// Аварийный старт при битом файле: лучший валидный known-good кэш поднимается,
+    /// но повреждение кэша не роняет старт (`Ok(None)` и инкремент ошибок активации).
+    KnownGoodBestEffort,
 }
 
 impl<P: RuntimePreparer + 'static> ConfigManager<P> {
@@ -564,6 +567,34 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
             return Ok(None);
         }
 
+        if mode == RecoveryMode::KnownGoodBestEffort {
+            return match self.recover_full().await {
+                Ok(recovered) => Ok(recovered),
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "known-good кэш конфигурации не восстановлен, старт без кэша маршрутов"
+                    );
+                    self.telemetry.inc_config_activation_error();
+                    // Сбрасываем нечитаемые/битые ссылки state.json, чтобы последующий
+                    // apply_bootstrap аварийного или нового снимка не споткнулся о старый журнал.
+                    if let Err(persist_err) =
+                        persist_cache_state(&self.cache, CacheState::default()).await
+                    {
+                        tracing::warn!(
+                            error = %persist_err,
+                            "не удалось сбросить повреждённый state.json после сбоя known-good recovery"
+                        );
+                    }
+                    Ok(None)
+                }
+            };
+        }
+
+        self.recover_full().await
+    }
+
+    async fn recover_full(&mut self) -> Result<Option<Arc<RuntimeSnapshot>>, ConfigError> {
         let mut state = load_cache_state(&self.cache).await?;
         let mut recovered: Option<RuntimeSnapshot> = None;
         let mut replaced_corrupt_active = false;
@@ -2214,5 +2245,71 @@ mod tests {
         assert!(recovered.routes.streams.contains_key("db.cached_route_a"));
         assert_eq!(store.load_full().bundle_hash, recovered.bundle_hash);
         assert_eq!(telemetry.config_active_generation(), 5);
+    }
+
+    #[tokio::test]
+    async fn recover_with_known_good_best_effort_recovers_cache_or_survives_corruption() {
+        // (а) Валидный кэш generation=5 восстанавливается в best-effort режиме (ступень 3a).
+        let dir = tempfile::tempdir().unwrap();
+        seed_cache_with_toml(&dir, 5, "db.cached_route_a").await;
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let telemetry = Telemetry::new();
+        let mut manager = manager_for_cache(&cache, &store, telemetry.clone());
+        let recovered = manager
+            .recover_with(RecoveryMode::KnownGoodBestEffort)
+            .await
+            .unwrap();
+        assert_eq!(recovered.unwrap().generation, Generation(5));
+        assert_eq!(store.load_full().generation, Generation(5));
+        assert!(
+            store
+                .load_full()
+                .routes
+                .streams
+                .contains_key("db.cached_route_a")
+        );
+
+        // Далее локальный reload файла с generation=1 (через пересчёт к active+1 и apply_local)
+        // побеждает кэшированное generation=5 и проходит verify_integrity.
+        let actor_cancel = CancellationToken::new();
+        let (handle, task) = manager.spawn(actor_cancel.child_token());
+        let file_toml = toml_config_with_stream(1, "db.toml_route_b");
+        let file_cfg: crate::config::AgentConfig = toml::from_str(&file_toml).unwrap();
+        let file_snap = file_cfg.compile(1_000).unwrap();
+        let rebased =
+            crate::config::rebase_local_for_recovery(&file_snap, handle.load().generation.0)
+                .unwrap();
+        assert_eq!(rebased.generation, Generation(6));
+        assert_eq!(rebased.routes.generation, Generation(6));
+        rebased.verify_integrity().unwrap();
+        let active = handle.apply_local(rebased).await.unwrap();
+        assert_eq!(active.generation, Generation(6));
+        assert!(active.routes.streams.contains_key("db.toml_route_b"));
+        assert!(!active.routes.streams.contains_key("db.cached_route_a"));
+
+        drop(handle);
+        actor_cancel.cancel();
+        let _ = task.await;
+
+        // (б) Битый state.json: KnownGoodBestEffort возвращает Ok(None) без Err,
+        // инкрементирует счётчик ошибок активации и оставляет кэш пригодным для apply_bootstrap.
+        std::fs::write(dir.path().join("state.json"), b"{not-json").unwrap();
+        let store2 = Arc::new(SnapshotStore::default());
+        let telemetry2 = Telemetry::new();
+        let mut manager2 = manager_for_cache(&cache, &store2, telemetry2.clone());
+        let recovered_broken = manager2
+            .recover_with(RecoveryMode::KnownGoodBestEffort)
+            .await
+            .expect("битый кэш не должен возвращать Err в KnownGoodBestEffort");
+        assert!(recovered_broken.is_none());
+        assert!(telemetry2.config_activation_errors() >= 1);
+        assert!(store2.load_full().routes.streams.is_empty());
+
+        let fallback_snap = crate::config::AgentConfig::fallback_default()
+            .compile(2_000)
+            .unwrap();
+        manager2.apply_bootstrap(fallback_snap).await.unwrap();
+        assert!(cache.load_state().is_ok());
     }
 }

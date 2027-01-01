@@ -187,6 +187,7 @@ struct TelemetryInner {
     wal_oldest_unacked_age_ms: AtomicI64,
 
     config_active_generation: Gauge,
+    config_quarantine_active: Gauge,
     config_activation_errors: Counter,
 
     p2p_cache_hits: Counter,
@@ -228,6 +229,7 @@ impl Default for TelemetryInner {
             wal_dlq_batches: Gauge::new(),
             wal_oldest_unacked_age_ms: AtomicI64::new(0),
             config_active_generation: Gauge::new(),
+            config_quarantine_active: Gauge::new(),
             config_activation_errors: Counter::new(),
             p2p_cache_hits: Counter::new(),
             p2p_cache_misses: std::array::from_fn(|_| Counter::new()),
@@ -416,6 +418,16 @@ impl Telemetry {
     /// Устанавливает поколение текущего активного снапшота конфигурации.
     pub fn set_config_active_generation(&self, generation: u64) {
         self.inner.config_active_generation.set(generation);
+    }
+
+    /// Устанавливает признак активного карантина локального конфига (`1` — карантин/fallback, `0` — валидный файл применён).
+    pub fn set_config_quarantine(&self, active: bool) {
+        self.inner.config_quarantine_active.set(u64::from(active));
+    }
+
+    /// Текущее значение gauge карантина конфигурации (`0` или `1`).
+    pub fn config_quarantine_active(&self) -> u64 {
+        self.inner.config_quarantine_active.get()
     }
 
     /// Увеличивает счётчик ошибок активации конфигурации.
@@ -650,6 +662,13 @@ impl Telemetry {
             "Generation of the currently active runtime configuration snapshot",
             &[],
             inner.config_active_generation.get(),
+        );
+        render_gauge_u64(
+            &mut out,
+            "rouse_config_quarantine_active",
+            "Активен ли карантин локального конфига или аварийный снимок (1 — да, 0 — применён валидный файл)",
+            &[],
+            inner.config_quarantine_active.get(),
         );
         render_counter(
             &mut out,
@@ -1589,6 +1608,44 @@ mod tests {
             .expect("строка sum");
         let sum: f64 = sum_line.rsplit(' ').next().unwrap().parse().unwrap();
         assert!((sum - 1.0555).abs() < 1e-9);
+    }
+
+    #[test]
+    fn config_quarantine_gauge_renders_single_value_without_labels() {
+        let telemetry = Telemetry::new();
+        let initial = telemetry.render_prometheus();
+        assert!(initial.contains("# TYPE rouse_config_quarantine_active gauge"));
+        assert_eq!(
+            initial
+                .lines()
+                .filter(|l| l.starts_with("rouse_config_quarantine_active"))
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>(),
+            vec!["rouse_config_quarantine_active 0"]
+        );
+
+        telemetry.set_config_quarantine(true);
+        let active = telemetry.render_prometheus();
+        assert_eq!(telemetry.config_quarantine_active(), 1);
+        assert_eq!(
+            active
+                .lines()
+                .filter(|l| !l.starts_with('#') && l.starts_with("rouse_config_quarantine_active"))
+                .collect::<Vec<_>>(),
+            vec!["rouse_config_quarantine_active 1"]
+        );
+
+        telemetry.set_config_quarantine(true);
+        telemetry.set_config_quarantine(false);
+        let cleared = telemetry.render_prometheus();
+        assert_eq!(telemetry.config_quarantine_active(), 0);
+        assert_eq!(
+            cleared
+                .lines()
+                .filter(|l| !l.starts_with('#') && l.starts_with("rouse_config_quarantine_active"))
+                .collect::<Vec<_>>(),
+            vec!["rouse_config_quarantine_active 0"]
+        );
     }
 
     #[test]

@@ -70,8 +70,9 @@ pub use config::{
     KafkaSaslMechanismConfig, KafkaSchemaRegistryBasicAuthDto, KafkaSchemaRegistryConfigDto,
     KafkaSchemaWireFormatConfig, KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig,
     LintReport, LocalConfigSource, MemoryStoreConfig, P2pSectionConfig, StaticConfigSource,
-    UdpIngressConfig, lint_agent_config, lint_config_text, validate_otel_config,
-    validate_startup_sections, verify_bundle_bytes,
+    UdpIngressConfig, bootstrap_paths_for_config, default_listen_http, default_outbox_dir,
+    lint_agent_config, lint_config_text, quarantine_config_file, resolve_fallback_paths,
+    validate_otel_config, validate_startup_sections, verify_bundle_bytes,
 };
 #[cfg(feature = "clickhouse")]
 pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats, run_memory_dlq_drainer};

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+#[cfg(any(feature = "control-http", feature = "control-nats"))]
 use futures_util::StreamExt;
 #[cfg(any(
     not(feature = "control-http"),
@@ -34,7 +35,7 @@ use rouse_agent::ingress::{IngressMetrics, IngressServers, OutboxRouter, PushNor
 #[cfg(feature = "clickhouse")]
 use rouse_agent::router::{Router, RouterConfig};
 use rouse_agent::telemetry::Telemetry;
-use rouse_agent::{ConfigFormat, ConfigSource, ConfigSourceMode, LocalConfigSource};
+use rouse_agent::{ConfigFormat, ConfigSourceMode, LocalConfigSource};
 #[cfg(any(feature = "control-http", feature = "control-nats"))]
 use rouse_core::BundleHash;
 use rouse_core::SnapshotStore;
@@ -112,6 +113,139 @@ async fn main() -> ExitCode {
     }
 }
 
+struct StartupPlan {
+    config_path: PathBuf,
+    config: rouse_agent::AgentConfig,
+    state_dir: PathBuf,
+    quarantine_active: bool,
+    initial_snapshot: rouse_core::RuntimeSnapshot,
+    initial_raw_hash: Option<rouse_core::BundleHash>,
+    warn_notes: Vec<String>,
+    error_notes: Vec<String>,
+}
+
+/// Стартовая лесенка выбора конфигурации и путей WAL/`state_dir`/`listen_http` (§1.3–1.4).
+///
+/// Неизвестные ключи (`warnings` из общей `lint_config_text`) не являются причиной карантина:
+/// конфиг запускается с параметрами файла, а предупреждения выводятся после `init_tracing`.
+async fn resolve_startup(
+    path: &std::path::Path,
+    cli_mode: Option<ConfigSourceMode>,
+) -> Result<StartupPlan> {
+    let format = ConfigFormat::from_path(path).unwrap_or(ConfigFormat::Toml);
+    let mut read_error_note = None;
+    let raw_text = match tokio::fs::read_to_string(path).await {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            read_error_note = Some(format!(
+                "ошибка чтения файла конфигурации {}: {err}",
+                path.display()
+            ));
+            None
+        }
+    };
+
+    if let Some(text) = raw_text.as_deref() {
+        let report = rouse_agent::lint_config_text(text, format).await;
+        let candidate = report.ok_config().map(|base| {
+            let mut cfg = base.clone();
+            if let Some(mode) = cli_mode {
+                cfg.config_source = mode;
+            }
+            cfg
+        });
+        if let Some(cfg) = candidate {
+            let override_issues = rouse_agent::validate_startup_sections(&cfg);
+            if override_issues.is_empty() {
+                let initial_snapshot = cfg.clone().compile(now_unix_ms())?;
+                let state_dir = rouse_agent::bootstrap_paths_for_config(&cfg).state_dir;
+                let warn_notes = report
+                    .warnings
+                    .iter()
+                    .map(|i| format!("{}: {}", i.path, i.message))
+                    .collect();
+                return Ok(StartupPlan {
+                    config_path: path.to_path_buf(),
+                    config: cfg,
+                    state_dir,
+                    quarantine_active: false,
+                    initial_snapshot,
+                    initial_raw_hash: Some(rouse_core::BundleHash::compute(text.as_bytes())),
+                    warn_notes,
+                    error_notes: Vec::new(),
+                });
+            }
+            return finish_fallback_startup(path, raw_text, format, cli_mode, report.errors).await;
+        }
+        return finish_fallback_startup(path, raw_text, format, cli_mode, report.errors).await;
+    }
+
+    finish_fallback_startup(path, raw_text, format, cli_mode, Vec::new())
+        .await
+        .map(|mut plan| {
+            if let Some(note) = read_error_note {
+                plan.error_notes.insert(0, note);
+            }
+            plan
+        })
+}
+
+async fn finish_fallback_startup(
+    path: &std::path::Path,
+    raw_text: Option<String>,
+    format: ConfigFormat,
+    cli_mode: Option<ConfigSourceMode>,
+    issues: Vec<rouse_agent::ConfigIssue>,
+) -> Result<StartupPlan> {
+    let mut error_notes: Vec<String> = issues
+        .iter()
+        .take(10)
+        .map(|i| format!("{}: {}", i.path, i.message))
+        .collect();
+
+    let broken_hash = raw_text
+        .as_deref()
+        .map(|t| rouse_core::BundleHash::compute(t.as_bytes()));
+    if raw_text.is_some() {
+        match rouse_agent::quarantine_config_file(path).await {
+            Ok(rejected) => error_notes.push(format!(
+                "исходный конфиг {} перемещён в карантин {}",
+                path.display(),
+                rejected.display()
+            )),
+            Err(err) => error_notes.push(format!(
+                "не удалось переместить битый конфиг {} в карантин: {err}; старт продолжается на резервном конфиге",
+                path.display()
+            )),
+        }
+    } else {
+        error_notes.push(format!(
+            "файл конфигурации {} отсутствует; старт на резервном конфиге, ожидание валидного файла по исходному пути",
+            path.display()
+        ));
+    }
+
+    let paths = rouse_agent::resolve_fallback_paths(path, raw_text.as_deref(), format);
+    let mut cfg = rouse_agent::AgentConfig::fallback_default();
+    cfg.listen_http = paths.listen_http;
+    cfg.outbox_dir = paths.outbox_dir.clone();
+    if let Some(mode) = cli_mode {
+        cfg.config_source = mode;
+    }
+    let initial_snapshot = cfg.clone().compile(now_unix_ms())?;
+    Ok(StartupPlan {
+        config_path: path.to_path_buf(),
+        config: cfg,
+        state_dir: paths.state_dir,
+        quarantine_active: true,
+        initial_snapshot,
+        initial_raw_hash: broken_hash,
+        warn_notes: Vec::new(),
+        error_notes,
+    })
+}
+
 async fn run(cli: Cli) -> Result<()> {
     if let Some(format) = cli.print_default_config {
         let example = match format {
@@ -125,31 +259,28 @@ async fn run(cli: Cli) -> Result<()> {
     let path = cli
         .config
         .unwrap_or_else(|| PathBuf::from("rouse-agent.toml"));
+    let plan = resolve_startup(&path, cli.config_source).await?;
     let local_source = LocalConfigSource::new(&path, Arc::new(SnapshotStore::default()));
-    let mut config = local_source
-        .load_agent_config()
-        .with_context(|| format!("загрузка конфига {}", path.display()))?;
-    if let Some(mode) = cli.config_source {
-        config.config_source = mode;
-    }
-    let startup_issues = rouse_agent::validate_startup_sections(&config);
-    if let Some(first) = startup_issues.first() {
-        return Err(
-            rouse_agent::ConfigError::Parse(format!("{}: {}", first.path, first.message)).into(),
-        );
-    }
 
     let filter = tracing_subscriber::EnvFilter::from_default_env();
     // `init_tracing` устанавливает глобальный subscriber, поэтому вызывается один раз
-    // после валидации startup-only секций и строго внутри Tokio runtime. Режим `--lint`
+    // после выбора стартовой конфигурации и строго внутри Tokio runtime. Режим `--lint`
     // уходит в `main` раньше и не создаёт OTLP exporter и BatchSpanProcessor.
     #[cfg(feature = "otel")]
-    let otel_guard = rouse_telemetry::init_tracing(config.otel.as_ref(), "rouse-agent", filter)
-        .context("инициализация OpenTelemetry")?;
+    let otel_guard =
+        rouse_telemetry::init_tracing(plan.config.otel.as_ref(), "rouse-agent", filter)
+            .context("инициализация OpenTelemetry")?;
     #[cfg(not(feature = "otel"))]
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let result = run_data_plane(&config, &local_source, &path).await;
+    for note in &plan.warn_notes {
+        eprintln!("rouse-agent config warning: {note}");
+    }
+    for note in &plan.error_notes {
+        eprintln!("rouse-agent config notice: {note}");
+    }
+
+    let result = run_data_plane(&plan, &local_source).await;
 
     // OTel flush выполняется строго после остановки ingress, Kafka, delivery/router и WAL.
     // Ошибка или таймаут экспорта логируются warn и не меняют итоговый exit code.
@@ -160,16 +291,15 @@ async fn run(cli: Cli) -> Result<()> {
     result
 }
 
-async fn run_data_plane(
-    config: &rouse_agent::AgentConfig,
-    local_source: &LocalConfigSource,
-    path: &std::path::Path,
-) -> Result<()> {
+async fn run_data_plane(plan: &StartupPlan, local_source: &LocalConfigSource) -> Result<()> {
+    let config = &plan.config;
     let telemetry = Telemetry::new();
-    let state_dir = config.control.as_ref().map_or_else(
-        || config.outbox_dir.join("control-cache"),
-        |c| c.state_dir.clone(),
-    );
+    telemetry.set_config_quarantine(plan.quarantine_active);
+    if plan.quarantine_active {
+        // Ровно один инкремент на фактический переход на стартовый карантин/fallback.
+        telemetry.inc_config_activation_error();
+    }
+    let state_dir = plan.state_dir.clone();
     let cache = DiskBundleCache::open(&state_dir)
         .with_context(|| format!("открытие кэша бандлов {}", state_dir.display()))?;
     let store = Arc::new(SnapshotStore::default());
@@ -205,9 +335,14 @@ async fn run_data_plane(
         max_buffered_bytes: config.batching.max_buffered_bytes,
     });
 
-    // CP активен только в `auto` при заданной секции `[control]`; в `static` CP не подключается.
-    let cp_enabled = config.config_source != ConfigSourceMode::Static && config.control.is_some();
-    let recovery_mode = if cp_enabled {
+    // При карантине/fallback на старте аварийно допускаем known-good кэш маршрутов (без фатальных ошибок кэша).
+    // Валидный файл в `static`/`auto` без `[control]` кэшем не перекрывается; в `auto` с `[control]` — CP continuity.
+    let cp_enabled = !plan.quarantine_active
+        && config.config_source != ConfigSourceMode::Static
+        && config.control.is_some();
+    let recovery_mode = if plan.quarantine_active {
+        RecoveryMode::KnownGoodBestEffort
+    } else if cp_enabled {
         RecoveryMode::FullCachePreferred
     } else {
         RecoveryMode::LocalTomlPreferred
@@ -216,10 +351,7 @@ async fn run_data_plane(
     // Recovery выполняется строго до bind HTTP/gRPC/UDP и до открытия WAL.
     let recovered = manager.recover_with(recovery_mode).await?;
     if recovered.is_none() {
-        let initial = local_source
-            .load()
-            .await
-            .with_context(|| format!("компиляция начального конфига {}", path.display()))?;
+        let initial = plan.initial_snapshot.clone();
         let active = manager
             .apply_bootstrap(initial)
             .await
@@ -229,6 +361,22 @@ async fn run_data_plane(
             hash = %active.bundle_hash,
             "активирован начальный локальный known-good снапшот"
         );
+    }
+
+    let sidecar_paths = rouse_agent::control::BootstrapPaths {
+        outbox_dir: config.outbox_dir.clone(),
+        state_dir: state_dir.clone(),
+        listen_http: config.listen_http,
+    };
+    let sidecar_cfg_path = plan.config_path.clone();
+    let sidecar_write = tokio::task::spawn_blocking(move || {
+        rouse_agent::control::save_bootstrap_paths(&sidecar_cfg_path, &sidecar_paths)
+    })
+    .await;
+    match sidecar_write {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, "не удалось записать bootstrap sidecar при старте"),
+        Err(err) => warn!(error = %err, "задача записи bootstrap sidecar при старте прервана"),
     }
 
     let cancel = CancellationToken::new();
@@ -277,8 +425,14 @@ async fn run_data_plane(
     }
 
     let (handle, mut actor_task) = manager.spawn(cancel.child_token());
-    let watch = local_source.watch_snapshots(cancel.child_token()).await?;
-    spawn_local_reload(&handle, watch, &telemetry);
+    local_source.spawn_managed_watch(
+        handle.clone(),
+        telemetry.clone(),
+        config,
+        plan.quarantine_active,
+        plan.initial_raw_hash,
+        cancel.child_token(),
+    );
 
     if let Some(control) = remote_control {
         spawn_remote_control(&handle, control, cancel.child_token())?;
@@ -723,31 +877,6 @@ async fn wait_shutdown_signal() -> Result<()> {
     {
         tokio::signal::ctrl_c().await.context("ожидание Ctrl+C")
     }
-}
-
-fn spawn_local_reload(
-    handle: &ConfigManagerHandle,
-    mut watch: rouse_agent::ConfigWatch,
-    telemetry: &Telemetry,
-) {
-    let handle = handle.clone();
-    let telemetry = telemetry.clone();
-    tokio::spawn(async move {
-        while let Some(item) = watch.next().await {
-            match item {
-                Ok(snapshot) => match handle.apply_local(snapshot).await {
-                    Ok(active) => {
-                        info!(generation = %active.generation, "применён новый локальный снапшот");
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "локальный reload отклонён");
-                    }
-                },
-                Err(err) => warn!(error = %err, "ошибка чтения локального конфига"),
-            }
-        }
-        telemetry.set_config_active_generation(handle.load().generation.0);
-    });
 }
 
 fn spawn_wal_metrics(wal: &WalOutbox, telemetry: &Telemetry, cancel: CancellationToken) {
