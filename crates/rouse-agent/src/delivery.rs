@@ -586,10 +586,25 @@ where
                 None
             };
 
+            // Пробник опрашивается до busy-ветки `active >= max_concurrency`, чтобы зависшие INSERT
+            // не блокировали обработку уже готового ответа `/ping`. `prepare`/`poll` идемпотентны.
+            reread.prepare(
+                TokioInstant::now(),
+                self.config.initial_backoff,
+                self.config.max_backoff,
+            );
+            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
+                tracing::debug!(
+                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
+                );
+            }
+
             if active >= self.config.max_concurrency {
+                let probe_wake_at = probe.wake_at(TokioInstant::now());
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
                     _ = sleep_until_opt(route_check_at) => {},
+                    _ = sleep_until_opt(probe_wake_at) => {},
                     res = tasks.join_next() => {
                         if on_task_finished(
                             &mut cursor,
@@ -605,16 +620,6 @@ where
                 continue;
             }
 
-            reread.prepare(
-                TokioInstant::now(),
-                self.config.initial_backoff,
-                self.config.max_backoff,
-            );
-            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
-                tracing::debug!(
-                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
-                );
-            }
             reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             // Читаем не больше записей, чем свободных слотов параллелизма: курсор продвигается
@@ -878,10 +883,24 @@ where
                 }
             }
 
+            // Как и в `run_direct`, пробник живёт и на busy-ветках занятых слотов/бэклога очереди.
+            reread.prepare(
+                TokioInstant::now(),
+                self.config.initial_backoff,
+                self.config.max_backoff,
+            );
+            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
+                tracing::debug!(
+                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
+                );
+            }
+
             let queue_backlog = ready_groups.len() > max_open || fallback_queue.len() > max_open;
             if active >= self.config.max_concurrency || queue_backlog {
+                let probe_wake_at = probe.wake_at(TokioInstant::now());
                 tokio::select! {
                     _ = self.cancel.cancelled() => break,
+                    _ = sleep_until_opt(probe_wake_at) => {},
                     res = tasks.join_next_with_id() => {
                         if on_unit_task_finished(
                             &mut cursor,
@@ -907,16 +926,6 @@ where
                 continue;
             }
 
-            reread.prepare(
-                TokioInstant::now(),
-                self.config.initial_backoff,
-                self.config.max_backoff,
-            );
-            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
-                tracing::debug!(
-                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
-                );
-            }
             reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             let read_limits = ReadLimits {
@@ -7772,5 +7781,174 @@ mod tests {
         );
         assert!(!reread.due[&a].probe_wake_used);
         assert!(reread.has_probe_candidates(now + Duration::from_secs(2)));
+    }
+
+    struct BusySlotProbeEgress {
+        a_id: BatchId,
+        b_id: BatchId,
+        a_attempts: AtomicU64,
+        b_started: std::sync::atomic::AtomicBool,
+        b_finished: std::sync::atomic::AtomicBool,
+        b_release: tokio::sync::Notify,
+        ping_completed: AtomicU64,
+    }
+
+    impl Egress for BusySlotProbeEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            let id = batch.metadata.batch_id;
+            if id == self.a_id {
+                if self.a_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(EgressError::Backpressure {
+                        retry_after: Duration::from_secs(30),
+                        reason: "busy slot probe test".into(),
+                    });
+                }
+                return Ok(rouse_core::DeliveryAck::delivered(id, 1));
+            }
+            assert_eq!(id, self.b_id);
+            self.b_started.store(true, Ordering::Relaxed);
+            self.b_release.notified().await;
+            self.b_finished.store(true, Ordering::Relaxed);
+            Ok(rouse_core::DeliveryAck::delivered(id, 1))
+        }
+
+        async fn probe_health(&self) -> bool {
+            tokio::task::yield_now().await;
+            self.ping_completed.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    /// Все слоты (`max_concurrency = 1`) заняты висящим `INSERT` батча B, кадр A ждёт отложенного
+    /// ретрая через ~30 с: завершение пробника `/ping` обрабатывается циклом и без `join_next` задачи B.
+    #[tokio::test(start_paused = true)]
+    async fn probe_progresses_while_delivery_slot_busy_with_slow_insert() {
+        let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+        let a = BatchId::new();
+        let b = BatchId::new();
+        append_test_entry(&outbox, a).await;
+        append_test_entry(&outbox, b).await;
+        let egress = Arc::new(BusySlotProbeEgress {
+            a_id: a,
+            b_id: b,
+            a_attempts: AtomicU64::new(0),
+            b_started: std::sync::atomic::AtomicBool::new(false),
+            b_finished: std::sync::atomic::AtomicBool::new(false),
+            b_release: tokio::sync::Notify::new(),
+            ping_completed: AtomicU64::new(0),
+        });
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox,
+            egress.clone(),
+            DeliveryConfig {
+                max_concurrency: 1,
+                max_attempts: 1,
+                initial_backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_secs(30),
+                idle_poll_interval: Duration::from_millis(10),
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(no_coalesce());
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+
+        // За 5 с пробник успевает запуститься и завершиться, хотя слот всё ещё держит зависший INSERT B.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            egress.b_started.load(Ordering::Relaxed),
+            "INSERT B запущен и занимает слот"
+        );
+        assert!(
+            !egress.b_finished.load(Ordering::Relaxed),
+            "INSERT B должен всё ещё висеть на момент проверки"
+        );
+        assert!(
+            egress.ping_completed.load(Ordering::Relaxed) >= 1,
+            "ответ /ping обработан при занятом слоте без ожидания join_next"
+        );
+
+        // Освобождаем слот: `due` кадра A уже перенесено пробником на прошлый момент, ретрай идёт сразу.
+        egress.b_release.notify_one();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            stats.delivered(),
+            2,
+            "после освобождения слота оба батча доставлены без паузы 30 с"
+        );
+        assert_eq!(egress.a_attempts.load(Ordering::Relaxed), 2);
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    /// Частичный успех unit-задачи (`resolved_ids` доставлены, остаток `Pending`) не сбрасывает
+    /// `probe_wake_used` у оставшихся кадров: следующий `/ping` OK их досрочно не будит.
+    #[tokio::test(start_paused = true)]
+    async fn unit_task_partial_pending_keeps_probe_wake_used_until_clear() {
+        let now = TokioInstant::now();
+        let a = BatchId::new();
+        let b = BatchId::new();
+        let mut reread = PendingReread::default();
+        reread.add_stranded(a, 10, None);
+        reread.add_stranded(b, 11, None);
+        reread.prepare(now, Duration::from_millis(100), Duration::from_secs(30));
+        assert_eq!(reread.apply_probe_wake(now), 2);
+
+        let mut cursor = rouse_store::OutboxCursor { from_sequence: 50 };
+        let mut pending_ids: HashSet<BatchId> = HashSet::from([a, b]);
+        let mut task_units = HashMap::new();
+        let mut active = 1usize;
+        let mut fallback_queue = VecDeque::new();
+        let handle = tokio::spawn(async {});
+        let task_id = handle.id();
+        task_units.insert(task_id, (vec![a], 10));
+        handle.await.unwrap();
+
+        let stopped = on_unit_task_finished(
+            &mut cursor,
+            &mut pending_ids,
+            &mut task_units,
+            &mut active,
+            &mut reread,
+            &mut fallback_queue,
+            Some(Ok((
+                task_id,
+                (
+                    vec![a],
+                    vec![b],
+                    10,
+                    UnitCompletion::Pending {
+                        retry_after: Some(Duration::from_secs(20)),
+                    },
+                ),
+            ))),
+        );
+        assert!(!stopped);
+        assert!(
+            reread.stranded.contains_key(&a),
+            "незавершённый кадр a остался в stranded"
+        );
+        assert!(
+            !reread.stranded.contains_key(&b),
+            "доставленный b снят из stranded"
+        );
+        assert!(
+            reread.due[&a].probe_wake_used,
+            "частичный успех группы не сбрасывает probe_wake_used у оставшегося Pending-кадра"
+        );
+
+        let after = TokioInstant::now();
+        reread.prepare(after, Duration::from_millis(100), Duration::from_secs(30));
+        assert!(reread.due[&a].due >= after + Duration::from_secs(19));
+        assert!(!reread.has_probe_candidates(after));
+        assert_eq!(
+            reread.apply_probe_wake(after),
+            0,
+            "повторный /ping OK не будит кадр досрочно"
+        );
     }
 }

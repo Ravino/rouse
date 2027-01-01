@@ -35,6 +35,16 @@ impl<'p> RereadProbe<'p> {
         }
     }
 
+    /// Ближайший момент, когда цикл должен вернуться к опросу пробника из ожидания (`None` — таймер не нужен).
+    /// Во время активного пробника ограничен 200 мс, вне его — совпадает с расписанием `next_probe_at`.
+    pub fn wake_at(&self, now: TokioInstant) -> Option<TokioInstant> {
+        if self.in_flight.is_some() {
+            Some(now + Duration::from_millis(200))
+        } else {
+            self.next_probe_at
+        }
+    }
+
     /// Опросить завершение текущего пробника и при необходимости запустить следующий.
     /// Возвращает число кадров, чьё `due` было перенесено на «сейчас + малый джиттер».
     pub fn poll<E: Egress + ?Sized + 'p>(
