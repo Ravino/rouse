@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 # Базовая сборка требует Rust 1.89+ (apache-avro 0.23, uuid 1.29);
 # полная сборка со всеми фичами (--all-features, зависимость vrl 0.40) — Rust 1.95+.
@@ -12,12 +12,12 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Внутренние крейты Rouse 2.0 (граф зависимостей направлен вниз к rouse-core).
-rouse-core = { version = "1.4.0", path = "crates/rouse-core" }
-rouse-proto = { version = "1.4.0", path = "crates/rouse-proto" }
-rouse-codec = { version = "1.4.0", path = "crates/rouse-codec" }
-rouse-store = { version = "1.4.0", path = "crates/rouse-store" }
-rouse-p2p = { version = "1.4.0", path = "crates/rouse-p2p" }
-rouse-telemetry = { version = "1.4.0", path = "crates/rouse-telemetry" }
+rouse-core = { version = "1.4.1", path = "crates/rouse-core" }
+rouse-proto = { version = "1.4.1", path = "crates/rouse-proto" }
+rouse-codec = { version = "1.4.1", path = "crates/rouse-codec" }
+rouse-store = { version = "1.4.1", path = "crates/rouse-store" }
+rouse-p2p = { version = "1.4.1", path = "crates/rouse-p2p" }
+rouse-telemetry = { version = "1.4.1", path = "crates/rouse-telemetry" }
 # Общие внешние зависимости.
 # В `[dependencies]` крейта подключается как `{ workspace = true, optional = true }` (control-nats).
 async-nats = { version = "0.50", default-features = false, features = ["ring", "jetstream", "kv", "object-store"] }
