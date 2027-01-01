@@ -166,7 +166,8 @@ pub enum ConfigFormat {
 }
 
 impl ConfigFormat {
-    fn from_path(path: &Path) -> Result<Self, ConfigError> {
+    /// Определяет формат конфига по расширению пути (по умолчанию TOML).
+    pub fn from_path(path: &Path) -> Result<Self, ConfigError> {
         match path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -2092,15 +2093,120 @@ pub(crate) fn parse_with_unknown_keys(
     (parsed, ignored)
 }
 
+/// Структурированный результат офлайн-проверки текста конфигурации в памяти.
+///
+/// Критические ошибки (`errors`) означают, что конфиг нельзя применять; неизвестные
+/// ключи (`warnings`) не мешают работе агента, но учитываются строгим CLI-линтером.
+#[derive(Debug, Clone)]
+pub struct ConfigCheckReport {
+    parsed: Option<AgentConfig>,
+    snapshot: Option<RuntimeSnapshot>,
+    /// Фатальные ошибки синтаксиса, валидации, компиляции или подготовки схем/VRL.
+    pub errors: Vec<ConfigIssue>,
+    /// Предупреждения о неизвестных ключах конфигурации.
+    pub warnings: Vec<ConfigIssue>,
+}
+
+impl ConfigCheckReport {
+    fn invalid(errors: Vec<ConfigIssue>, warnings: Vec<ConfigIssue>) -> Self {
+        Self {
+            parsed: None,
+            snapshot: None,
+            errors,
+            warnings,
+        }
+    }
+
+    /// Возвращает `true`, только если фатальных ошибок нет.
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Возвращает проверенный [`AgentConfig`] строго при отсутствии фатальных ошибок.
+    pub fn ok_config(&self) -> Option<&AgentConfig> {
+        if self.errors.is_empty() {
+            self.parsed.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Чистая офлайн-проверка текста конфигурации в памяти без чтения файлов и сети.
+///
+/// Прогоняет разбор сбора неизвестных ключей, `validate_startup_sections`, `compile()`
+/// и `AgentPreparer::prepare` (компиляция схем и VRL). Неизвестные ключи попадают в
+/// `warnings`, все остальные проблемы — в `errors`; `parsed` заполняется только при
+/// `errors.is_empty()`.
+pub async fn lint_config_text(content: &str, format: ConfigFormat) -> ConfigCheckReport {
+    use crate::control::RuntimePreparer as _;
+
+    let (parsed, ignored) = parse_with_unknown_keys(content, format);
+    let warnings: Vec<ConfigIssue> = ignored
+        .into_iter()
+        .map(|key| {
+            ConfigIssue::new(
+                key,
+                "неизвестный параметр (опечатка?) — будет проигнорирован, проверьте имя ключа",
+            )
+        })
+        .collect();
+
+    let config = match parsed {
+        Ok(config) => config,
+        Err(err) => {
+            return ConfigCheckReport::invalid(
+                vec![ConfigIssue::new(
+                    "config",
+                    format!("ошибка разбора конфига: {err}"),
+                )],
+                warnings,
+            );
+        }
+    };
+
+    let mut errors = validate_startup_sections(&config);
+    let validate_err_msg = config.validate().err().map(|err| err.to_string());
+    match config.clone().compile(now_unix_ms()) {
+        Ok(snapshot) => {
+            if let Err(err) = (crate::control::AgentPreparer).prepare(&snapshot).await {
+                let msg = err.to_string();
+                let path = if msg.contains("VRL") || msg.contains("трансформац") {
+                    "transforms"
+                } else {
+                    "schemas"
+                };
+                errors.push(ConfigIssue::new(path, msg));
+            }
+            if errors.is_empty() {
+                ConfigCheckReport {
+                    parsed: Some(config),
+                    snapshot: Some(snapshot),
+                    errors,
+                    warnings,
+                }
+            } else {
+                ConfigCheckReport::invalid(errors, warnings)
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if validate_err_msg.as_deref() != Some(msg.as_str()) {
+                errors.push(ConfigIssue::new("routes", msg));
+            }
+            ConfigCheckReport::invalid(errors, warnings)
+        }
+    }
+}
+
 /// Чистый офлайн-линтер конфигурации агента (`--lint` и `--check-config`).
 ///
 /// Не создаёт каталогов и файлов, не читает и не пишет `state.json`/`blobs`, не открывает
 /// WAL и TCP/UDP-сокеты, не создаёт OTLP exporter и не выполняет сетевых запросов.
 /// Проверяет синтаксис и неизвестные ключи, `validate_startup_sections`, `compile()`
-/// и `AgentPreparer::prepare` (компиляция схем и VRL в памяти).
+/// и `AgentPreparer::prepare` (компиляция схем и VRL в памяти). В строгом режиме
+/// неизвестные ключи из `warnings` превращаются в ошибки линтера.
 pub async fn lint_agent_config(path: &Path) -> Result<LintReport, Vec<ConfigIssue>> {
-    use crate::control::RuntimePreparer as _;
-
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) => {
@@ -2115,61 +2221,20 @@ pub async fn lint_agent_config(path: &Path) -> Result<LintReport, Vec<ConfigIssu
         Err(err) => return Err(vec![ConfigIssue::new("config", err.to_string())]),
     };
 
-    let (parsed, ignored) = parse_with_unknown_keys(&content, format);
-
-    let mut issues: Vec<ConfigIssue> = ignored
-        .into_iter()
-        .map(|key| {
-            ConfigIssue::new(
-                key,
-                "неизвестный параметр (опечатка?) — будет проигнорирован, проверьте имя ключа",
-            )
-        })
-        .collect();
-
-    let config = match parsed {
-        Ok(config) => config,
-        Err(err) => {
-            issues.push(ConfigIssue::new(
-                "config",
-                format!("ошибка разбора конфига: {err}"),
-            ));
-            return Err(issues);
-        }
-    };
-
-    issues.extend(validate_startup_sections(&config));
-    let validate_err_msg = config.validate().err().map(|err| err.to_string());
-    match config.clone().compile(now_unix_ms()) {
-        Ok(snapshot) => {
-            let routes = snapshot.routes.streams.len();
-            let bundle_hash = snapshot.bundle_hash;
-            if let Err(err) = (crate::control::AgentPreparer).prepare(&snapshot).await {
-                let msg = err.to_string();
-                let path = if msg.contains("VRL") || msg.contains("трансформац") {
-                    "transforms"
-                } else {
-                    "schemas"
-                };
-                issues.push(ConfigIssue::new(path, msg));
-            }
-            if issues.is_empty() {
-                Ok(LintReport {
-                    routes,
-                    bundle_hash,
-                })
-            } else {
-                Err(issues)
-            }
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            if validate_err_msg.as_deref() != Some(msg.as_str()) {
-                issues.push(ConfigIssue::new("routes", msg));
-            }
-            Err(issues)
-        }
+    let report = lint_config_text(&content, format).await;
+    // В строгом CLI неизвестные ключи идут первыми в списке ошибок, как и раньше.
+    let mut issues = report.warnings;
+    issues.extend(report.errors);
+    if !issues.is_empty() {
+        return Err(issues);
     }
+    let snapshot = report
+        .snapshot
+        .expect("валидный отчёт без ошибок всегда содержит снапшот");
+    Ok(LintReport {
+        routes: snapshot.routes.streams.len(),
+        bundle_hash: snapshot.bundle_hash,
+    })
 }
 
 /// Локальный TOML/YAML-источник конфигурации.
@@ -3390,6 +3455,70 @@ unknown_field = 1
         #[cfg(all(feature = "arrow", feature = "schemas"))]
         assert!(paths.contains(&"schema_registries.sr.ca_pem"), "{paths:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lint_config_text_accepts_valid_toml_and_yaml() {
+        let toml_text = valid_toml(1);
+        let cfg: AgentConfig = toml::from_str(&toml_text).unwrap();
+        let yaml_text = serde_yaml::to_string(&cfg).unwrap();
+
+        for (text, format) in [
+            (toml_text, ConfigFormat::Toml),
+            (yaml_text, ConfigFormat::Yaml),
+        ] {
+            let report = lint_config_text(&text, format).await;
+            assert!(report.is_ok(), "ожидался ok, ошибки: {:?}", report.errors);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            assert!(report.ok_config().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn lint_config_text_treats_unknown_keys_as_warnings_only() {
+        let text = valid_toml(1).replace(
+            "[routes.\"db.events\"]",
+            "[batching]\ndrop_missing_tabel = false\n\n[routes.\"db.events\"]",
+        );
+        let report = lint_config_text(&text, ConfigFormat::Toml).await;
+        assert!(
+            report.is_ok(),
+            "неизвестный ключ не должен быть фатальным: {:?}",
+            report.errors
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.ok_config().is_some());
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.warnings[0].path, "batching.drop_missing_tabel");
+    }
+
+    #[tokio::test]
+    async fn lint_config_text_reports_syntax_error_without_panic() {
+        let report = lint_config_text("generation = 1\nroutes = [", ConfigFormat::Toml).await;
+        assert!(!report.is_ok());
+        assert!(report.ok_config().is_none());
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lint_config_text_rejects_zero_generation_and_bad_ch_type() {
+        let zero_gen = lint_config_text(
+            &valid_toml(1).replace("generation = 1", "generation = 0"),
+            ConfigFormat::Toml,
+        )
+        .await;
+        assert!(zero_gen.ok_config().is_none());
+        assert!(!zero_gen.errors.is_empty());
+
+        let bad_ch_type = format!(
+            "{}\n[schemas.7]\nid = 7\ngeneration = 1\nsubject = \"db.events-value\"\nversion = 1\nformat = \"json_schema\"\ndefinition = \"{{\\\"type\\\":\\\"object\\\"}}\"\n[[schemas.7.columns]]\nsource_path = \"id\"\nch_column = \"id\"\nch_type = \"UInt99x\"\nnullable = false\n",
+            valid_toml(1)
+        );
+        let report = lint_config_text(&bad_ch_type, ConfigFormat::Toml).await;
+        assert!(report.ok_config().is_none());
+        assert!(!report.errors.is_empty(), "{report:?}");
     }
 
     #[test]

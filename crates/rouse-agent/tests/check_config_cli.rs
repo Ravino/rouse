@@ -380,6 +380,24 @@ fn ephemeral_port_zero_passes_cli_linter() {
 }
 
 #[test]
+fn unknown_key_only_fails_strict_cli_lint() {
+    let dir = TestDir::new();
+    let text = format!(
+        "{}\n[batching]\ndrop_missing_tabel = false\n",
+        valid_toml(&dir.path().join("outbox"))
+    );
+    let path = dir.write("unknown.toml", &text);
+    let out = run_lint(&path, "--check-config");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("rouse-agent --check-config: batching.drop_missing_tabel:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Найдено ошибок: 1"), "{stderr}");
+}
+
+#[test]
 fn zero_generation_and_port_conflict_rejected_by_linter() {
     let dir = TestDir::new();
     let zero_gen =
