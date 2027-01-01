@@ -1677,42 +1677,14 @@ fn default_max_outbox_bytes() -> u64 {
     8 << 30
 }
 
-/// Десериализует `routes` через `MapAccess` с явным отклонением повторных ключей:
-/// `BTreeMap` по умолчанию молча перезаписывает дубль (last-wins в YAML/JSON).
+/// Десериализует `routes` через общий десериализатор `rouse-core` с отклонением повторных ключей.
 fn deserialize_unique_routes<'de, D>(
     deserializer: D,
 ) -> Result<BTreeMap<String, StreamRoute>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct RoutesVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for RoutesVisitor {
-        type Value = BTreeMap<String, StreamRoute>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("map маршрутов routes с уникальными ключами")
-        }
-
-        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-        where
-            M: serde::de::MapAccess<'de>,
-        {
-            let mut routes = BTreeMap::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if routes.contains_key(&key) {
-                    return Err(serde::de::Error::custom(format!(
-                        "повторяющийся ключ маршрута routes.{key} (duplicate route key): ключи маршрутов должны быть уникальны"
-                    )));
-                }
-                let route = map.next_value::<StreamRoute>()?;
-                routes.insert(key, route);
-            }
-            Ok(routes)
-        }
-    }
-
-    deserializer.deserialize_map(RoutesVisitor)
+    rouse_core::deserialize_unique_stream_routes(deserializer)
 }
 
 impl AgentConfig {

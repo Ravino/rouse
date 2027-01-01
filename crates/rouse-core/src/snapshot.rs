@@ -731,4 +731,107 @@ mod tests {
         let pinned = store.load_pinned(Generation(1), v1.bundle_hash).unwrap();
         assert_eq!(pinned.as_ref(), &v1);
     }
+
+    #[test]
+    fn canonical_golden_bytes_and_hash_unchanged_for_route_streams() {
+        let mut empty = snapshot(5);
+        empty.routes.streams.clear();
+        empty.schemas.schemas.clear();
+        empty.created_at_unix_ms = 5_000;
+        let empty_bytes = empty.canonical_bytes().unwrap();
+        let empty_str = String::from_utf8(empty_bytes.clone()).unwrap();
+        let zero_hex = "0".repeat(64);
+        assert_eq!(
+            empty_str,
+            format!(
+                "{{\"generation\":5,\"bundle_hash\":\"{zero_hex}\",\"routes\":{{\"generation\":5,\"streams\":{{}}}},\"schemas\":{{\"generation\":1,\"schemas\":{{}}}},\"transforms\":[],\"created_at_unix_ms\":0}}"
+            )
+        );
+        let empty_hash = empty.compute_bundle_hash().unwrap();
+        assert_eq!(
+            empty_hash.to_hex(),
+            "ed6c2866a48269193f75fd318abbbd44d62b1e2e35785b9b5922467a2f70ad6b"
+        );
+        empty.bundle_hash = empty_hash;
+        let decoded_empty = RuntimeSnapshot::decode_canonical_bundle(
+            &empty_bytes,
+            empty_hash,
+            Generation(5),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(decoded_empty, empty);
+        assert_eq!(decoded_empty.canonical_bytes().unwrap(), empty_bytes);
+
+        let mut populated = snapshot(5);
+        populated.schemas.schemas.insert(
+            crate::SchemaId(7),
+            crate::SchemaDefinition {
+                id: crate::SchemaId(7),
+                generation: Generation(1),
+                format: crate::SchemaFormat::JsonSchema,
+                subject: "db.t-value".to_owned(),
+                version: 1,
+                definition: "{\"type\":\"object\"}".to_owned(),
+                columns: vec![crate::ColumnMapping {
+                    source_path: "id".to_owned(),
+                    ch_column: "id".to_owned(),
+                    ch_type: "UInt64".to_owned(),
+                    nullable: false,
+                }],
+            },
+        );
+        populated.transforms.push(TransformSpec {
+            name: "t1".to_owned(),
+            stream: "db.t".to_owned(),
+            source: ".x = 1".to_owned(),
+        });
+        populated.created_at_unix_ms = 5_000;
+        let populated_bytes = populated.canonical_bytes().unwrap();
+        let populated_str = String::from_utf8(populated_bytes.clone()).unwrap();
+        let route_json = serde_json::to_string(&populated.routes.streams["db.t"]).unwrap();
+        let schema_json =
+            serde_json::to_string(&populated.schemas.schemas[&crate::SchemaId(7)]).unwrap();
+        let transform_json = serde_json::to_string(&populated.transforms[0]).unwrap();
+        assert_eq!(
+            populated_str,
+            format!(
+                "{{\"generation\":5,\"bundle_hash\":\"{zero_hex}\",\"routes\":{{\"generation\":5,\"streams\":{{\"db.t\":{route_json}}}}},\"schemas\":{{\"generation\":1,\"schemas\":{{\"7\":{schema_json}}}}},\"transforms\":[{transform_json}],\"created_at_unix_ms\":0}}"
+            )
+        );
+        let populated_hash = populated.compute_bundle_hash().unwrap();
+        assert_eq!(
+            populated_hash.to_hex(),
+            "e7f5800b6ea199cb36e072d045a290212ed3960bf64e287b5184a971951976f2"
+        );
+        populated.bundle_hash = populated_hash;
+        let decoded_populated = RuntimeSnapshot::decode_canonical_bundle(
+            &populated_bytes,
+            populated_hash,
+            Generation(5),
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(decoded_populated, populated);
+        assert_eq!(
+            decoded_populated.canonical_bytes().unwrap(),
+            populated_bytes
+        );
+    }
+
+    #[test]
+    fn canonical_bundle_with_at_sign_stream_key_rejected() {
+        let mut bad = snapshot(2);
+        let route = bad.routes.streams.remove("db.t").unwrap();
+        bad.routes.streams.insert("db.events@1".to_owned(), route);
+        bad.bundle_hash = bad.compute_bundle_hash().unwrap();
+        assert!(bad.validate().is_err());
+        assert!(bad.verify_integrity().is_err());
+        let bytes = bad.canonical_bytes().unwrap();
+        let raw_hash = BundleHash::compute(&bytes);
+        assert!(
+            RuntimeSnapshot::decode_canonical_bundle(&bytes, raw_hash, Generation(2), 2_000)
+                .is_err()
+        );
+    }
 }

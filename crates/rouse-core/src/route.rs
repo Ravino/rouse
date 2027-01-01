@@ -13,6 +13,7 @@ pub struct RouteSnapshot {
     /// Поколение конфигурации маршрутов.
     pub generation: Generation,
     /// Потоки по имени (`db.table`).
+    #[serde(deserialize_with = "deserialize_unique_stream_routes")]
     pub streams: BTreeMap<String, StreamRoute>,
 }
 
@@ -20,6 +21,13 @@ impl RouteSnapshot {
     /// Проверяет целостность графа маршрутов: существование пулов, веса и отсутствие дублей.
     pub fn validate(&self) -> Result<(), RouteError> {
         for (name, route) in &self.streams {
+            if name.contains('@') {
+                return Err(RouteError::InvalidField {
+                    stream: name.clone(),
+                    field: "key",
+                    reason: "ключ маршрута не должен содержать '@' — суффикс шарда @N указывается в запросе, а ключ routes задаётся без него",
+                });
+            }
             route.validate(name)?;
         }
         Ok(())
@@ -71,6 +79,47 @@ impl RouteSnapshot {
             .ok_or_else(|| RouteError::UnknownStream(stream.to_owned()))?;
         route.resolve_with_key(stream, target, shard_key)
     }
+}
+
+/// Десериализует карту маршрутов через `MapAccess` с явным отклонением повторных ключей.
+///
+/// Штатный `BTreeMap` при дубле ключа в JSON/YAML молча оставляет последнее значение (last-wins).
+/// Функция общая для `AgentConfig.routes` и `RouteSnapshot.streams`; `Serialize` не затрагивается,
+/// поэтому канонические байты и хеши валидных бандлов не меняются.
+pub fn deserialize_unique_stream_routes<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, StreamRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RoutesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RoutesVisitor {
+        type Value = BTreeMap<String, StreamRoute>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("map маршрутов routes с уникальными ключами")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut routes = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if routes.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "повторяющийся ключ маршрута routes.{key} (duplicate route key): ключи маршрутов должны быть уникальны"
+                    )));
+                }
+                let route = map.next_value::<StreamRoute>()?;
+                routes.insert(key, route);
+            }
+            Ok(routes)
+        }
+    }
+
+    deserializer.deserialize_map(RoutesVisitor)
 }
 
 /// Маршрут одного логического потока.
@@ -1782,5 +1831,44 @@ mod tests {
                 .contains("\"schema_validation\":true")
         );
         snap.validate().unwrap();
+    }
+
+    #[test]
+    fn route_key_with_at_sign_rejected_but_request_suffix_allowed() {
+        let mut snap = sample_route();
+        snap.validate().unwrap();
+        assert!(
+            snap.resolve("db.events", RouteTarget::Shard(1)).is_ok(),
+            "запрос с суффиксом @1 для обычного ключа маршрута обязан разрешаться"
+        );
+
+        let route = snap.streams.remove("db.events").unwrap();
+        snap.streams.insert("db.events@1".to_owned(), route);
+        match snap.validate() {
+            Err(RouteError::InvalidField { stream, field, .. }) => {
+                assert_eq!(stream, "db.events@1");
+                assert_eq!(field, "key");
+            }
+            other => panic!("ключ маршрута с '@' обязан отклоняться: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streams_type_deserializer_rejects_duplicate_keys_in_raw_json() {
+        let snap = sample_route();
+        let canonical = serde_json::to_string(&snap).unwrap();
+        let decoded: RouteSnapshot = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(decoded, snap);
+
+        let route_json = serde_json::to_string(&snap.streams["db.events"]).unwrap();
+        let raw_dup = format!(
+            "{{\"generation\":1,\"streams\":{{\"db.events\":{route_json},\"db.events\":{route_json}}}}}"
+        );
+        let err = serde_json::from_str::<RouteSnapshot>(&raw_dup)
+            .expect_err("дубль ключа streams на уровне типа обязан отклоняться");
+        assert!(
+            err.to_string().contains("повторяющийся ключ маршрута"),
+            "неожиданный текст ошибки: {err}"
+        );
     }
 }

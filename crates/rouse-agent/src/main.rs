@@ -26,6 +26,7 @@ use rouse_agent::control::ManifestSource;
 use rouse_agent::control::ManifestWatch;
 use rouse_agent::control::{
     AgentPreparer, ConfigManager, ConfigManagerHandle, ConfigManagerOptions, DiskBundleCache,
+    LocalRouteContext,
 };
 #[cfg(feature = "clickhouse")]
 use rouse_agent::delivery::{DeliveryConfig, DeliveryLoop};
@@ -192,7 +193,11 @@ async fn run_data_plane(
             ),
             ..ConfigManagerOptions::default()
         },
-    );
+    )
+    .with_local_route_context(LocalRouteContext {
+        schema_registries: config.schema_registries.keys().cloned().collect(),
+        max_buffered_bytes: config.batching.max_buffered_bytes,
+    });
 
     // Recovery выполняется строго до bind HTTP/gRPC/UDP и до открытия WAL.
     let recovered = manager.recover().await?;

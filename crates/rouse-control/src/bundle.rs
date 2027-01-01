@@ -526,4 +526,37 @@ mod tests {
             Err(BundleStoreError::HashMismatch { .. })
         ));
     }
+
+    #[test]
+    fn put_rejects_at_sign_route_key_and_accepts_plain_key() {
+        let dir = tempdir().expect("tempdir");
+        let store = BundleStore::open(dir.path()).expect("store");
+
+        let mut bad = snapshot(2);
+        let route = bad.routes.streams.remove("db.t").unwrap();
+        bad.routes.streams.insert("db.events@1".to_owned(), route);
+        bad.bundle_hash = bad.compute_bundle_hash().unwrap();
+        let bad_bytes = bad.canonical_bytes().unwrap();
+        let bad_hash = BundleHash::compute(&bad_bytes);
+        let res = store.put_with_hash(bad_hash, &bad_bytes);
+        assert!(
+            matches!(res, Err(BundleStoreError::Snapshot(_))),
+            "бандл с '@' в ключе маршрута обязан отклоняться: {res:?}"
+        );
+        assert!(
+            store.get(bad_hash).unwrap().is_none(),
+            "битый бандл не сохранён"
+        );
+
+        let mut good = snapshot(2);
+        let route = good.routes.streams.remove("db.t").unwrap();
+        good.routes.streams.insert("db.events".to_owned(), route);
+        good.bundle_hash = good.compute_bundle_hash().unwrap();
+        let good_bytes = good.canonical_bytes().unwrap();
+        let (hash, outcome) = store
+            .put(&good_bytes)
+            .expect("обычный ключ без '@' принимается");
+        assert_eq!(hash, good.bundle_hash);
+        assert_eq!(outcome, PutOutcome::Created);
+    }
 }

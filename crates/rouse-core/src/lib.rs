@@ -39,7 +39,7 @@ pub use route::{
     MissingHashKeyPolicy, PinnedRoute, PoolConfig, PushSchemaRouteConfig, PushWireFormat,
     ReplicaConfig, ResolvedRoute, RouteBatchingOverride, RouteDurability, RouteSnapshot,
     ShardKeyValue, ShardPolicy, StorageBackend, StreamRoute, TimeUnit, bucket_for_values,
-    encode_shard_key, normalize_endpoint, shard_key_bucket,
+    deserialize_unique_stream_routes, encode_shard_key, normalize_endpoint, shard_key_bucket,
 };
 pub use schema::{ColumnMapping, SchemaDefinition, SchemaFormat, SchemaSnapshot};
 pub use snapshot::{MAX_CANONICAL_BUNDLE_BYTES, RuntimeSnapshot, SnapshotStore, TransformSpec};

@@ -146,6 +146,13 @@ bind портов и открытия WAL и прерывается на пер�
   реплики, лимиты/батчинг/durability маршрута, `push_schema` при уже существующем в стартовом TOML
   `registry`), `schemas`, `transforms`. При смене через CP учитывайте, что `registry` в
   `push_schema.registry` должен быть профилем из локального `schema_registries` стартового TOML.
+- **Паритет валидации Local ↔ CP:** уникальность ключей `routes` и запрет `@` в ключе маршрута
+  едины для локального TOML/YAML и CP-бандлов (`RouteSnapshot.streams`) — на сервере `PUT /v1/bundles`
+  такой бандл отклоняется сразу. На агенте перед CAS-применением нового манифеста дополнительно
+  проверяются `push_schema.registry` (наличие локального профиля), `push_schema.mapping_schema_id`
+  (наличие в `schemas` снапшота) и `batching.max_bytes <= batching.max_buffered_bytes` локального
+  TOML: при нарушении агент отправляет NACK (`ApplyState::Error`) и продолжает работать на прежнем
+  активном конфиге. URL, логины и пароли SR в бандлы не передаются и остаются локальными.
 - **Startup-only (требуют рестарта процесса; изменение отклоняется с `StartupOnlyChanged`,
   активный снапшот сохраняется):** `listen_http`, `outbox_dir`, `max_outbox_bytes`, вся секция
   `ingress.*` (включая `max_in_flight_requests`, `max_in_flight_body_bytes`, `durability`,

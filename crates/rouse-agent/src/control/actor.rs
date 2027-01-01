@@ -361,6 +361,18 @@ impl ConfigManagerHandle {
     }
 }
 
+/// Локальные параметры агента для preflight новых маршрутов до CAS.
+///
+/// Значения берутся из локального `AgentConfig` и никогда не передаются в Control Plane
+/// (URL, логины и пароли Schema Registry остаются только на агенте).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRouteContext {
+    /// Имена настроенных в локальном TOML профилей `[schema_registries]`.
+    pub schema_registries: std::collections::BTreeSet<String>,
+    /// Глобальный потолок `batching.max_buffered_bytes` локального TOML.
+    pub max_buffered_bytes: u64,
+}
+
 /// Актор управления конфигурацией: сериализует prepare/CAS/recovery и владеет durable state.
 pub struct ConfigManager<P: RuntimePreparer> {
     store: Arc<SnapshotStore>,
@@ -368,6 +380,7 @@ pub struct ConfigManager<P: RuntimePreparer> {
     preparer: P,
     telemetry: Telemetry,
     options: ConfigManagerOptions,
+    local_route_context: Option<LocalRouteContext>,
     fetcher: Option<Arc<dyn DynBundleFetcher>>,
     reporter: Option<Arc<dyn DynControlReporter>>,
     active_prepared: Option<P::Prepared>,
@@ -432,6 +445,7 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
             preparer,
             telemetry,
             options,
+            local_route_context: None,
             fetcher: None,
             reporter: None,
             active_prepared: None,
@@ -449,6 +463,52 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
     pub fn with_reporter<R: ControlReporter + 'static>(mut self, reporter: R) -> Self {
         self.reporter = Some(Arc::new(reporter));
         self
+    }
+
+    /// Задаёт локальный контекст агента для preflight новых маршрутов при `apply_remote`/`apply_local`.
+    ///
+    /// На путь `recover` (восстановление durable кэша при старте) эта проверка не влияет, чтобы
+    /// удаление оператором SR-профиля или уменьшение `max_buffered_bytes` в TOML не роняло старт.
+    pub fn with_local_route_context(mut self, context: LocalRouteContext) -> Self {
+        self.local_route_context = Some(context);
+        self
+    }
+
+    /// Проверяет новый снапшот на внутренние ссылки и соответствие локальному контексту агента.
+    fn preflight_candidate(&self, next: &RuntimeSnapshot) -> Result<(), ConfigError> {
+        for (stream, route) in &next.routes.streams {
+            if let Some(ps) = &route.push_schema {
+                if let Some(mapping_id) = ps.mapping_schema_id
+                    && !next
+                        .schemas
+                        .schemas
+                        .contains_key(&rouse_core::SchemaId(mapping_id))
+                {
+                    return Err(ConfigError::Prepare(format!(
+                        "routes.{stream}.push_schema.mapping_schema_id ссылается на отсутствующую в schemas схему {mapping_id}"
+                    )));
+                }
+                if let Some(ctx) = &self.local_route_context
+                    && let Some(registry) = &ps.registry
+                    && !ctx.schema_registries.contains(registry)
+                {
+                    return Err(ConfigError::Prepare(format!(
+                        "routes.{stream}.push_schema.registry ссылается на неизвестный локальный профиль {registry:?} агента"
+                    )));
+                }
+            }
+            if let Some(ctx) = &self.local_route_context
+                && let Some(ov) = &route.batching
+                && let Some(max_bytes) = ov.max_bytes
+                && max_bytes > ctx.max_buffered_bytes
+            {
+                return Err(ConfigError::Prepare(format!(
+                    "routes.{stream}.batching.max_bytes ({max_bytes}) превышает локальный batching.max_buffered_bytes ({})",
+                    ctx.max_buffered_bytes
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Хэндл для чтения активного снапшота до запуска actor loop.
@@ -840,6 +900,10 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
             }
         };
 
+        if let Err(err) = self.preflight_candidate(&next) {
+            return Ok(self.reject(&active, &desired, err).await);
+        }
+
         let prepared = match self.preparer.prepare(&next).await {
             Ok(prepared) => prepared,
             Err(err) => return Ok(self.reject(&active, &desired, err).await),
@@ -923,6 +987,10 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
         let active = self.store.load_full();
         snapshot.bundle_hash = snapshot.compute_bundle_hash()?;
         snapshot.verify_integrity()?;
+        if let Err(err) = self.preflight_candidate(&snapshot) {
+            self.telemetry.inc_config_activation_error();
+            return Err(err);
+        }
         if snapshot.generation.0 <= active.generation.0 {
             self.telemetry.inc_config_activation_error();
             return Err(rouse_core::SnapshotError::StaleGeneration {
@@ -1718,5 +1786,235 @@ mod tests {
         );
         cancel.cancel();
         worker.await.unwrap();
+    }
+
+    struct StaticBundles(std::collections::HashMap<BundleHash, Bytes>);
+
+    impl BundleFetcher for StaticBundles {
+        async fn fetch(
+            &self,
+            expected_hash: BundleHash,
+            max_bytes: u64,
+        ) -> Result<Bytes, ConfigError> {
+            let bytes = self
+                .0
+                .get(&expected_hash)
+                .cloned()
+                .ok_or_else(|| ConfigError::ControlTransport("bundle не найден".to_owned()))?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(ConfigError::BundleTooLarge {
+                    actual: bytes.len(),
+                    limit: max_bytes,
+                });
+            }
+            Ok(bytes)
+        }
+    }
+
+    fn local_ctx_snapshot(generation: u64) -> RuntimeSnapshot {
+        use rouse_core::{
+            Compression, PoolConfig, ReplicaConfig, RouteSnapshot, SchemaSnapshot, ShardPolicy,
+            StreamRoute,
+        };
+
+        let mut pools = std::collections::BTreeMap::new();
+        pools.insert(
+            "default".to_owned(),
+            PoolConfig {
+                replicas: vec![ReplicaConfig {
+                    endpoint: "http://127.0.0.1:8123".to_owned(),
+                    weight: 1,
+                }],
+                compression: Compression::None,
+                max_in_flight: 4,
+            },
+        );
+        let mut streams = std::collections::BTreeMap::new();
+        streams.insert(
+            "db.t".to_owned(),
+            StreamRoute {
+                default_pool: "default".to_owned(),
+                policy: ShardPolicy::Explicit,
+                shards: std::collections::BTreeMap::new(),
+                pools,
+                max_outbox_bytes: None,
+                max_pending_batches: None,
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
+                schema_validation: false,
+                batching: None,
+                durability: None,
+            },
+        );
+        let mut snap = RuntimeSnapshot {
+            generation: Generation(generation),
+            bundle_hash: BundleHash::ZERO,
+            routes: RouteSnapshot {
+                generation: Generation(generation),
+                streams,
+            },
+            schemas: SchemaSnapshot {
+                generation: Generation(generation),
+                schemas: std::collections::BTreeMap::new(),
+            },
+            transforms: Vec::new(),
+            created_at_unix_ms: generation * 1_000,
+        };
+        snap.bundle_hash = snap.compute_bundle_hash().unwrap();
+        snap
+    }
+
+    fn remote_desired(snapshot: &RuntimeSnapshot, active: &RuntimeSnapshot) -> DesiredManifest {
+        DesiredManifest {
+            manifest: BundleManifest {
+                generation: snapshot.generation,
+                bundle_hash: snapshot.bundle_hash,
+                previous_known_good: None,
+                target_cohorts: vec!["canary".to_owned()],
+                created_at_unix_ms: snapshot.created_at_unix_ms,
+            },
+            expected_active_hash: active.bundle_hash,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_preflight_unknown_sr_profile_nacks_before_cas_and_keeps_fencing_clean() {
+        use rouse_core::{PushSchemaRouteConfig, RouteBatchingOverride};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let telemetry = Telemetry::new();
+
+        let ctx = LocalRouteContext {
+            schema_registries: ["sr_main".to_owned()].into_iter().collect(),
+            max_buffered_bytes: 4_096,
+        };
+
+        let v1 = local_ctx_snapshot(1);
+
+        // 1. Неизвестный локальному TOML SR-профиль: NACK (ApplyState::Error) до CAS.
+        let mut unknown_sr = local_ctx_snapshot(2);
+        unknown_sr
+            .routes
+            .streams
+            .get_mut("db.t")
+            .unwrap()
+            .push_schema = Some(PushSchemaRouteConfig {
+            registry: Some("unknown_profile".to_owned()),
+            ..PushSchemaRouteConfig::default()
+        });
+        unknown_sr.bundle_hash = unknown_sr.compute_bundle_hash().unwrap();
+
+        // 2. max_bytes маршрута выше локального max_buffered_bytes.
+        let mut too_big = local_ctx_snapshot(3);
+        too_big.routes.streams.get_mut("db.t").unwrap().batching = Some(RouteBatchingOverride {
+            max_bytes: Some(8_192),
+            ..RouteBatchingOverride::default()
+        });
+        too_big.bundle_hash = too_big.compute_bundle_hash().unwrap();
+
+        // 3. mapping_schema_id отсутствует в schemas снапшота.
+        let mut bad_mapping = local_ctx_snapshot(4);
+        bad_mapping
+            .routes
+            .streams
+            .get_mut("db.t")
+            .unwrap()
+            .push_schema = Some(PushSchemaRouteConfig {
+            registry: Some("sr_main".to_owned()),
+            mapping_schema_id: Some(999),
+            ..PushSchemaRouteConfig::default()
+        });
+        bad_mapping.bundle_hash = bad_mapping.compute_bundle_hash().unwrap();
+
+        let mut good = local_ctx_snapshot(5);
+        good.routes.streams.get_mut("db.t").unwrap().push_schema = Some(PushSchemaRouteConfig {
+            registry: Some("sr_main".to_owned()),
+            ..PushSchemaRouteConfig::default()
+        });
+        good.bundle_hash = good.compute_bundle_hash().unwrap();
+
+        let mut bundles = std::collections::HashMap::new();
+        for snap in [&v1, &unknown_sr, &too_big, &bad_mapping, &good] {
+            bundles.insert(
+                snap.bundle_hash,
+                Bytes::from(snap.canonical_bytes().unwrap()),
+            );
+        }
+
+        let mut manager = ConfigManager::new(
+            Arc::clone(&store),
+            cache.clone(),
+            AgentPreparer,
+            telemetry.clone(),
+            ConfigManagerOptions::default(),
+        )
+        .with_fetcher(StaticBundles(bundles))
+        .with_local_route_context(ctx.clone());
+
+        let first = manager
+            .apply_remote(remote_desired(&v1, &store.load_full()))
+            .await
+            .unwrap();
+        assert_eq!(first.state, ApplyState::Activated);
+        let v1_active = store.load_full();
+        assert_eq!(v1_active.generation, Generation(1));
+        assert_eq!(telemetry.config_active_generation(), 1);
+
+        for bad in [&unknown_sr, &too_big, &bad_mapping] {
+            let report = manager
+                .apply_remote(remote_desired(bad, &v1_active))
+                .await
+                .unwrap();
+            assert_eq!(
+                report.state,
+                ApplyState::Error,
+                "битый бандл: {}",
+                bad.bundle_hash
+            );
+            assert_eq!(report.active_generation, Generation(1));
+            assert_eq!(report.active_hash, v1.bundle_hash);
+            assert_eq!(store.load().generation, Generation(1));
+            assert_eq!(store.load().bundle_hash, v1.bundle_hash);
+            assert_eq!(telemetry.config_active_generation(), 1);
+        }
+        let state = cache.load_state().unwrap();
+        assert!(
+            state.prepared.is_none(),
+            "отказанный бандл не оставляет prepared intent"
+        );
+
+        // Следующий валидный бандл с большим generation активируется штатно (fencing не отравлен).
+        let ok = manager
+            .apply_remote(remote_desired(&good, &v1_active))
+            .await
+            .unwrap();
+        assert_eq!(ok.state, ApplyState::Activated);
+        assert_eq!(store.load().generation, Generation(5));
+        assert_eq!(store.load().bundle_hash, good.bundle_hash);
+        assert_eq!(telemetry.config_active_generation(), 5);
+
+        // Восстановление кэша при старте НЕ проверяет локальные SR-профили: если оператор удалил
+        // профиль `sr_main` из нового TOML, агент всё равно поднимает durable active из кэша.
+        let fresh_cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store2 = Arc::new(SnapshotStore::default());
+        let mut recovery_manager = ConfigManager::new(
+            Arc::clone(&store2),
+            fresh_cache,
+            AgentPreparer,
+            Telemetry::new(),
+            ConfigManagerOptions::default(),
+        )
+        .with_local_route_context(LocalRouteContext {
+            schema_registries: std::collections::BTreeSet::new(),
+            max_buffered_bytes: 1_024,
+        });
+        let recovered = recovery_manager.recover().await.unwrap();
+        assert!(
+            recovered.is_some(),
+            "recover обязан восстановить активный кэш"
+        );
+        assert_eq!(store2.load().generation, Generation(5));
     }
 }
