@@ -36,6 +36,9 @@ use crate::egress::{
 use crate::telemetry::{ChErrorClass, Telemetry, ValueDropReason};
 
 mod coalesce;
+mod probe;
+
+use self::probe::{DEFAULT_PROBE_INTERVAL, RereadProbe};
 
 use self::coalesce::{
     CoalesceAdd, CoalesceBuffer, EffectiveBatching, FlushedGroup, MergedUnitData, SplitLayout,
@@ -228,6 +231,10 @@ struct StrandedWait {
     queued: bool,
     /// Индекс следующего раунда экспоненциального backoff этого кадра.
     next_round: u32,
+    /// Раннее пробуждение по `/ping` уже использовано для текущего эпизода зависания.
+    /// Сбрасывается только снятием записи из `stranded` (`clear_stranded`), чтобы успешный `/ping`
+    /// при падающем `INSERT` не превращал backoff в регулярный шторм ретраев.
+    probe_wake_used: bool,
 }
 
 /// Состояние отложенного повторного чтения батчей, оставшихся `Pending` в Outbox.
@@ -264,6 +271,7 @@ impl PendingReread {
                         scheduled: false,
                         queued: false,
                         next_round: 0,
+                        probe_wake_used: false,
                     },
                 );
             }
@@ -355,6 +363,35 @@ impl PendingReread {
             None => now + idle_poll,
         }
     }
+
+    /// Есть ли кадры с будущим `due`, которым ещё разрешено одно раннее пробуждение по `/ping`.
+    fn has_probe_candidates(&self, now: TokioInstant) -> bool {
+        self.due
+            .values()
+            .any(|w| w.scheduled && !w.queued && !w.probe_wake_used && w.due > now)
+    }
+
+    /// Переносит `due` кандидатов на ближайшее время с малым разбросом, помечая их `probe_wake_used`.
+    /// Уже взятие в работу (`queued`), уже наступившие `due` и уже будившиеся ранее кадры не трогает.
+    fn apply_probe_wake(&mut self, now: TokioInstant) -> usize {
+        let mut woken = 0usize;
+        for w in self.due.values_mut() {
+            if w.scheduled && !w.queued && !w.probe_wake_used && w.due > now {
+                w.due = now + probe_wake_jitter();
+                w.probe_wake_used = true;
+                woken += 1;
+            }
+        }
+        woken
+    }
+}
+
+/// Небольшой разброс (0..250 мс) при раннем пробуждении группы кадров по `/ping`.
+fn probe_wake_jitter() -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u32, |d| d.subsec_nanos());
+    Duration::from_millis(u64::from(nanos % 250))
 }
 
 fn on_task_finished(
@@ -404,6 +441,7 @@ pub struct DeliveryLoop<O, E> {
     telemetry: Option<Telemetry>,
     coalesce_config: crate::config::BatchingConfig,
     storage_kind: StorageBackend,
+    probe_interval: Duration,
 }
 
 impl<O, E> DeliveryLoop<O, E>
@@ -442,6 +480,7 @@ where
             telemetry: None,
             coalesce_config: crate::config::BatchingConfig::default(),
             storage_kind: StorageBackend::Disk,
+            probe_interval: DEFAULT_PROBE_INTERVAL,
         })
     }
 
@@ -516,6 +555,7 @@ where
         // Дочерний токен задач: обычная отмена `self.cancel` доходит мгновенно, а при истечении
         // drain-таймаута мы дополнительно отменяем его перед abort, чтобы задачи вышли из сна ретрая.
         let drain_cancel = self.cancel.child_token();
+        let mut probe = RereadProbe::new(self.probe_interval);
 
         loop {
             let mut outbox_stopped = false;
@@ -570,6 +610,11 @@ where
                 self.config.initial_backoff,
                 self.config.max_backoff,
             );
+            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
+                tracing::debug!(
+                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
+                );
+            }
             reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             // Читаем не больше записей, чем свободных слотов параллелизма: курсор продвигается
@@ -783,6 +828,7 @@ where
         // Все id в ней остаются в `pending_ids`, поэтому повторное чтение Outbox их пропускает.
         let mut fallback_queue: VecDeque<OutboxEntry> = VecDeque::new();
         let max_open = co_cfg.max_open_groups.max(1);
+        let mut probe = RereadProbe::new(self.probe_interval);
 
         loop {
             let mut stopped = false;
@@ -866,6 +912,11 @@ where
                 self.config.initial_backoff,
                 self.config.max_backoff,
             );
+            if probe.poll(&*self.egress, &mut reread, TokioInstant::now()) > 0 {
+                tracing::debug!(
+                    "ClickHouse отвечает на /ping: досрочное пробуждение отложенных ретраев"
+                );
+            }
             reread.rewind_due_cursor(&mut cursor, TokioInstant::now());
 
             let read_limits = ReadLimits {
@@ -7407,5 +7458,319 @@ mod tests {
             "Delivered-учёт снимает все исходные id из pending_ids"
         );
         assert!(reread.stranded.is_empty());
+    }
+
+    struct PingProbeEgress {
+        healthy: std::sync::atomic::AtomicBool,
+        always_fail: std::sync::atomic::AtomicBool,
+        fail_retry_after: Option<Duration>,
+        deliver_calls: AtomicU64,
+        ping_calls: AtomicU64,
+        deliver_at: Mutex<Vec<TokioInstant>>,
+        ping_active: AtomicU64,
+        max_ping_active: AtomicU64,
+        hang_ping: std::sync::atomic::AtomicBool,
+    }
+
+    impl PingProbeEgress {
+        fn new(healthy: bool, fail_retry_after: Option<Duration>) -> Self {
+            Self {
+                healthy: std::sync::atomic::AtomicBool::new(healthy),
+                always_fail: std::sync::atomic::AtomicBool::new(false),
+                fail_retry_after,
+                deliver_calls: AtomicU64::new(0),
+                ping_calls: AtomicU64::new(0),
+                deliver_at: Mutex::new(Vec::new()),
+                ping_active: AtomicU64::new(0),
+                max_ping_active: AtomicU64::new(0),
+                hang_ping: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn send_fails(&self) -> bool {
+            self.always_fail.load(Ordering::Relaxed) || !self.healthy.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Egress for PingProbeEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            self.deliver_calls.fetch_add(1, Ordering::Relaxed);
+            self.deliver_at.lock().unwrap().push(TokioInstant::now());
+            if self.send_fails() {
+                return Err(match self.fail_retry_after {
+                    Some(retry_after) => EgressError::Backpressure {
+                        retry_after,
+                        reason: "probe test backpressure".into(),
+                    },
+                    None => EgressError::Transient("probe test transient".into()),
+                });
+            }
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                1,
+            ))
+        }
+
+        async fn probe_health(&self) -> bool {
+            self.ping_calls.fetch_add(1, Ordering::Relaxed);
+            let active = self.ping_active.fetch_add(1, Ordering::Relaxed) + 1;
+            self.max_ping_active.fetch_max(active, Ordering::Relaxed);
+            if self.hang_ping.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            tokio::task::yield_now().await;
+            self.ping_active.fetch_sub(1, Ordering::Relaxed);
+            self.healthy.load(Ordering::Relaxed)
+        }
+    }
+
+    fn probe_test_loop(
+        outbox: Arc<InMemoryOutbox>,
+        egress: Arc<PingProbeEgress>,
+        coalesce: bool,
+        cancel: CancellationToken,
+    ) -> DeliveryLoop<InMemoryOutbox, PingProbeEgress> {
+        DeliveryLoop::new(
+            outbox,
+            egress,
+            DeliveryConfig {
+                max_concurrency: 4,
+                max_attempts: 1,
+                initial_backoff: Duration::from_millis(100),
+                max_backoff: Duration::from_secs(30),
+                idle_poll_interval: Duration::from_millis(10),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .unwrap()
+        .with_coalesce(crate::config::BatchingConfig {
+            enabled: coalesce,
+            ..Default::default()
+        })
+    }
+
+    /// После восстановления CH (`GET /ping` → 200) кадры с далёким `due` уходят за секунды,
+    /// а не ждут остаток штатной паузы (здесь `Retry-After`/`due` держат их ещё ~25 с).
+    #[tokio::test(start_paused = true)]
+    async fn probe_wake_resumes_wal_delivery_early_after_ch_recovery() {
+        for coalesce in [false, true] {
+            let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+            let id = BatchId::new();
+            append_test_entry(&outbox, id).await;
+            let egress = Arc::new(PingProbeEgress::new(false, Some(Duration::from_secs(30))));
+            let cancel = CancellationToken::new();
+            let loop_ = probe_test_loop(outbox.clone(), egress.clone(), coalesce, cancel.clone());
+            let stats = loop_.stats();
+            let handle = tokio::spawn(loop_.run());
+
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(
+                stats.delivered(),
+                0,
+                "coalesce={coalesce}: при лежачем CH доставки нет"
+            );
+            let pings_while_down = egress.ping_calls.load(Ordering::Relaxed);
+            assert!(
+                pings_while_down >= 1,
+                "на длинном backoff пробники /ping запускались"
+            );
+            assert_eq!(
+                egress.max_ping_active.load(Ordering::Relaxed),
+                1,
+                "пробники строго single-flight"
+            );
+
+            // CH ожил: /ping начинает возвращать 200, но штатный due кадра ещё через ~25 с.
+            egress.healthy.store(true, Ordering::Relaxed);
+            let recovered_at = TokioInstant::now();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            assert_eq!(
+                stats.delivered(),
+                1,
+                "coalesce={coalesce}: доставка обязана стартовать сразу после восстановления CH"
+            );
+            assert_eq!(
+                outbox.checkpoint().await.unwrap().pending_count,
+                0,
+                "coalesce={coalesce}: outbox ack выполнен"
+            );
+            let resume_after = {
+                let times = egress.deliver_at.lock().unwrap();
+                assert_eq!(
+                    times.len(),
+                    2,
+                    "одна неудачная попытка и одна досрочная успешная"
+                );
+                times[1].duration_since(recovered_at)
+            };
+            cancel.cancel();
+            handle.await.unwrap();
+            assert!(
+                resume_after <= Duration::from_secs(4),
+                "coalesce={coalesce}: возобновление заняло {resume_after:?}, ожидалось ≤4 с (штатный due ещё ~25 с)"
+            );
+        }
+    }
+
+    /// `/ping` всегда OK, а INSERT всегда падает: не более одного досрочного пробуждения на эпизод
+    /// зависания, дальше попытки идут строго по растущему экспоненциальному backoff и без опроса `/ping`.
+    #[tokio::test(start_paused = true)]
+    async fn probe_wake_does_not_storm_when_ping_ok_but_insert_fails() {
+        let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+        append_test_entry(&outbox, BatchId::new()).await;
+        let egress = Arc::new(PingProbeEgress::new(true, None));
+        egress.always_fail.store(true, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let mut loop_ = probe_test_loop(outbox.clone(), egress.clone(), false, cancel.clone());
+        loop_.config.max_backoff = Duration::from_secs(2);
+        loop_.probe_interval = Duration::from_millis(20);
+        let handle = tokio::spawn(loop_.run());
+
+        let window = Duration::from_secs(60);
+        tokio::time::sleep(window).await;
+        cancel.cancel();
+        handle.await.unwrap();
+
+        let calls = egress.deliver_calls.load(Ordering::Relaxed);
+        // Верхняя оценка попыток обычного backoff с минимальным джиттером 0.5 за 60 с.
+        let min_gap_ms = |round: u32| -> u64 {
+            let base_ms = (100u64 * (1u64 << round.min(20))).min(2000);
+            base_ms / 2
+        };
+        let mut budget_ms = window.as_millis() as u64;
+        let mut pure_backoff_max = 1u64;
+        for round in 0..100u32 {
+            let g = min_gap_ms(round);
+            if budget_ms < g {
+                break;
+            }
+            budget_ms -= g;
+            pure_backoff_max += 1;
+        }
+        assert!(calls >= 20, "ретраи вообще шли: {calls}");
+        assert!(
+            calls <= pure_backoff_max + 1,
+            "шторм ретраев: {calls} вызовов deliver за 60 с при обычном backoff ≤ {pure_backoff_max} (+1 допустим)"
+        );
+        assert!(
+            egress.ping_calls.load(Ordering::Relaxed) <= 2,
+            "после израсходованного раннего пробуждения /ping больше не опрашивается: {} вызовов",
+            egress.ping_calls.load(Ordering::Relaxed)
+        );
+
+        // После первой ранней попытки (индекс 1) все интервалы растут по раундам backoff, а не 20 мс.
+        let times = egress.deliver_at.lock().unwrap();
+        assert!(times.len() as u64 == calls);
+        for i in 2..times.len() {
+            let round = u32::try_from(i - 1).unwrap();
+            let min_expected_ms = min_gap_ms(round).saturating_sub(2);
+            let gap = times[i].duration_since(times[i - 1]).as_millis() as u64;
+            assert!(
+                gap >= min_expected_ms,
+                "gap #{i} = {gap} мс меньше экспоненциального минимума {min_expected_ms} мс (раунд {round})"
+            );
+        }
+        let tail_gaps: Vec<u64> = (times.len().saturating_sub(10)..times.len())
+            .map(|i| times[i].duration_since(times[i - 1]).as_millis() as u64)
+            .collect();
+        let tail_mean_ms = tail_gaps.iter().sum::<u64>() as f64 / tail_gaps.len() as f64;
+        assert!(
+            tail_mean_ms >= 800.0,
+            "хвостовые интервалы должны вырасти к потолку backoff, а не к периоду пробника: {tail_mean_ms:.0} мс"
+        );
+    }
+
+    /// Здоровый поток доставки не порождает ни одного пробника `/ping`.
+    #[tokio::test(start_paused = true)]
+    async fn probe_not_called_on_healthy_delivery() {
+        let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+        for _ in 0..5 {
+            append_test_entry(&outbox, BatchId::new()).await;
+        }
+        let egress = Arc::new(PingProbeEgress::new(true, None));
+        let cancel = CancellationToken::new();
+        let mut loop_ = probe_test_loop(outbox.clone(), egress.clone(), true, cancel.clone());
+        loop_.probe_interval = Duration::from_millis(20);
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(stats.delivered(), 5);
+        assert_eq!(
+            egress.ping_calls.load(Ordering::Relaxed),
+            0,
+            "на здоровом потоке пробники запрещены"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    /// Отмена цикла мгновенно прерывает ожидание даже с зависшим `/ping`, без второго параллельного пробника.
+    #[tokio::test(start_paused = true)]
+    async fn probe_hung_ping_single_flight_and_cancel_clean() {
+        let outbox = Arc::new(InMemoryOutbox::new(1 << 20));
+        append_test_entry(&outbox, BatchId::new()).await;
+        let egress = Arc::new(PingProbeEgress::new(true, None));
+        egress.always_fail.store(true, Ordering::Relaxed);
+        egress.hang_ping.store(true, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let mut loop_ = probe_test_loop(outbox, egress.clone(), false, cancel.clone());
+        loop_.probe_interval = Duration::from_millis(20);
+        let handle = tokio::spawn(loop_.run());
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            egress.ping_calls.load(Ordering::Relaxed),
+            1,
+            "один зависший пробник"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("цикл доставки обязан выйти без ожидания зависшего /ping")
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_reread_probe_wake_once_per_episode_and_reset_on_clear() {
+        let now = TokioInstant::now();
+        let a = BatchId::new();
+        let b = BatchId::new();
+        let mut reread = PendingReread::default();
+        reread.add_stranded(a, 1, None);
+        reread.add_stranded(b, 2, None);
+        reread.prepare(now, Duration::from_millis(100), Duration::from_secs(30));
+        let original_due_a = reread.due[&a].due;
+        assert!(original_due_a > now);
+        assert!(reread.has_probe_candidates(now));
+
+        assert_eq!(reread.apply_probe_wake(now), 2);
+        assert!(!reread.has_probe_candidates(now));
+        assert_eq!(reread.apply_probe_wake(now + Duration::from_millis(1)), 0);
+
+        // Неудачный ретрай после раннего пробуждения не возвращает право на повторное раннее пробуждение.
+        reread.due.get_mut(&a).unwrap().queued = true;
+        reread.add_stranded(a, 1, None);
+        reread.prepare(
+            now + Duration::from_secs(1),
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        );
+        assert!(reread.due[&a].probe_wake_used);
+        assert!(!reread.has_probe_candidates(now + Duration::from_secs(1)));
+
+        // Полное снятие из stranded (Delivered/Dlq) завершает эпизод: новый сбой снова допускает одно пробуждение.
+        reread.clear_stranded(a);
+        reread.add_stranded(a, 1, None);
+        reread.prepare(
+            now + Duration::from_secs(2),
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        );
+        assert!(!reread.due[&a].probe_wake_used);
+        assert!(reread.has_probe_candidates(now + Duration::from_secs(2)));
     }
 }

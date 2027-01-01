@@ -293,6 +293,12 @@ pub trait Egress: Send + Sync {
         &self,
         batch: EgressBatch,
     ) -> impl Future<Output = Result<DeliveryAck, EgressError>> + Send;
+
+    /// Лёгкая проверка доступности назначения (`GET /ping`) без `INSERT` и без метрик доставки.
+    /// По умолчанию не поддерживается (`false`), и цикл доставки полагается только на штатный backoff.
+    fn probe_health(&self) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
 }
 
 #[cfg(test)]

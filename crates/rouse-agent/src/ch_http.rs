@@ -159,6 +159,24 @@ impl ClickHouseHttpEgress {
         &self.config.url
     }
 
+    /// Лёгкий `GET /ping` к узлу ClickHouse: не берёт семафор `INSERT`, не меняет метрики доставки
+    /// и ограничен коротким таймаутом (переопределяет общий `request_timeout` клиента).
+    pub async fn ping(&self) -> bool {
+        let Some(url) = ping_url(&self.config.url) else {
+            return false;
+        };
+        let request = self
+            .client
+            .get(url)
+            .basic_auth(&self.config.username, Some(&self.config.password))
+            .timeout(PING_PROBE_TIMEOUT)
+            .send();
+        match tokio::time::timeout(PING_PROBE_TIMEOUT, request).await {
+            Ok(Ok(response)) => response.status().is_success(),
+            _ => false,
+        }
+    }
+
     async fn execute(
         &self,
         batch: &EgressBatch,
@@ -255,6 +273,18 @@ impl ClickHouseHttpEgress {
     }
 }
 
+/// Таймаут одного пробника `GET /ping` (не даёт зависнуть при «чёрной дыре» сети).
+const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Собирает URL `/ping` из базового URL egress: сбрасывает query/fragment исходного `INSERT`.
+pub(crate) fn ping_url(base: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).ok()?;
+    url.set_path("/ping");
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
 impl Egress for ClickHouseHttpEgress {
     async fn send(&self, batch: EgressBatch) -> Result<DeliveryAck, EgressError> {
         let _permit = self
@@ -290,6 +320,10 @@ impl Egress for ClickHouseHttpEgress {
             span.set_error(err.error_type());
         }
         result
+    }
+
+    async fn probe_health(&self) -> bool {
+        self.ping().await
     }
 }
 
@@ -611,6 +645,86 @@ mod tests {
             created_at_unix_ms: 1,
             pinned_route: None,
         }
+    }
+
+    #[test]
+    fn ping_url_replaces_path_and_drops_query() {
+        assert_eq!(
+            ping_url("http://127.0.0.1:8123").unwrap().as_str(),
+            "http://127.0.0.1:8123/ping"
+        );
+        assert_eq!(
+            ping_url("http://ch.local:8123/base?a=1").unwrap().as_str(),
+            "http://ch.local:8123/ping"
+        );
+        assert!(ping_url("not a url").is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_checks_endpoint_with_short_timeout_without_insert_metrics() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok = Arc::new(AtomicBool::new(true));
+        let server_ok = Arc::clone(&ok);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_ok = Arc::clone(&server_ok);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        assert!(
+                            req.starts_with("GET /ping HTTP/1.1"),
+                            "не /ping запрос: {req}"
+                        );
+                        let (status, body) = if conn_ok.load(Ordering::Relaxed) {
+                            ("200 OK", "Ok.")
+                        } else {
+                            ("503 Service Unavailable", "no")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let egress = ClickHouseHttpEgress::new(ClickHouseHttpConfig::new(
+            format!("http://{addr}/custom?x=1"),
+            "default",
+            "",
+        ))
+        .unwrap();
+        assert!(egress.ping().await);
+        assert!(egress.ping().await);
+        ok.store(false, Ordering::Relaxed);
+        assert!(!egress.ping().await);
+        server.abort();
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_egress = ClickHouseHttpEgress::new(ClickHouseHttpConfig::new(
+            format!("http://{closed_addr}"),
+            "default",
+            "",
+        ))
+        .unwrap();
+        assert!(!closed_egress.ping().await);
     }
 
     #[test]

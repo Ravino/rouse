@@ -344,6 +344,8 @@ pub struct Router {
     pools: RwLock<HashMap<(String, String), CachedPool>>,
     cancel: CancellationToken,
     seed: AtomicU64,
+    /// HTTP-клиент пробников `GET /ping` (создаётся лениво только при первом пробнике).
+    probe_client: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl Router {
@@ -376,7 +378,81 @@ impl Router {
             pools: RwLock::new(HashMap::new()),
             cancel,
             seed: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            probe_client: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Лёгкий `GET /ping` к HTTP-эндпоинтам реплик (без INSERT, метрик доставки и учёта в circuit breaker).
+    /// Возвращает `true`, если ответила хотя бы одна реплика (состояние пулов выберет её при ретрае).
+    pub async fn probe_health(&self) -> bool {
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+        const MAX_PROBE_ENDPOINTS: usize = 32;
+
+        let mut endpoints = std::collections::BTreeSet::new();
+        {
+            let cache = self.pools.read().unwrap_or_else(|e| e.into_inner());
+            for entry in cache.values() {
+                for node in &entry.pool.nodes {
+                    endpoints.insert(node.origin.clone());
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            let snap = self.snapshot();
+            for stream in snap.routes.streams.values() {
+                for pool in stream.pools.values() {
+                    for replica in &pool.replicas {
+                        if let Ok(ep) = rouse_core::normalize_endpoint(&replica.endpoint) {
+                            endpoints.insert(ep);
+                        }
+                    }
+                }
+            }
+        }
+        if endpoints.is_empty() {
+            return false;
+        }
+        let auth = match &self.config.replica_client {
+            ReplicaClientConfig::DirectHttp(cfg) => {
+                Some((cfg.username.clone(), cfg.password.clone()))
+            }
+            ReplicaClientConfig::AutoEdge(_) => None,
+        };
+        if self.probe_client.get().is_none()
+            && let Ok(client) = reqwest::Client::builder()
+                .connect_timeout(PROBE_TIMEOUT)
+                .timeout(PROBE_TIMEOUT)
+                .build()
+        {
+            let _ = self.probe_client.set(client);
+        }
+        let Some(client) = self.probe_client.get() else {
+            return false;
+        };
+        let probes = endpoints
+            .into_iter()
+            .take(MAX_PROBE_ENDPOINTS)
+            .map(|endpoint| {
+                let client = client.clone();
+                let auth = auth.clone();
+                async move {
+                    let Some(url) = crate::ch_http::ping_url(&endpoint) else {
+                        return false;
+                    };
+                    let mut req = client.get(url).timeout(PROBE_TIMEOUT);
+                    if let Some((user, pass)) = auth {
+                        req = req.basic_auth(user, Some(pass));
+                    }
+                    match req.send().await {
+                        Ok(resp) => resp.status().is_success(),
+                        Err(_) => false,
+                    }
+                }
+            });
+        futures_util::future::join_all(probes)
+            .await
+            .into_iter()
+            .any(|ok| ok)
     }
 
     /// Останавливает фоновые задачи созданных `AutoEgress` клиентов.
@@ -732,6 +808,10 @@ impl Egress for RouterEgress {
             .resolve_batch(&batch.metadata, &batch.payload)
             .map_err(EgressError::from)?;
         self.router.send(&route, batch).await
+    }
+
+    async fn probe_health(&self) -> bool {
+        self.router.probe_health().await
     }
 }
 
