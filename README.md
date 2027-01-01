@@ -367,6 +367,10 @@ routes:
 
 #### Per-table квоты на очередь в WAL
 
+Ключи `routes` (`[routes."db.table"]` в TOML или `routes:` → `db.table` в YAML) обязаны быть
+уникальными во всех форматах (TOML, YAML, JSON) и задаются **без суффикса шарда `@N`**: суффикс
+`@N` указывается только в запросе, а в ключе `routes` его указание отклоняется при валидации.
+
 В секции маршрута `[routes."db.table"]` (TOML) или `routes.db.table` (YAML) задаются два
 необязательных поля: `max_outbox_bytes` (байты) и `max_pending_batches` (число батчей):
 

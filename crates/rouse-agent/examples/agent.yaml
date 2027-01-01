@@ -19,6 +19,7 @@ ingress:
   # адресе открывается UDP-сокет с подтверждением ACK после записи в WAL.
   # Нельзя сочетать с listen_grpc, udp или портом listen_http.
   # listen_unified: "127.0.0.1:13383"
+# Ключи маршрутов уникальны и задаются без суффикса @N (шард указывается в запросе).
 routes:
   db.events:
     default_pool: default

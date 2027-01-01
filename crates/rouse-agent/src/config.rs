@@ -239,6 +239,10 @@ pub struct AgentConfig {
     #[serde(default)]
     pub ingress: IngressConfig,
     /// Маршруты потоков (`db.table` -> default pool + explicit `@N`).
+    ///
+    /// Ключи обязаны быть уникальными во всех форматах (TOML, YAML, JSON); ключ
+    /// задаётся без суффикса шарда `@N` (проверяется в [`AgentConfig::validate`]).
+    #[serde(deserialize_with = "deserialize_unique_routes")]
     pub routes: BTreeMap<String, StreamRoute>,
     /// Схемы по ID.
     #[serde(default)]
@@ -1588,6 +1592,44 @@ fn default_max_outbox_bytes() -> u64 {
     8 << 30
 }
 
+/// Десериализует `routes` через `MapAccess` с явным отклонением повторных ключей:
+/// `BTreeMap` по умолчанию молча перезаписывает дубль (last-wins в YAML/JSON).
+fn deserialize_unique_routes<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, StreamRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RoutesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RoutesVisitor {
+        type Value = BTreeMap<String, StreamRoute>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("map маршрутов routes с уникальными ключами")
+        }
+
+        fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+        where
+            M: serde::de::MapAccess<'de>,
+        {
+            let mut routes = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if routes.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "повторяющийся ключ маршрута routes.{key} (duplicate route key): ключи маршрутов должны быть уникальны"
+                    )));
+                }
+                let route = map.next_value::<StreamRoute>()?;
+                routes.insert(key, route);
+            }
+            Ok(routes)
+        }
+    }
+
+    deserializer.deserialize_map(RoutesVisitor)
+}
+
 impl AgentConfig {
     /// Проверяет секции `batching`, `memory_store`, `schema_registries`, ссылки `push_schema`
     /// и поля `kafka_pull` до компиляции/применения конфигурации.
@@ -1607,6 +1649,11 @@ impl AgentConfig {
             let _ = dto;
         }
         for (stream, route) in &self.routes {
+            if stream.contains('@') {
+                return Err(ConfigError::Parse(format!(
+                    "routes.{stream}: ключ маршрута не должен содержать '@' — суффикс шарда @N указывается в запросе, а ключ routes задаётся без него"
+                )));
+            }
             if let Some(ov) = &route.batching {
                 for (field, value) in [
                     ("max_rows", ov.max_rows),
@@ -2709,5 +2756,68 @@ otel:
             .apply_text(&push_schema_cfg, ConfigFormat::Toml)
             .unwrap();
         assert!(snap.routes.streams["db.events"].push_schema.is_some());
+    }
+
+    const ROUTE_YAML: &str =
+        "default_pool: default\n    policy: { type: explicit }\n    pools: {}\n";
+
+    #[test]
+    fn routes_yaml_duplicate_keys_rejected_and_distinct_accepted() {
+        let dup = format!(
+            "generation: 1\nroutes:\n  db.events:\n    {ROUTE_YAML}  db.events:\n    {ROUTE_YAML}  db.audit:\n    {ROUTE_YAML}"
+        );
+        let err = serde_yaml::from_str::<AgentConfig>(&dup).unwrap_err();
+        assert!(err.to_string().contains("db.events"), "{err}");
+
+        let ok = format!(
+            "generation: 1\nroutes:\n  db.events:\n    {ROUTE_YAML}  db.audit:\n    {ROUTE_YAML}"
+        );
+        let cfg: AgentConfig = serde_yaml::from_str(&ok).unwrap();
+        assert_eq!(cfg.routes.len(), 2);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn routes_json_duplicate_keys_rejected() {
+        let route = r#"{"default_pool":"default","policy":{"type":"explicit"},"pools":{}}"#;
+        let dup = format!(
+            "{{\"generation\":1,\"routes\":{{\"db.events\":{route},\"db.events\":{route}}}}}"
+        );
+        let err = serde_json::from_str::<AgentConfig>(&dup).unwrap_err();
+        assert!(err.to_string().contains("db.events"), "{err}");
+
+        let ok = format!(
+            "{{\"generation\":1,\"routes\":{{\"db.events\":{route},\"db.audit\":{route}}}}}"
+        );
+        let cfg: AgentConfig = serde_json::from_str(&ok).unwrap();
+        assert_eq!(cfg.routes.len(), 2);
+    }
+
+    #[test]
+    fn routes_toml_duplicate_and_empty_routes() {
+        let toml_text = concat!(
+            "generation = 1\n",
+            "[routes.\"db.events\"]\ndefault_pool = \"default\"\n",
+            "[routes.\"db.events\"]\ndefault_pool = \"other\"\n",
+        );
+        assert!(toml::from_str::<AgentConfig>(toml_text).is_err());
+
+        let empty_toml: AgentConfig = toml::from_str("generation = 1\nroutes = {}\n").unwrap();
+        assert!(empty_toml.routes.is_empty());
+        let empty_yaml: AgentConfig = serde_yaml::from_str("generation: 1\nroutes: {}\n").unwrap();
+        assert!(empty_yaml.routes.is_empty());
+    }
+
+    #[test]
+    fn routes_key_with_shard_suffix_rejected_by_validate() {
+        let yaml = format!("generation: 1\nroutes:\n  db.events@3:\n    {ROUTE_YAML}");
+        let cfg: AgentConfig = serde_yaml::from_str(&yaml).unwrap();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("db.events@3"), "{err}");
+
+        let toml = valid_toml(1).replace("db.events", "db.events@3");
+        let toml_cfg: AgentConfig = toml::from_str(&toml).unwrap();
+        let err = toml_cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("db.events@3"), "{err}");
     }
 }
