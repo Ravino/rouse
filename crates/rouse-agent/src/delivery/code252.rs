@@ -756,6 +756,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::byte_char_slices)] // явный массив байт гарантирует пару 0x5C 0x5C перед кавычкой
     fn values_spans_ignore_commas_parens_quotes_and_escapes() {
         let body = b"  (1,'a,b'),(2,'it\\'s (ok)'), (3, 'double''(q)'), (4, 5);  ";
         let body = crate::ingress::trim_values_chunk(body);
@@ -765,6 +766,34 @@ mod tests {
         assert_eq!(&body[spans[1].0..spans[1].1], b"(2,'it\\'s (ok)')");
         assert_eq!(&body[spans[3].0..spans[3].1], b"(4, 5)");
         assert!(values_row_spans(b"(1,2),(3,4").is_empty());
+
+        // Парность бэкслешей: два '\' перед '\' — второй экранирует первый, а закрывающая ' закрывает строку.
+        let tuple1: &[u8] = &[
+            b'(', b'\'', b'a', b'\\', b'\\', b'\'', b',', b' ', b'2', b')',
+        ];
+        let mut pair_body = tuple1.to_vec();
+        pair_body.extend_from_slice(b", ('next', 3)");
+        let pair_spans = values_row_spans(&pair_body);
+        assert_eq!(
+            pair_spans.len(),
+            2,
+            "пара \\\\ перед кавычкой не уводит кавычку в escape"
+        );
+        assert_eq!(&pair_body[pair_spans[0].0..pair_spans[0].1], tuple1);
+        assert_eq!(&pair_body[pair_spans[1].0..pair_spans[1].1], b"('next', 3)");
+
+        // Вложенные кортежи внутри массивов: режутся только кортежи глубины 1, массивы не разрываются.
+        let nested = b"( [(1,2),(3,4)], 'x' ), ( [(5,6)], 'y' )";
+        let nested_spans = values_row_spans(nested);
+        assert_eq!(nested_spans.len(), 2);
+        assert_eq!(
+            &nested[nested_spans[0].0..nested_spans[0].1],
+            b"( [(1,2),(3,4)], 'x' )"
+        );
+        assert_eq!(
+            &nested[nested_spans[1].0..nested_spans[1].1],
+            b"( [(5,6)], 'y' )"
+        );
     }
 
     #[test]
