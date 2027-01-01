@@ -286,7 +286,11 @@ impl CacheKey {
 }
 
 enum CachedValue {
-    Found(Arc<RegistrySchema>),
+    Found {
+        schema: Arc<RegistrySchema>,
+        /// Монотонное время успешной загрузки записи в кэш (для TTL по `cache_ttl`).
+        loaded_at: Instant,
+    },
     NotFound(Instant),
 }
 
@@ -670,37 +674,64 @@ impl RegistryInner {
         &self,
         key: &CacheKey,
     ) -> Option<Result<Arc<RegistrySchema>, SchemaRegistryError>> {
+        self.cache_lookup_at(key, Instant::now())
+    }
+
+    fn cache_lookup_at(
+        &self,
+        key: &CacheKey,
+        now: Instant,
+    ) -> Option<Result<Arc<RegistrySchema>, SchemaRegistryError>> {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        match cache.lru.get(key) {
+        let expired = match cache.lru.get(key) {
             Some(CacheEntry {
-                value: CachedValue::Found(schema),
+                value: CachedValue::Found { schema, loaded_at },
                 ..
-            }) => Some(Ok(Arc::clone(schema))),
+            }) => {
+                if self.config.cache_ttl.is_zero()
+                    || now.saturating_duration_since(*loaded_at) < self.config.cache_ttl
+                {
+                    return Some(Ok(Arc::clone(schema)));
+                }
+                true
+            }
             Some(CacheEntry {
                 value: CachedValue::NotFound(at),
                 ..
             }) => {
-                if at.elapsed() < self.config.negative_cache_ttl {
-                    Some(Err(SchemaRegistryError::NotFound {
+                if now.saturating_duration_since(*at) < self.config.negative_cache_ttl {
+                    return Some(Err(SchemaRegistryError::NotFound {
                         kind: key.lookup_kind(),
-                    }))
-                } else {
-                    let expired_key = key.clone();
-                    if let Some(expired) = cache.lru.pop(&expired_key) {
-                        cache.bytes = cache.bytes.saturating_sub(expired.size_bytes);
-                        match expired_key {
-                            CacheKey::SchemaId(_) => {
-                                cache.id_count = cache.id_count.saturating_sub(1);
-                            }
-                            CacheKey::SubjectVersion(..) => {
-                                cache.subject_count = cache.subject_count.saturating_sub(1);
-                            }
-                        }
-                    }
-                    None
+                    }));
+                }
+                true
+            }
+            None => return None,
+        };
+        if expired {
+            self.pop_lru_entry(&mut cache, key);
+        }
+        None
+    }
+
+    fn pop_lru_entry(&self, cache: &mut RawCache, key: &CacheKey) {
+        if let Some(expired) = cache.lru.pop(key) {
+            cache.bytes = cache.bytes.saturating_sub(expired.size_bytes);
+            match key {
+                CacheKey::SchemaId(_) => {
+                    cache.id_count = cache.id_count.saturating_sub(1);
+                }
+                CacheKey::SubjectVersion(..) => {
+                    cache.subject_count = cache.subject_count.saturating_sub(1);
                 }
             }
-            None => None,
+            if let Some(stats) = &self.stats {
+                stats.set_cache_entries(SchemaRegistryCache::SchemaId, cache.id_count as u64);
+                stats.set_cache_entries(
+                    SchemaRegistryCache::SubjectVersion,
+                    cache.subject_count as u64,
+                );
+            }
         }
     }
 
@@ -760,7 +791,10 @@ impl RegistryInner {
         if let Some(existing) = cache.lru.put(
             key.clone(),
             CacheEntry {
-                value: CachedValue::Found(Arc::clone(schema)),
+                value: CachedValue::Found {
+                    schema: Arc::clone(schema),
+                    loaded_at: Instant::now(),
+                },
                 size_bytes: size,
             },
         ) {
@@ -1808,5 +1842,138 @@ mod tests {
             ..KafkaSchemaRegistryConfig::default()
         };
         assert!(HttpSchemaRegistry::new(cfg, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn positive_cache_ttl_default_expiry_and_lookup_at_boundary() {
+        assert_eq!(
+            KafkaSchemaRegistryConfig::default().cache_ttl,
+            Duration::from_secs(3_600)
+        );
+        let (url, hits, handle) = spawn_mock_server(|req| {
+            assert_eq!(req.path, "/schemas/ids/7");
+            MockResponse::json(200, br#"{"schema":"{\"type\":\"object\"}"}"#)
+        })
+        .await;
+        let cfg = test_config(&url);
+        assert_eq!(cfg.cache_ttl, Duration::from_secs(3_600));
+        let client = HttpSchemaRegistry::new(cfg, None).unwrap();
+
+        client.schema_by_id(7).await.unwrap();
+        client.schema_by_id(7).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "попадание до TTL не делает GET"
+        );
+        assert_eq!(client.cached_entries(), (1, 0));
+
+        let key = CacheKey::SchemaId(7);
+        let now = Instant::now();
+        assert!(
+            client
+                .inner
+                .cache_lookup_at(&key, now + Duration::from_secs(3_599))
+                .is_some()
+        );
+        // Ровно на границе TTL запись считается просроченной и удаляется из LRU.
+        assert!(
+            client
+                .inner
+                .cache_lookup_at(&key, now + Duration::from_secs(3_600))
+                .is_none()
+        );
+        assert_eq!(client.cached_entries(), (0, 0));
+
+        // Просроченный ключ делает ровно один повторный GET и обновляет срок жизни.
+        client.schema_by_id(7).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        client.schema_by_id(7).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn positive_cache_ttl_zero_never_expires_even_after_long_shift() {
+        let (url, hits, handle) = spawn_mock_server(|_| {
+            MockResponse::json(200, br#"{"schema":"{\"type\":\"object\"}"}"#)
+        })
+        .await;
+        let mut cfg = test_config(&url);
+        cfg.cache_ttl = Duration::ZERO;
+        let client = HttpSchemaRegistry::new(cfg, None).unwrap();
+
+        client.schema_by_id(7).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // Отматываем монотонное время загрузки на 10 лет назад.
+        {
+            let mut cache = client
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = cache
+                .lru
+                .get_mut(&CacheKey::SchemaId(7))
+                .expect("запись в кэше");
+            if let CachedValue::Found { loaded_at, .. } = &mut entry.value {
+                *loaded_at = Instant::now() - Duration::from_secs(10 * 365 * 24 * 3_600);
+            } else {
+                panic!("ожидался положительный кэш");
+            }
+        }
+        client.schema_by_id(7).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "при cache_ttl = 0 запись не должна истекать по времени"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn positive_cache_single_flight_coalesces_parallel_callers_after_ttl_expiry() {
+        let (url, hits, handle) = spawn_mock_server(|_| {
+            MockResponse::json(200, br#"{"schema":"{\"type\":\"object\"}"}"#)
+                .slow(Duration::from_millis(60))
+        })
+        .await;
+        let cfg = test_config(&url);
+        let client = HttpSchemaRegistry::new(cfg, None).unwrap();
+
+        // Прогреваем кэш, затем мгновенно делаем запись просроченной без реального сна.
+        client.schema_by_id(9).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        {
+            let mut cache = client
+                .inner
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = cache
+                .lru
+                .get_mut(&CacheKey::SchemaId(9))
+                .expect("запись в кэше");
+            if let CachedValue::Found { loaded_at, .. } = &mut entry.value {
+                *loaded_at = Instant::now() - Duration::from_secs(7_200);
+            }
+        }
+
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move { c.schema_by_id(9).await }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            2,
+            "после истечения TTL 20 параллельных вызовов должны дать ровно 1 HTTP GET"
+        );
+        client.schema_by_id(9).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        handle.abort();
     }
 }

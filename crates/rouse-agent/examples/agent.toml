@@ -149,3 +149,12 @@ transport = "http"
 drop_missing_table = true
 # drop_missing_column = true: No such column (код 16) выбрасывается; false — прежний путь Permanent в durable DLQ.
 drop_missing_column = true
+
+# Профили Schema Registry (startup-only, общие для push и Kafka pull).
+[schema_registries.default]
+url = "http://127.0.0.1:8081"
+# TTL положительного кэша схем в секундах (по умолчанию 3600 = 1 час, отсчёт по монотонным часам
+# с момента загрузки). 0 — без истечения по TTL: запись живёт до вытеснения из LRU по ёмкости.
+cache_ttl_secs = 3600
+# TTL negative-кэша 404 в миллисекундах (0 отключает negative-кэш).
+negative_cache_ttl_ms = 5000

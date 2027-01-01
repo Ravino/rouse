@@ -79,6 +79,9 @@ pub struct KafkaSchemaRegistryConfig {
     pub cache_max_bytes: usize,
     /// Максимум скомпилированных remote-декодеров на движок.
     pub decoder_cache_max_entries: usize,
+    /// TTL положительного raw-кэша схем с момента загрузки из SR (по умолчанию 3600 с).
+    /// Ноль отключает истечение по TTL: запись живёт до вытеснения из LRU по ёмкости/размеру.
+    pub cache_ttl: Duration,
     /// TTL negative-кэша `NotFound` (ноль отключает negative-кэш).
     pub negative_cache_ttl: Duration,
     /// Максимальный размер тела HTTP-ответа в байтах.
@@ -111,6 +114,7 @@ impl Default for KafkaSchemaRegistryConfig {
             cache_max_entries: 1_024,
             cache_max_bytes: 64 << 20,
             decoder_cache_max_entries: 1_024,
+            cache_ttl: Duration::from_secs(3_600),
             negative_cache_ttl: Duration::from_secs(5),
             max_response_bytes: 4 << 20,
             max_schema_bytes: 1 << 20,
@@ -139,6 +143,7 @@ impl fmt::Debug for KafkaSchemaRegistryConfig {
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_max_bytes", &self.cache_max_bytes)
             .field("decoder_cache_max_entries", &self.decoder_cache_max_entries)
+            .field("cache_ttl", &self.cache_ttl)
             .field("negative_cache_ttl", &self.negative_cache_ttl)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_schema_bytes", &self.max_schema_bytes)

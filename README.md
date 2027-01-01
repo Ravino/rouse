@@ -658,10 +658,12 @@ kafka_pull:
 
 `[schema_registries]` использует тип `KafkaSchemaRegistryConfigDto` (обязательное поле только
 `url`; `basic_auth`, `ca_pem`, `connect_timeout_ms`, `request_timeout_ms`, `max_attempts`,
-`cache_max_entries`, `negative_cache_ttl_ms` и остальные поля — как у `kafka_pull.schema_registry`).
+`cache_max_entries`, `cache_ttl_secs`, `negative_cache_ttl_ms` и остальные поля — как у
+`kafka_pull.schema_registry`).
 Клиент SR для push работает при сборке с фичами `arrow` и `schemas` (фича `kafka` не требуется) и
-кэширует схемы (LRU, negative cache, single-flight). Изменение `[batching]`, `[memory_store]`,
-`[schema_registries]` и `routes.*.storage` на hot reload отклоняется с ошибкой `StartupOnlyChanged`.
+кэширует схемы (LRU с TTL положительных записей `cache_ttl_secs`, negative cache, single-flight).
+Изменение `[batching]`, `[memory_store]`, `[schema_registries]` и `routes.*.storage` на hot reload
+отклоняется с ошибкой `StartupOnlyChanged`.
 
 ##### Цель `db.table@N(cols)` и передача колонок
 
@@ -1058,6 +1060,7 @@ max_concurrent_requests = 4
 cache_max_entries = 1024
 cache_max_bytes = 67108864      # 64 МиБ raw LRU
 decoder_cache_max_entries = 1024
+cache_ttl_secs = 3600           # TTL положительного кэша схем (сек; 0 — без TTL)
 negative_cache_ttl_ms = 5000    # TTL negative-кэша 404
 # ca_pem = "<PEM корневого CA>" # опционально для HTTPS
 # [kafka_pull.schema_registry.basic_auth]
@@ -1113,12 +1116,50 @@ kafka_pull:
       cache_max_entries: 1024
       cache_max_bytes: 67108864     # 64 МиБ raw LRU
       decoder_cache_max_entries: 1024
+      cache_ttl_secs: 3600          # TTL положительного кэша схем (сек; 0 — без TTL)
       negative_cache_ttl_ms: 5000   # TTL negative-кэша 404
       # ca_pem: "<PEM корневого CA>"
       # basic_auth:
       #   username: "sr-reader"
       #   password: "<подставить-из-защищенного-хранилища>"
 ```
+
+##### TTL положительного кэша схем SR (`cache_ttl_secs`) и семантика лага на неактивных партициях
+
+Параметр `cache_ttl_secs` (единицы — **секунды**, тип `u64`, **startup-only**) задаёт время жизни
+положительных записей сырого LRU-кэша схем в `HttpSchemaRegistry` (`GET /schemas/ids/{id}` и
+`GET /subjects/{subject}/versions/{version}`), отсчитываемое по монотонным часам с момента
+загрузки схемы в кэш (попадание в кэш срок жизни не продлевает):
+
+- дефолт — `3600` (1 час); любое положительное значение — число секунд жизни записи;
+- `0` — **без истечения по TTL**: запись живёт до вытеснения из LRU по `cache_max_entries` /
+  `cache_max_bytes` (прежнее поведение кэша без TTL);
+- по истечении TTL запись удаляется из LRU и следующее обращение к тому же ключу выполняет
+  повторный GET к SR, обновляя запись и её срок жизни. Параллельные обращения к одному ключу
+  объединяются существующим **single-flight**: при одновременном протухании горячего `schema_id`
+  у любого числа потоков выполняется **не более одного** HTTP GET на окно протухания, остальные
+  ждут результат общей задачи. Это защищает SR от штурма при большом числе агентов/потоков;
+- TTL регулирует обращения к SR на **обоих** горячих путях: и push-нормализация
+  (`prepare_sr_decoder`), и Kafka pull (`resolve_remote_decoder`) **перед** проверкой кэша
+  скомпилированных декодеров запрашивают схему через `schema_by_id` → слой `HttpSchemaRegistry`.
+  Поэтому истёкшая запись схемы действительно приводит к одному повторному GET. Сам кэш
+  скомпилированных декодеров ключуется по `schema_id` (схема с данным `schema_id` в SR иммутабельна)
+  и поэтому после успешной повторной загрузки обслуживается из кэша без повторной компиляции;
+- новые версии схем в SR подхватываются **сразу**, без ожидания TTL: каждая версия получает новый
+  `schema_id`, которого ещё нет в кэше (промах LRU → немедленный GET нового `schema_id`). TTL
+  влияет только на повторную проверку уже загруженных `schema_id` / `subject:version`. Отрицательный
+  кэш 404 регулируется отдельно через `negative_cache_ttl_ms` (дефолт `5000` мс, `0` отключает
+  negative-кэш — смысл нуля у него противоположный `cache_ttl_secs`).
+
+Метрики consumer lag (`rouse_kafka_consumer_lag_records`, `rouse_kafka_consumer_lag_max_records`,
+`rouse_kafka_consumer_lag_unknown_partitions`) учитывают все назначенные партиции с `desired=true`
+и `unknown=false`. Партиции с `fetch_state != "active"` (например `paused`, включая паузу от
+rebalance-callback или `agent_paused`) больше не отбрасываются как «лаг = 0»: их известный
+неотрицательный `consumer_lag` включается в сумму и максимум, а сами они **дополнительно**
+учитываются в `rouse_kafka_consumer_lag_unknown_partitions` (также туда идут партиции с
+`consumer_lag < 0`). Поэтому при стойле/паузе назначенной партиции `consumer_lag_unknown_partitions > 0`
+показывает проблему, а реальное отставание видно в `consumer_lag_records`/`max_records`, а не маскируется
+нулём.
 
 **Инициализация в коде (для кастомных декодеров, например Protobuf):**
 

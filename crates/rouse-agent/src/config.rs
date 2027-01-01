@@ -1152,6 +1152,10 @@ pub struct KafkaSchemaRegistryConfigDto {
     /// Максимум скомпилированных remote-декодеров на движок.
     #[serde(default = "default_sr_decoder_cache_max_entries")]
     pub decoder_cache_max_entries: usize,
+    /// TTL положительного raw-кэша схем (секунды; по умолчанию 3600, 0 — без TTL до вытеснения из LRU).
+    /// Startup-only параметр секции `[schema_registries.<name>]` / `kafka_pull.schema_registry`.
+    #[serde(default = "default_sr_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
     /// TTL negative-кэша 404 (мс; 0 отключает).
     #[serde(default = "default_sr_negative_cache_ttl_ms")]
     pub negative_cache_ttl_ms: u64,
@@ -1190,6 +1194,7 @@ impl std::fmt::Debug for KafkaSchemaRegistryConfigDto {
             .field("cache_max_entries", &self.cache_max_entries)
             .field("cache_max_bytes", &self.cache_max_bytes)
             .field("decoder_cache_max_entries", &self.decoder_cache_max_entries)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
             .field("negative_cache_ttl_ms", &self.negative_cache_ttl_ms)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_schema_bytes", &self.max_schema_bytes)
@@ -1240,6 +1245,7 @@ impl KafkaSchemaRegistryConfigDto {
             cache_max_entries: self.cache_max_entries,
             cache_max_bytes: self.cache_max_bytes,
             decoder_cache_max_entries: self.decoder_cache_max_entries,
+            cache_ttl: Duration::from_secs(self.cache_ttl_secs),
             negative_cache_ttl: Duration::from_millis(self.negative_cache_ttl_ms),
             max_response_bytes: self.max_response_bytes,
             max_schema_bytes: self.max_schema_bytes,
@@ -1294,6 +1300,10 @@ const fn default_sr_decoder_cache_max_entries() -> usize {
 
 const fn default_sr_negative_cache_ttl_ms() -> u64 {
     5_000
+}
+
+const fn default_sr_cache_ttl_secs() -> u64 {
+    3_600
 }
 
 const fn default_sr_max_response_bytes() -> usize {
@@ -2348,6 +2358,39 @@ password = "secret"
         let mut bad_cfg: AgentConfig = toml::from_str(&bad).unwrap();
         bad_cfg.kafka_pull[0].lag_limits.high_watermark_pct = 40;
         assert!(bad_cfg.kafka_pull[0].validate().is_err());
+    }
+
+    #[test]
+    fn sr_cache_ttl_secs_toml_default_custom_and_zero() {
+        let default_dto: KafkaSchemaRegistryConfigDto =
+            toml::from_str("url = \"http://127.0.0.1:8081\"").unwrap();
+        assert_eq!(default_dto.cache_ttl_secs, 3_600);
+
+        let custom_dto: KafkaSchemaRegistryConfigDto =
+            toml::from_str("url = \"http://127.0.0.1:8081\"\ncache_ttl_secs = 120").unwrap();
+        assert_eq!(custom_dto.cache_ttl_secs, 120);
+
+        let zero_dto: KafkaSchemaRegistryConfigDto =
+            toml::from_str("url = \"http://127.0.0.1:8081\"\ncache_ttl_secs = 0").unwrap();
+        assert_eq!(zero_dto.cache_ttl_secs, 0);
+
+        // Параметр доступен и в секции [schema_registries.default] корневого конфига агента.
+        let cfg: AgentConfig = toml::from_str(&format!(
+            "{}\n[schema_registries.default]\nurl = \"http://127.0.0.1:8081\"\ncache_ttl_secs = 120\n",
+            valid_toml(1)
+        ))
+        .unwrap();
+        let sr = cfg.schema_registries.get("default").unwrap();
+        assert_eq!(sr.cache_ttl_secs, 120);
+        #[cfg(all(feature = "arrow", feature = "schemas"))]
+        {
+            assert_eq!(sr.to_runtime().unwrap().cache_ttl, Duration::from_secs(120));
+            assert_eq!(
+                default_dto.to_runtime().unwrap().cache_ttl,
+                Duration::from_secs(3_600)
+            );
+            assert!(zero_dto.to_runtime().unwrap().cache_ttl.is_zero());
+        }
     }
 
     #[test]
