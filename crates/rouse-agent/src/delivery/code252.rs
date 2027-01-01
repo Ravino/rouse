@@ -431,6 +431,16 @@ async fn send_row_slice<E: Egress + ?Sized>(
             t.observe_delivery_attempt(attempt_started.elapsed());
         }
 
+        // Эффективные флаги читаются из живого RouteSnapshot на каждой попытке каждого среза,
+        // чтобы маршрутный override drop_missing_* и его hot-reload действовали и внутри 252-разреза.
+        let (drop_missing_table, drop_missing_column) = super::effective_drop_flags(
+            ctx.router,
+            ctx.route
+                .map_or(ctx.base_metadata.stream.as_str(), |r| r.stream.as_str()),
+            ctx.base_metadata.target,
+            config.drop_missing_table,
+            config.drop_missing_column,
+        );
         let retry_kind: Option<(Option<Duration>, ChErrorClass, &'static str, bool)> =
             match send_result {
                 Ok(ack) => match ack.status {
@@ -439,8 +449,8 @@ async fn send_row_slice<E: Egress + ?Sized>(
                     AckStatus::Permanent | AckStatus::Retryable => {
                         if let Some(reason) = missing_drop_reason(
                             ack.clickhouse_code,
-                            config.drop_missing_table,
-                            config.drop_missing_column,
+                            drop_missing_table,
+                            drop_missing_column,
                         ) {
                             return SliceStep::DropMissing(reason, ack.clickhouse_code);
                         }
@@ -493,11 +503,9 @@ async fn send_row_slice<E: Egress + ?Sized>(
                     code,
                     message,
                 }) => {
-                    if let Some(reason) = missing_drop_reason(
-                        code,
-                        config.drop_missing_table,
-                        config.drop_missing_column,
-                    ) {
+                    if let Some(reason) =
+                        missing_drop_reason(code, drop_missing_table, drop_missing_column)
+                    {
                         return SliceStep::DropMissing(reason, code);
                     }
                     if is_value_parse_failure(code, &message) {

@@ -10042,4 +10042,121 @@ mod tests {
             }
         }
     }
+
+    struct Root252Then60Replica {
+        calls: AtomicU64,
+    }
+
+    impl Egress for Root252Then60Replica {
+        async fn send(&self, _batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(err_252_partitions());
+            }
+            Err(EgressError::Permanent {
+                http_status: Some(404),
+                code: Some(60),
+                message: "Code: 60. Unknown table".into(),
+            })
+        }
+    }
+
+    async fn run_252_then_slice60_case(
+        base_table: bool,
+        route_table: Option<bool>,
+    ) -> (bool, u64, u64, u64, u64) {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 500, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+
+        let store = Arc::new(rouse_core::SnapshotStore::default());
+        store
+            .activate(
+                None,
+                drop_test_snapshot(
+                    1,
+                    "http://127.0.0.1:1",
+                    &[("db.parts", route_drop_ov(route_table, None))],
+                ),
+            )
+            .unwrap();
+        let replica: Arc<dyn crate::router::DynEgress> = Arc::new(Root252Then60Replica {
+            calls: AtomicU64::new(0),
+        });
+        let factory: Arc<crate::router::ReplicaClientFactory> =
+            Arc::new(move |_cfg, _idx| Ok(Arc::clone(&replica)));
+        let router = Arc::new(crate::router::Router::with_client_factory(
+            store,
+            crate::router::RouterConfig::default(),
+            factory,
+        ));
+        // Переиспользуем корневой egress для одиночного мока не нужен: путь с router идёт в replica.
+        let fallback_egress = Root252Then60Replica {
+            calls: AtomicU64::new(1000),
+        };
+
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let telemetry = Telemetry::new();
+        let mut dcfg = test_delivery_config();
+        dcfg.drop_missing_table = base_table;
+        let observers = DeliveryObservers {
+            stats: &stats,
+            telemetry: Some(&telemetry),
+        };
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &fallback_egress,
+            Some(&router),
+            DeliverUnitBatch {
+                entries: std::slice::from_ref(&entry),
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &dcfg,
+            &cancel,
+            observers,
+            &mut split_out,
+        )
+        .await;
+        let cp = outbox.checkpoint().await.unwrap();
+        (
+            matches!(completion, UnitCompletion::Pending { .. }),
+            cp.pending_count,
+            cp.dlq_count,
+            telemetry.delivery_dropped(ValueDropReason::UnknownTable),
+            stats.dlq(),
+        )
+    }
+
+    #[tokio::test]
+    async fn code_252_slices_respect_route_drop_missing_override_both_directions() {
+        // 1) Глобальный drop_missing_table=true, но route override Some(false):
+        // 252 на корне -> срезы получают 60 -> кадр НЕ выбрасывается в unknown_table, остаётся Pending.
+        let (is_pending, pending, dlq, dropped, stats_dlq) =
+            run_252_then_slice60_case(true, Some(false)).await;
+        assert!(
+            is_pending && pending == 1 && dlq == 0 && stats_dlq == 0 && dropped == 0,
+            "override=false на срезах 252->60 обязан оставить кадр Pending без выброса, \
+             факт: is_pending={is_pending} pending={pending} dlq={dlq} dropped_unknown_table={dropped}"
+        );
+
+        // 2) Наоборот: глобальный false, route override Some(true) -> срезы 60 выбрасываются по unknown_table.
+        let (is_pending2, pending2, dlq2, dropped2, stats_dlq2) =
+            run_252_then_slice60_case(false, Some(true)).await;
+        assert!(
+            !is_pending2 && pending2 == 0 && dlq2 == 0 && stats_dlq2 == 0 && dropped2 == 1,
+            "override=true на срезах 252->60 обязан выбросить кадр в unknown_table, \
+             факт: is_pending={is_pending2} pending={pending2} dropped_unknown_table={dropped2}"
+        );
+
+        // 3) Контроль без override (None) при глобальном true: прежнее поведение выброса сохранено.
+        let (is_pending3, pending3, _dlq3, dropped3, _s3) =
+            run_252_then_slice60_case(true, None).await;
+        assert!(
+            !is_pending3 && pending3 == 0 && dropped3 == 1,
+            "при override=None и глобальном true выброс обязан сохраняться, \
+             факт: is_pending={is_pending3} pending={pending3} dropped={dropped3}"
+        );
+    }
 }
