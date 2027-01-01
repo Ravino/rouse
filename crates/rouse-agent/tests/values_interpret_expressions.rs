@@ -104,6 +104,7 @@ fn agent_config(http_addr: SocketAddr, outbox_dir: &std::path::Path) -> AgentCon
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     }
 }
 

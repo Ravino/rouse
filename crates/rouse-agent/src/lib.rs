@@ -64,13 +64,14 @@ pub mod router;
 pub use ch_http::{ClickHouseHttpConfig, ClickHouseHttpEgress, ClickHouseSummary};
 pub use config::{
     AgentConfig, BatchingConfig, BundleFetcher, ClickHouseSectionConfig, ConfigCheckReport,
-    ConfigError, ConfigFormat, ConfigIssue, ConfigSource, ConfigWatch, ControlConfig,
-    EdgeTransportPreference, IngressConfig, KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig,
-    KafkaLagLimitsConfig, KafkaPullEntryConfig, KafkaPullFormatConfig, KafkaSaslMechanismConfig,
-    KafkaSchemaRegistryBasicAuthDto, KafkaSchemaRegistryConfigDto, KafkaSchemaWireFormatConfig,
-    KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig, LintReport, LocalConfigSource,
-    MemoryStoreConfig, P2pSectionConfig, StaticConfigSource, UdpIngressConfig, lint_agent_config,
-    lint_config_text, validate_otel_config, validate_startup_sections, verify_bundle_bytes,
+    ConfigError, ConfigFormat, ConfigIssue, ConfigSource, ConfigSourceMode, ConfigWatch,
+    ControlConfig, EdgeTransportPreference, IngressConfig, KafkaAutoOffsetResetConfig,
+    KafkaBatchLimitsConfig, KafkaLagLimitsConfig, KafkaPullEntryConfig, KafkaPullFormatConfig,
+    KafkaSaslMechanismConfig, KafkaSchemaRegistryBasicAuthDto, KafkaSchemaRegistryConfigDto,
+    KafkaSchemaWireFormatConfig, KafkaSecurityConfigDto, KafkaSubjectNameStrategyConfig,
+    LintReport, LocalConfigSource, MemoryStoreConfig, P2pSectionConfig, StaticConfigSource,
+    UdpIngressConfig, lint_agent_config, lint_config_text, validate_otel_config,
+    validate_startup_sections, verify_bundle_bytes,
 };
 #[cfg(feature = "clickhouse")]
 pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats, run_memory_dlq_drainer};

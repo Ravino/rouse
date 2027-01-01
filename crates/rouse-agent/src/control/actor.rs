@@ -430,6 +430,15 @@ async fn decode_bundle_blocking(
     .map_err(|err| ConfigError::Cache(format!("join decode_canonical_bundle: {err}")))??)
 }
 
+/// Режим восстановления состояния из локального кэша бандлов при старте агента.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryMode {
+    /// Прежнее поведение [`ConfigManager::recover`]: активирует кэш в `store`, ошибки кэша фатальны.
+    FullCachePreferred,
+    /// Старт из локального файла: кэш не активируется поверх файла и его повреждение не роняет старт.
+    LocalTomlPreferred,
+}
+
 impl<P: RuntimePreparer + 'static> ConfigManager<P> {
     /// Создаёт менеджер поверх открытого кэша и пустого/восстановленного `SnapshotStore`.
     pub fn new(
@@ -523,6 +532,38 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
     /// - Повреждение `active`: восстанавливает `previous_known_good`.
     /// - Повреждение обоих: возвращает явную ошибку старта (`ConfigError::Recovery`).
     pub async fn recover(&mut self) -> Result<Option<Arc<RuntimeSnapshot>>, ConfigError> {
+        self.recover_with(RecoveryMode::FullCachePreferred).await
+    }
+
+    /// Восстанавливает состояние из `state.json` и `blobs/` с учётом режима [`RecoveryMode`].
+    ///
+    /// В режиме [`RecoveryMode::LocalTomlPreferred`] кэш никогда не активируется в `store`
+    /// и метод возвращает `Ok(None)`, чтобы вызывающий код активировал снимок локального файла.
+    /// Нечитаемый `state.json` сбрасывается в чистое состояние с инкрементом метрики ошибок
+    /// активации, чтобы последующий `apply_bootstrap` мог штатно записать `state.json`/`blobs`.
+    pub async fn recover_with(
+        &mut self,
+        mode: RecoveryMode,
+    ) -> Result<Option<Arc<RuntimeSnapshot>>, ConfigError> {
+        if mode == RecoveryMode::LocalTomlPreferred {
+            if let Err(err) = load_cache_state(&self.cache).await {
+                tracing::error!(
+                    error = %err,
+                    "кэш конфигурации повреждён и игнорируется, старт из локального конфига"
+                );
+                self.telemetry.inc_config_activation_error();
+                if let Err(persist_err) =
+                    persist_cache_state(&self.cache, CacheState::default()).await
+                {
+                    tracing::warn!(
+                        error = %persist_err,
+                        "не удалось перезаписать повреждённый state.json чистым состоянием"
+                    );
+                }
+            }
+            return Ok(None);
+        }
+
         let mut state = load_cache_state(&self.cache).await?;
         let mut recovered: Option<RuntimeSnapshot> = None;
         let mut replaced_corrupt_active = false;
@@ -2016,5 +2057,162 @@ mod tests {
             "recover обязан восстановить активный кэш"
         );
         assert_eq!(store2.load().generation, Generation(5));
+    }
+
+    fn toml_config_with_stream(generation: u64, stream: &str) -> String {
+        format!(
+            "generation = {generation}\nlisten_http = \"127.0.0.1:0\"\n\n[routes.\"{stream}\"]\ndefault_pool = \"default\"\npolicy = {{ type = \"explicit\" }}\n\n[routes.\"{stream}\".pools.default]\ncompression = {{ Zstd = {{ level = 3 }} }}\nmax_in_flight = 4\n\n[[routes.\"{stream}\".pools.default.replicas]]\nendpoint = \"http://127.0.0.1:8123\"\nweight = 1\n"
+        )
+    }
+
+    fn manager_for_cache(
+        cache: &DiskBundleCache,
+        store: &Arc<SnapshotStore>,
+        telemetry: Telemetry,
+    ) -> ConfigManager<AgentPreparer> {
+        ConfigManager::new(
+            Arc::clone(store),
+            cache.clone(),
+            AgentPreparer,
+            telemetry,
+            ConfigManagerOptions::default(),
+        )
+    }
+
+    async fn seed_cache_with_toml(dir: &tempfile::TempDir, generation: u64, stream: &str) {
+        use crate::config::ConfigSource as _;
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let mut seed_manager = manager_for_cache(&cache, &store, Telemetry::new());
+        let toml_path = dir.path().join("seed.toml");
+        std::fs::write(&toml_path, toml_config_with_stream(generation, stream)).unwrap();
+        let source =
+            crate::config::LocalConfigSource::new(&toml_path, Arc::new(SnapshotStore::default()));
+        let snap = source.load().await.unwrap();
+        seed_manager.apply_bootstrap(snap).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recover_with_local_toml_preferred_bootstraps_toml_over_cached_gen5() {
+        use crate::config::ConfigSource as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        seed_cache_with_toml(&dir, 5, "db.cached_route_a").await;
+
+        let toml_path = dir.path().join("agent.toml");
+        std::fs::write(&toml_path, toml_config_with_stream(1, "db.toml_route_b")).unwrap();
+        let local_source =
+            crate::config::LocalConfigSource::new(&toml_path, Arc::new(SnapshotStore::default()));
+
+        // Проверяем боевую связку main.rs для Static и Auto без [control]: recover_with -> load -> apply_bootstrap.
+        for case in ["static", "auto-without-control"] {
+            let cache = DiskBundleCache::open(dir.path()).unwrap();
+            let store = Arc::new(SnapshotStore::default());
+            let mut manager = manager_for_cache(&cache, &store, Telemetry::new());
+
+            let recovered = manager
+                .recover_with(RecoveryMode::LocalTomlPreferred)
+                .await
+                .unwrap_or_else(|err| panic!("{case}: recover_with не должен падать: {err}"));
+            assert!(recovered.is_none(), "{case}: кэш не должен возвращаться");
+
+            let initial = local_source.load().await.unwrap();
+            let active = manager.apply_bootstrap(initial).await.unwrap();
+            assert_eq!(active.generation, Generation(1), "{case}");
+            let in_store = store.load_full();
+            assert_eq!(in_store.generation, Generation(1), "{case}");
+            assert!(in_store.routes.streams.contains_key("db.toml_route_b"));
+            assert!(!in_store.routes.streams.contains_key("db.cached_route_a"));
+            assert_eq!(
+                cache.load_state().unwrap().active.map(|m| m.bundle_hash),
+                Some(in_store.bundle_hash),
+                "{case}: state.json должен указывать на снапшот TOML"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_with_local_toml_preferred_survives_broken_state_json_and_keeps_cache_working()
+    {
+        use crate::config::ConfigSource as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        seed_cache_with_toml(&dir, 5, "db.cached_route_a").await;
+        std::fs::write(dir.path().join("state.json"), b"{\"active\": broken-json").unwrap();
+
+        // Прежний recover() на том же битом state.json по-прежнему возвращает Err.
+        let legacy_cache = DiskBundleCache::open(dir.path()).unwrap();
+        let mut legacy_manager = manager_for_cache(
+            &legacy_cache,
+            &Arc::new(SnapshotStore::default()),
+            Telemetry::new(),
+        );
+        assert!(
+            legacy_manager.recover().await.is_err(),
+            "FullCachePreferred / recover() обязан сохранять фатальную ошибку битого state.json"
+        );
+
+        // Static / LocalTomlPreferred: ошибка не фатальна, метрика растёт, TOML активируется.
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let telemetry = Telemetry::new();
+        let mut manager = manager_for_cache(&cache, &store, telemetry.clone());
+        let recovered = manager
+            .recover_with(RecoveryMode::LocalTomlPreferred)
+            .await
+            .expect("битый кэш не должен ронять LocalTomlPreferred");
+        assert!(recovered.is_none());
+        assert!(store.load_full().routes.streams.is_empty());
+        assert!(telemetry.config_activation_errors() >= 1);
+
+        let toml_path = dir.path().join("agent.toml");
+        std::fs::write(&toml_path, toml_config_with_stream(1, "db.toml_route_b")).unwrap();
+        let source =
+            crate::config::LocalConfigSource::new(&toml_path, Arc::new(SnapshotStore::default()));
+        let initial = source.load().await.unwrap();
+        let active = manager.apply_bootstrap(initial).await.unwrap();
+        assert_eq!(active.bundle_hash, store.load_full().bundle_hash);
+        assert_eq!(store.load_full().generation, Generation(1));
+        assert!(
+            store
+                .load_full()
+                .routes
+                .streams
+                .contains_key("db.toml_route_b")
+        );
+
+        // Кэш остаётся рабочим для следующих снимков.
+        let second_path = dir.path().join("agent2.toml");
+        std::fs::write(&second_path, toml_config_with_stream(2, "db.toml_route_b")).unwrap();
+        let source2 =
+            crate::config::LocalConfigSource::new(&second_path, Arc::new(SnapshotStore::default()));
+        let second = source2.load().await.unwrap();
+        let next = manager.apply_bootstrap(second).await.unwrap();
+        assert_eq!(next.generation, Generation(2));
+        assert_eq!(
+            cache.load_state().unwrap().active.map(|m| m.bundle_hash),
+            Some(next.bundle_hash)
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_with_full_cache_preferred_restores_cached_bundle_for_control_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_cache_with_toml(&dir, 5, "db.cached_route_a").await;
+
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        let telemetry = Telemetry::new();
+        let mut manager = manager_for_cache(&cache, &store, telemetry.clone());
+
+        let recovered = manager
+            .recover_with(RecoveryMode::FullCachePreferred)
+            .await
+            .unwrap()
+            .expect("валидный кэш должен восстанавливаться в CP continuity режиме");
+        assert_eq!(recovered.generation, Generation(5));
+        assert!(recovered.routes.streams.contains_key("db.cached_route_a"));
+        assert_eq!(store.load_full().bundle_hash, recovered.bundle_hash);
+        assert_eq!(telemetry.config_active_generation(), 5);
     }
 }

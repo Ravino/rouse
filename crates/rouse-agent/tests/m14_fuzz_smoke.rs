@@ -219,6 +219,7 @@ async fn udp_envelope_fuzz_preserves_ingress_liveness() {
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            config_source: Default::default(),
         },
         store,
         wal.clone(),

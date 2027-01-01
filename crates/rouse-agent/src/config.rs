@@ -156,6 +156,21 @@ pub fn verify_bundle_bytes(
     Ok(())
 }
 
+/// Режим выбора источника конфигурации маршрутов (`config_source` / `--config-source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSourceMode {
+    /// Авто: Control Plane подключается, если задана секция `[control]`; иначе работает локальный файл.
+    #[default]
+    #[serde(rename = "auto")]
+    #[value(name = "auto")]
+    Auto,
+    /// Принудительно локальный файл: секция `[control]` игнорируется, кэш не перекрывает файл.
+    #[serde(rename = "static")]
+    #[value(name = "static")]
+    Static,
+}
+
 /// Формат локального файла конфигурации.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigFormat {
@@ -227,6 +242,9 @@ pub struct ClickHouseSectionConfig {
 pub struct AgentConfig {
     /// Монотонное поколение конфигурации.
     pub generation: u64,
+    /// Режим источника маршрутов (`auto` или `static`, **startup-only**).
+    #[serde(default)]
+    pub config_source: ConfigSourceMode,
     /// Адрес HTTP/gRPC ingest (по умолчанию `127.0.0.1:13380`, **startup-only**).
     #[serde(default = "default_listen_http")]
     pub listen_http: SocketAddr,
@@ -1514,6 +1532,7 @@ impl KafkaPullEntryConfig {
 /// `Eq` не выводится из-за `f64` (`sample_ratio`) в секции `[otel]`.
 #[derive(Debug, Clone, PartialEq)]
 struct StartupConfig {
+    config_source: ConfigSourceMode,
     listen_http: SocketAddr,
     outbox_dir: PathBuf,
     max_outbox_bytes: u64,
@@ -1532,6 +1551,7 @@ struct StartupConfig {
 impl From<&AgentConfig> for StartupConfig {
     fn from(config: &AgentConfig) -> Self {
         Self {
+            config_source: config.config_source,
             listen_http: config.listen_http,
             outbox_dir: config.outbox_dir.clone(),
             max_outbox_bytes: config.max_outbox_bytes,
@@ -1555,6 +1575,11 @@ impl From<&AgentConfig> for StartupConfig {
 
 impl StartupConfig {
     fn check_unchanged(&self, next: &Self) -> Result<(), ConfigError> {
+        if self.config_source != next.config_source {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "config_source",
+            });
+        }
         if self.listen_http != next.listen_http {
             return Err(ConfigError::StartupOnlyChanged {
                 field: "listen_http",
@@ -1904,7 +1929,9 @@ pub fn validate_startup_sections(config: &AgentConfig) -> Vec<ConfigIssue> {
         push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
     }
 
-    if let Some(control) = &config.control {
+    if config.config_source != ConfigSourceMode::Static
+        && let Some(control) = &config.control
+    {
         if let Err(err) = control.validate() {
             issues.push(ConfigIssue::new("control", err.to_string()));
         }
@@ -2228,13 +2255,16 @@ pub async fn lint_agent_config(path: &Path) -> Result<LintReport, Vec<ConfigIssu
     if !issues.is_empty() {
         return Err(issues);
     }
-    let snapshot = report
-        .snapshot
-        .expect("валидный отчёт без ошибок всегда содержит снапшот");
-    Ok(LintReport {
-        routes: snapshot.routes.streams.len(),
-        bundle_hash: snapshot.bundle_hash,
-    })
+    match report.snapshot {
+        Some(snapshot) => Ok(LintReport {
+            routes: snapshot.routes.streams.len(),
+            bundle_hash: snapshot.bundle_hash,
+        }),
+        None => Err(vec![ConfigIssue::new(
+            "config",
+            "конфигурация прошла проверки, но итоговый снимок не был собран",
+        )]),
+    }
 }
 
 /// Локальный TOML/YAML-источник конфигурации.
@@ -2578,6 +2608,7 @@ weight = 10
             batching: BatchingConfig::default(),
             memory_store: MemoryStoreConfig::default(),
             schema_registries: BTreeMap::new(),
+            config_source: Default::default(),
         })
         .unwrap();
         let parsed_yaml = src.parse_and_compile(&yaml, ConfigFormat::Yaml).unwrap();
@@ -3152,6 +3183,7 @@ otel:
             batching: BatchingConfig::default(),
             memory_store: MemoryStoreConfig::default(),
             schema_registries: BTreeMap::new(),
+            config_source: Default::default(),
         })
         .unwrap();
         let from_yaml = src
@@ -3519,6 +3551,83 @@ unknown_field = 1
         let report = lint_config_text(&bad_ch_type, ConfigFormat::Toml).await;
         assert!(report.ok_config().is_none());
         assert!(!report.errors.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn config_source_defaults_to_auto_and_parses_static_strings() {
+        let auto: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        assert_eq!(auto.config_source, ConfigSourceMode::Auto);
+
+        let static_toml = format!("config_source = \"static\"\n{}", valid_toml(1));
+        let static_cfg: AgentConfig = toml::from_str(&static_toml).unwrap();
+        assert_eq!(static_cfg.config_source, ConfigSourceMode::Static);
+        let serialized = toml::to_string(&static_cfg).unwrap();
+        assert!(
+            serialized.contains("config_source = \"static\""),
+            "{serialized}"
+        );
+
+        let yaml_static = serde_yaml::to_string(&static_cfg).unwrap();
+        let yaml_cfg: AgentConfig = serde_yaml::from_str(&yaml_static).unwrap();
+        assert_eq!(yaml_cfg.config_source, ConfigSourceMode::Static);
+
+        assert!(toml::from_str::<AgentConfig>(ConfigFormat::Toml.default_example()).is_ok());
+    }
+
+    #[test]
+    fn check_unchanged_rejects_config_source_change_with_generation_bump() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        src.apply_text(&valid_toml(1), ConfigFormat::Toml).unwrap();
+
+        let changed = format!("config_source = \"static\"\n{}", valid_toml(2));
+        let err = src
+            .apply_text(&changed, ConfigFormat::Toml)
+            .expect_err("смена config_source должна отклоняться");
+        assert!(
+            matches!(
+                err,
+                ConfigError::StartupOnlyChanged {
+                    field: "config_source"
+                }
+            ),
+            "{err}"
+        );
+
+        let base_cfg: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        let next_cfg: AgentConfig = toml::from_str(&changed).unwrap();
+        assert_eq!(base_cfg.generation + 1, next_cfg.generation);
+        assert!(matches!(
+            StartupConfig::from(&base_cfg).check_unchanged(&StartupConfig::from(&next_cfg)),
+            Err(ConfigError::StartupOnlyChanged {
+                field: "config_source"
+            })
+        ));
+    }
+
+    #[test]
+    fn static_config_source_skips_control_validation_and_feature_gates() {
+        for (mode, expect_control_error) in [("auto", true), ("static", false)] {
+            let text = format!(
+                "config_source = \"{mode}\"\n{}\n[control]\nurl = \"\"\nagent_id = \"\"\ncohort = \"c\"\n",
+                valid_toml(1)
+            );
+            let cfg: AgentConfig = toml::from_str(&text).unwrap();
+            let issues = validate_startup_sections(&cfg);
+            let has_control_error = issues.iter().any(|i| i.path.starts_with("control"));
+            assert_eq!(
+                has_control_error, expect_control_error,
+                "mode={mode}, issues={issues:?}"
+            );
+        }
+
+        // Сборка без фичи `control-http`: валидный http:// URL тоже не должен мешать в static.
+        let static_with_http = format!(
+            "config_source = \"static\"\n{}\n[control]\nurl = \"http://127.0.0.1:13399\"\nagent_id = \"a1\"\ncohort = \"c\"\n",
+            valid_toml(1)
+        );
+        let cfg: AgentConfig = toml::from_str(&static_with_http).unwrap();
+        assert!(validate_startup_sections(&cfg).is_empty());
     }
 
     #[test]

@@ -481,6 +481,7 @@ async fn http_ingress_202_then_post_wal_filter_coalesce_metrics_and_restart() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     cfg.routes = raw_route_snapshot("db.events", false)
         .routes
@@ -1150,6 +1151,7 @@ async fn live_clickhouse_5000_pushes_and_code_252_split() {
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            config_source: Default::default(),
         };
         cfg.routes = route_streams;
         let ingress_cancel = CancellationToken::new();

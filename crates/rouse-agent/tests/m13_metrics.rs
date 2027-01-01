@@ -166,6 +166,7 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     let servers = IngressServers::start_with_telemetry(
         listener,

@@ -483,6 +483,7 @@ async fn run_stream_node(
         kafka_pull: Vec::new(),
         p2p: None,
         otel: Some(otel_cfg),
+        config_source: Default::default(),
     };
     let cancel = CancellationToken::new();
     let servers = IngressServers::start_with_telemetry(

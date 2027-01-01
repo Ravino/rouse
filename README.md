@@ -141,6 +141,24 @@ OpenTelemetry exporter: **0 созданных каталогов, 0 измен�
 bind портов и открытия WAL и прерывается на первой ошибке. Проверка неизвестных ключей — только
 в линтере, боевой старт лишние ключи по-прежнему игнорирует.
 
+#### Ключ `config_source = "auto" | "static"` и флаг `--config-source`
+
+Источник маршрутов задаётся верхнеуровневым ключом `config_source` (`"auto"` по умолчанию или `"static"`,
+**startup-only** — изменение в файле при watch отклоняется с `StartupOnlyChanged`) или одноимённым
+CLI-флагом `rouse-agent --config-source <auto|static>` (CLI перекрывает файл в боевом запуске).
+Локальный file-watch самого TOML/YAML продолжает работать в любом режиме.
+
+| Режим | Подключение к Control Plane | Влияние кэша (`state.json`/`blobs`) на старт | Секция `[control]` в `validate_startup_sections` |
+| --- | --- | --- | --- |
+| `auto` с заданной секцией `[control]` | Как раньше (`attach_remote_control` + `spawn_remote_control`) | Прежний `recover()` (`FullCachePreferred`): валидный кэш восстанавливается для continuity CP-агента | Проверяется как раньше |
+| `auto` без секции `[control]` | Не подключается (как прежде) | Кэш **не перекрывает TOML**: активируется снимок из файла; битый `state.json` игнорируется с `warn`/`error` и инкрементом счётчика ошибок активации | — |
+| `static` (в файле или через `--config-source static`) | Не подключается, даже если `[control]` задан | Кэш **не перекрывает TOML** (`LocalTomlPreferred`); битый кэш не роняет старт при валидном файле | Ошибки валидации и feature-gate секции `[control]` пропускаются |
+
+В боевом запуске нечитаемый `state.json` в режиме `LocalTomlPreferred` сбрасывается в пустое состояние,
+после чего снимок TOML штатно записывается в `blobs/` и `state.json` и дальнейший кэш работает как обычно.
+`--check-config` / `--lint` проверяет файл как есть (поле `config_source` берётся из самого файла, а флаг
+`--config-source` на результат и вывод линтера не влияет).
+
 Режим горячей перезагрузки локального файла (watch каждые 500 мс):
 - **Hot (доезжают по локальному reload и через Control Plane):** `routes` (пулы, шарды, политики,
   реплики, лимиты/батчинг/durability маршрута, `push_schema` при уже существующем в стартовом TOML
@@ -157,7 +175,7 @@ bind портов и открытия WAL и прерывается на пер�
   активный снапшот сохраняется):** `listen_http`, `outbox_dir`, `max_outbox_bytes`, вся секция
   `ingress.*` (включая `max_in_flight_requests`, `max_in_flight_body_bytes`, `durability`,
   `retry_after_secs`, `relaxed_sync_interval_ms`), `clickhouse.transport` (а также env
-  `ROUSE_TRANSPORT`), `control.*`, `kafka_pull.*`, `p2p.*`, `otel.*`, глобальный `batching.*`,
+  `ROUSE_TRANSPORT`), `config_source` (смена режима `auto`/`static` на лету запрещена), `control.*`, `kafka_pull.*`, `p2p.*`, `otel.*`, глобальный `batching.*`,
   `memory_store.*`, `schema_registries.*`, а также `routes.*.storage` существующего потока.
   Секции `ingress`, `clickhouse`, `batching` и `schema_registries` через CP-бандл не передаются.
 

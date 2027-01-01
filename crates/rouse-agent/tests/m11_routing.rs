@@ -606,6 +606,7 @@ async fn http_ingress_accepts_uniform_hash_batch_and_rejects_mixed_keys() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     let servers = rouse_agent::ingress::IngressServers::start(
         listener,

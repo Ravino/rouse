@@ -185,6 +185,7 @@ async fn default_raw_ingress_matrix_over_http_and_grpc() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     let cancel = CancellationToken::new();
     let servers = IngressServers::start(

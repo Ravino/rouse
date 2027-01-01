@@ -128,6 +128,7 @@ fn agent_config(
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     }
 }
 

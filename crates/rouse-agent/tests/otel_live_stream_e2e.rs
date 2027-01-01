@@ -297,6 +297,7 @@ async fn live_routestream_agent_edge_process_full_trace_hierarchy() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: Some(agent_otel),
+        config_source: Default::default(),
     };
     let cancel = CancellationToken::new();
     let servers = IngressServers::start_with_telemetry(

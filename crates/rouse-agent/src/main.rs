@@ -26,7 +26,7 @@ use rouse_agent::control::ManifestSource;
 use rouse_agent::control::ManifestWatch;
 use rouse_agent::control::{
     AgentPreparer, ConfigManager, ConfigManagerHandle, ConfigManagerOptions, DiskBundleCache,
-    LocalRouteContext,
+    LocalRouteContext, RecoveryMode,
 };
 #[cfg(feature = "clickhouse")]
 use rouse_agent::delivery::{DeliveryConfig, DeliveryLoop};
@@ -34,7 +34,7 @@ use rouse_agent::ingress::{IngressMetrics, IngressServers, OutboxRouter, PushNor
 #[cfg(feature = "clickhouse")]
 use rouse_agent::router::{Router, RouterConfig};
 use rouse_agent::telemetry::Telemetry;
-use rouse_agent::{ConfigFormat, ConfigSource, LocalConfigSource};
+use rouse_agent::{ConfigFormat, ConfigSource, ConfigSourceMode, LocalConfigSource};
 #[cfg(any(feature = "control-http", feature = "control-nats"))]
 use rouse_core::BundleHash;
 use rouse_core::SnapshotStore;
@@ -55,6 +55,9 @@ struct Cli {
     /// Только проверить конфиг и выйти (алиас `--check-config`, чистый офлайн-режим).
     #[arg(long, visible_alias = "check-config")]
     lint: bool,
+    /// Переопределяет ключ `config_source` из файла: `auto` или `static` (на `--lint` не влияет).
+    #[arg(long, value_name = "MODE")]
+    config_source: Option<ConfigSourceMode>,
     /// Вывести пример конфигурации по умолчанию и выйти.
     #[arg(long, value_name = "FORMAT")]
     print_default_config: Option<FormatArg>,
@@ -123,9 +126,12 @@ async fn run(cli: Cli) -> Result<()> {
         .config
         .unwrap_or_else(|| PathBuf::from("rouse-agent.toml"));
     let local_source = LocalConfigSource::new(&path, Arc::new(SnapshotStore::default()));
-    let config = local_source
+    let mut config = local_source
         .load_agent_config()
         .with_context(|| format!("загрузка конфига {}", path.display()))?;
+    if let Some(mode) = cli.config_source {
+        config.config_source = mode;
+    }
     let startup_issues = rouse_agent::validate_startup_sections(&config);
     if let Some(first) = startup_issues.first() {
         return Err(
@@ -199,8 +205,16 @@ async fn run_data_plane(
         max_buffered_bytes: config.batching.max_buffered_bytes,
     });
 
+    // CP активен только в `auto` при заданной секции `[control]`; в `static` CP не подключается.
+    let cp_enabled = config.config_source != ConfigSourceMode::Static && config.control.is_some();
+    let recovery_mode = if cp_enabled {
+        RecoveryMode::FullCachePreferred
+    } else {
+        RecoveryMode::LocalTomlPreferred
+    };
+
     // Recovery выполняется строго до bind HTTP/gRPC/UDP и до открытия WAL.
-    let recovered = manager.recover().await?;
+    let recovered = manager.recover_with(recovery_mode).await?;
     if recovered.is_none() {
         let initial = local_source
             .load()
@@ -240,7 +254,12 @@ async fn run_data_plane(
         None => None,
     };
 
-    if let Some(control) = &config.control {
+    let remote_control = if cp_enabled {
+        config.control.as_ref()
+    } else {
+        None
+    };
+    if let Some(control) = remote_control {
         #[cfg(feature = "p2p")]
         {
             let p2p_fetch = p2p_node.as_ref().and_then(|node| {
@@ -261,7 +280,7 @@ async fn run_data_plane(
     let watch = local_source.watch_snapshots(cancel.child_token()).await?;
     spawn_local_reload(&handle, watch, &telemetry);
 
-    if let Some(control) = &config.control {
+    if let Some(control) = remote_control {
         spawn_remote_control(&handle, control, cancel.child_token())?;
     }
 
@@ -996,6 +1015,32 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_config_source_flag_parses_auto_and_static() {
+        use clap::Parser as _;
+
+        let default_cli = super::Cli::try_parse_from(["rouse-agent", "-c", "agent.toml"])
+            .expect("запуск без --config-source должен парситься");
+        assert_eq!(default_cli.config_source, None);
+
+        for (raw, expected) in [
+            ("auto", super::ConfigSourceMode::Auto),
+            ("static", super::ConfigSourceMode::Static),
+        ] {
+            let cli = super::Cli::try_parse_from([
+                "rouse-agent",
+                "-c",
+                "agent.toml",
+                "--config-source",
+                raw,
+            ])
+            .unwrap_or_else(|err| panic!("--config-source {raw} должен парситься: {err}"));
+            assert_eq!(cli.config_source, Some(expected));
+        }
+
+        assert!(super::Cli::try_parse_from(["rouse-agent", "--config-source", "invalid"]).is_err());
+    }
+
     #[cfg(any(
         feature = "clickhouse",
         all(feature = "kafka", feature = "arrow", feature = "schemas")

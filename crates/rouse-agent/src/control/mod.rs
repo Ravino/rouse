@@ -14,7 +14,7 @@ mod nats;
 pub use actor::{
     AgentPreparer, ConfigManager, ConfigManagerHandle, ConfigManagerOptions, ControlReporter,
     LocalRouteContext, ManifestSource, ManifestWatch, PreparedRuntime, PreparedTransform,
-    RuntimePreparer,
+    RecoveryMode, RuntimePreparer,
 };
 pub use cache::{CacheState, CachedBundle, DiskBundleCache};
 #[cfg(feature = "control-http")]

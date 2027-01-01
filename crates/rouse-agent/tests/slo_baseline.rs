@@ -235,6 +235,7 @@ impl Harness {
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            config_source: Default::default(),
         };
         let cancel = CancellationToken::new();
         let servers = IngressServers::start(

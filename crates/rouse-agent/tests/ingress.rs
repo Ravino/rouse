@@ -157,6 +157,7 @@ impl TestHarness {
             kafka_pull: Vec::new(),
             p2p: None,
             otel: None,
+            config_source: Default::default(),
         };
 
         // Передаём уже связанный gRPC-слушатель через свободный порт ОС.
@@ -671,6 +672,7 @@ async fn http_ingest_enforces_concurrency_budget_before_reading_body() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     let cancel = CancellationToken::new();
     let servers = IngressServers::start(
@@ -825,6 +827,7 @@ async fn grpc_ingest_enforces_transport_concurrency_and_decoding_limits() {
         kafka_pull: Vec::new(),
         p2p: None,
         otel: None,
+        config_source: Default::default(),
     };
     let cancel = CancellationToken::new();
     let servers = IngressServers::start(
