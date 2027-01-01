@@ -470,8 +470,10 @@ fn insert_sql(
     let escaped_token = dedup_token.replace('\\', "\\\\").replace('\'', "\\'");
     // Склейка sink в один блок: лимит max_partitions_per_insert_block проверяется на единственном
     // блоке до коммита любых part'ов (иначе MergeTree INSERT коммитит ранние блоки до ошибки 252).
+    // `use_strict_insert_block_limits` не передаём: на CH 25.8 настройки нет (Code 115), а дефолт 0
+    // на CH 26.x и без того не требует достижения гигантского min_insert_block_size для финального блока.
     let pin = if pin_single_block {
-        ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0"
+        ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776"
     } else {
         ""
     };
@@ -766,7 +768,7 @@ mod tests {
             "INSERT INTO `db`.`events` (`A`,`C`,`V`) SETTINGS insert_deduplication_token = 'abcd' FORMAT RowBinary"
         );
 
-        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0";
+        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776";
         let pinned_cols = insert_sql("db.events", "ab'c\\d", "Values", Some(&cols), true).unwrap();
         assert_eq!(
             pinned_cols,
@@ -791,6 +793,29 @@ mod tests {
         // Внутри квотированного идентификатора нет неэкранированного закрывающего бэктика:
         // после имени колонки идёт ровно `)` от SQL-обёртки, а не закрытие `DROP TABLE`.
         assert!(sql.contains("(`a``); DROP TABLE x--`) SETTINGS"));
+    }
+
+    #[test]
+    fn pinned_insert_sql_omits_strict_limits_setting_for_ch25_compat() {
+        for pin_single_block in [true, false] {
+            for cols in [None, Some(&["A".to_owned(), "B".to_owned()][..])] {
+                let sql = insert_sql("db.events", "tok", "Native", cols, pin_single_block).unwrap();
+                assert!(!sql.contains("use_strict_insert_block_limits"), "{sql}");
+                if pin_single_block {
+                    assert!(
+                        sql.contains("min_insert_block_size_rows = 1000000000"),
+                        "{sql}"
+                    );
+                    assert!(
+                        sql.contains("min_insert_block_size_bytes = 1099511627776"),
+                        "{sql}"
+                    );
+                } else {
+                    assert!(!sql.contains("min_insert_block_size_rows"), "{sql}");
+                    assert!(!sql.contains("min_insert_block_size_bytes"), "{sql}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -941,7 +966,7 @@ mod tests {
         .with_insert_format(crate::egress::InsertFormat::Values)
         .with_pinned_insert_block();
         let (sql, params) = build_insert_query(&batch, None).unwrap();
-        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776, use_strict_insert_block_limits = 0";
+        let pin = ", min_insert_block_size_rows = 1000000000, min_insert_block_size_bytes = 1099511627776";
         assert_eq!(
             sql,
             format!(
