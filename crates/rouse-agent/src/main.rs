@@ -51,8 +51,8 @@ struct Cli {
     /// Путь к локальному конфигу TOML или YAML.
     #[arg(short, long)]
     config: Option<PathBuf>,
-    /// Только проверить конфиг и выйти.
-    #[arg(long)]
+    /// Только проверить конфиг и выйти (алиас `--check-config`, чистый офлайн-режим).
+    #[arg(long, visible_alias = "check-config")]
     lint: bool,
     /// Вывести пример конфигурации по умолчанию и выйти.
     #[arg(long, value_name = "FORMAT")]
@@ -67,7 +67,35 @@ enum FormatArg {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run().await {
+    let cli = Cli::parse();
+    if cli.lint && cli.print_default_config.is_none() {
+        let path = cli
+            .config
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("rouse-agent.toml"));
+        // Строго до `run_data_plane`, `DiskBundleCache`, WAL, bind сокетов и init_tracing:
+        // никаких записей на диск, сетевых соединений или вывода логов subscriber'а в stderr.
+        return match rouse_agent::lint_agent_config(&path).await {
+            Ok(report) => {
+                println!("file: {}", path.display());
+                println!("routes: {}", report.routes);
+                println!("hash: {}", report.bundle_hash);
+                println!("IS OK!");
+                ExitCode::SUCCESS
+            }
+            Err(issues) => {
+                for issue in &issues {
+                    eprintln!(
+                        "rouse-agent --check-config: {}: {}",
+                        issue.path, issue.message
+                    );
+                }
+                eprintln!("Найдено ошибок: {}", issues.len());
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("rouse-agent: {err:#}");
@@ -76,8 +104,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<()> {
     if let Some(format) = cli.print_default_config {
         let example = match format {
             FormatArg::Toml => ConfigFormat::Toml.default_example(),
@@ -94,55 +121,24 @@ async fn run() -> Result<()> {
     let config = local_source
         .load_agent_config()
         .with_context(|| format!("загрузка конфига {}", path.display()))?;
-    config.ingress.validate(config.listen_http)?;
-    config.validate()?;
-
-    if let Some(control) = &config.control {
-        control.validate()?;
-        if control.is_nats() {
-            #[cfg(not(feature = "control-nats"))]
-            return Err(ConfigError::ControlNatsFeatureDisabled.into());
-        } else {
-            #[cfg(not(feature = "control-http"))]
-            return Err(ConfigError::ControlFeatureDisabled.into());
-        }
+    let startup_issues = rouse_agent::validate_startup_sections(&config);
+    if let Some(first) = startup_issues.first() {
+        return Err(
+            rouse_agent::ConfigError::Parse(format!("{}: {}", first.path, first.message)).into(),
+        );
     }
-
-    for entry in &config.kafka_pull {
-        entry.validate()?;
-    }
-    if let Some(p2p) = &config.p2p {
-        p2p.validate()?;
-        #[cfg(not(feature = "p2p"))]
-        return Err(ConfigError::P2pFeatureDisabled.into());
-    }
-    if !config.kafka_pull.is_empty() {
-        #[cfg(not(feature = "kafka"))]
-        return Err(ConfigError::KafkaFeatureDisabled.into());
-        #[cfg(all(feature = "kafka", not(all(feature = "arrow", feature = "schemas"))))]
-        return Err(rouse_agent::ConfigError::Parse(
-            "секция kafka_pull требует фичи kafka, arrow и schemas".to_owned(),
-        )
-        .into());
-    }
-    rouse_agent::validate_otel_config(config.otel.as_ref())?;
 
     let filter = tracing_subscriber::EnvFilter::from_default_env();
     // `init_tracing` устанавливает глобальный subscriber, поэтому вызывается один раз
     // после валидации startup-only секций и строго внутри Tokio runtime. Режим `--lint`
-    // проверяет конфиг без создания OTLP exporter и BatchSpanProcessor.
+    // уходит в `main` раньше и не создаёт OTLP exporter и BatchSpanProcessor.
     #[cfg(feature = "otel")]
-    let otel_guard = if cli.lint {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-        rouse_telemetry::OtelGuard::disabled()
-    } else {
-        rouse_telemetry::init_tracing(config.otel.as_ref(), "rouse-agent", filter)
-            .context("инициализация OpenTelemetry")?
-    };
+    let otel_guard = rouse_telemetry::init_tracing(config.otel.as_ref(), "rouse-agent", filter)
+        .context("инициализация OpenTelemetry")?;
     #[cfg(not(feature = "otel"))]
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let result = run_data_plane(&config, &local_source, &path, cli.lint).await;
+    let result = run_data_plane(&config, &local_source, &path).await;
 
     // OTel flush выполняется строго после остановки ingress, Kafka, delivery/router и WAL.
     // Ошибка или таймаут экспорта логируются warn и не меняют итоговый exit code.
@@ -157,7 +153,6 @@ async fn run_data_plane(
     config: &rouse_agent::AgentConfig,
     local_source: &LocalConfigSource,
     path: &std::path::Path,
-    lint: bool,
 ) -> Result<()> {
     let telemetry = Telemetry::new();
     let state_dir = config.control.as_ref().map_or_else(
@@ -211,15 +206,6 @@ async fn run_data_plane(
             hash = %active.bundle_hash,
             "активирован начальный локальный known-good снапшот"
         );
-    }
-
-    if lint {
-        let snapshot = store.load();
-        println!("file: {}", path.display());
-        println!("generation\t{}", snapshot.generation);
-        println!("hash\t{}", snapshot.bundle_hash);
-        println!("IS OK!");
-        return Ok(());
     }
 
     let cancel = CancellationToken::new();
@@ -547,10 +533,8 @@ async fn spawn_kafka_pull_engines(
 
     use rouse_agent::telemetry::{KafkaMetrics, MetricsCollector};
     use rouse_agent::{
-        HttpSchemaRegistry, KafkaAutoOffsetReset, KafkaAutoOffsetResetConfig, KafkaPullConfig,
-        KafkaPullEngine, KafkaPullStats, KafkaRdkafkaConfig, KafkaSaslMechanism,
-        KafkaSaslMechanismConfig, KafkaSchemaRegistryConfig, KafkaSchemaRegistryRuntime,
-        KafkaSecurityConfig, KafkaSecurityConfigDto, RdkafkaKafkaSource, SchemaRegistry,
+        HttpSchemaRegistry, KafkaPullConfig, KafkaPullEngine, KafkaPullStats, KafkaRdkafkaConfig,
+        KafkaSchemaRegistryConfig, KafkaSchemaRegistryRuntime, RdkafkaKafkaSource, SchemaRegistry,
     };
     use rouse_core::SchemaId;
 
@@ -574,60 +558,7 @@ async fn spawn_kafka_pull_engines(
     let pull_stats = kafka_metrics.as_ref().map(|metrics| metrics.pull_stats());
     let mut tasks = Vec::with_capacity(config.kafka_pull.len());
     for entry in &config.kafka_pull {
-        let mut source_cfg = KafkaRdkafkaConfig::new(
-            entry.bootstrap_servers.clone(),
-            entry.group_id.clone(),
-            entry.topics.clone(),
-        );
-        source_cfg.client_id = entry.client_id.clone();
-        source_cfg.auto_offset_reset = match entry.auto_offset_reset {
-            KafkaAutoOffsetResetConfig::Earliest => KafkaAutoOffsetReset::Earliest,
-            KafkaAutoOffsetResetConfig::Latest => KafkaAutoOffsetReset::Latest,
-            KafkaAutoOffsetResetConfig::None => KafkaAutoOffsetReset::None,
-        };
-        source_cfg.session_timeout = Duration::from_millis(entry.session_timeout_ms);
-        source_cfg.max_poll_interval = Duration::from_millis(entry.max_poll_interval_ms);
-        source_cfg.revocation_timeout = Duration::from_millis(entry.revocation_timeout_ms);
-        source_cfg.commit_timeout = Duration::from_millis(entry.commit_timeout_ms);
-        source_cfg.lag_limits.max_in_flight_records = entry.lag_limits.max_in_flight_records;
-        source_cfg.lag_limits.max_in_flight_bytes = entry.lag_limits.max_in_flight_bytes;
-        source_cfg.lag_limits.high_watermark_pct = entry.lag_limits.high_watermark_pct;
-        source_cfg.lag_limits.low_watermark_pct = entry.lag_limits.low_watermark_pct;
-        source_cfg.lag_limits.channel_capacity = entry.lag_limits.channel_capacity;
-        source_cfg.batch_limits.max_records = entry.batch_limits.max_records;
-        source_cfg.batch_limits.max_bytes = entry.batch_limits.max_bytes;
-        source_cfg.batch_limits.max_wait = Duration::from_millis(entry.batch_limits.max_wait_ms);
-        let to_mechanism = |m: KafkaSaslMechanismConfig| match m {
-            KafkaSaslMechanismConfig::Plain => KafkaSaslMechanism::Plain,
-            KafkaSaslMechanismConfig::ScramSha256 => KafkaSaslMechanism::ScramSha256,
-            KafkaSaslMechanismConfig::ScramSha512 => KafkaSaslMechanism::ScramSha512,
-        };
-        source_cfg.security = match &entry.security {
-            KafkaSecurityConfigDto::Plaintext => KafkaSecurityConfig::Plaintext,
-            KafkaSecurityConfigDto::SaslPlaintext {
-                mechanism,
-                username,
-                password,
-            } => KafkaSecurityConfig::SaslPlaintext {
-                mechanism: to_mechanism(*mechanism),
-                username: username.clone(),
-                password: password.clone(),
-            },
-            KafkaSecurityConfigDto::SaslSsl {
-                mechanism,
-                username,
-                password,
-                ca_pem,
-            } => KafkaSecurityConfig::SaslSsl {
-                mechanism: to_mechanism(*mechanism),
-                username: username.clone(),
-                password: password.clone(),
-                ca_pem: ca_pem.clone(),
-            },
-            KafkaSecurityConfigDto::Ssl { ca_pem } => KafkaSecurityConfig::Ssl {
-                ca_pem: ca_pem.clone(),
-            },
-        };
+        let source_cfg = KafkaRdkafkaConfig::from_pull_entry(entry);
 
         let source_result = match &kafka_metrics {
             Some(metrics) => RdkafkaKafkaSource::with_metrics(

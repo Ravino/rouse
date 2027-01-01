@@ -94,9 +94,9 @@ cargo build --release -p rouse-control
 Конфигурация задаётся в формате TOML или YAML. Проверка конфига без запуска сервиса:
 
 ```sh
-# Агент
+# Агент (`--check-config` и старый алиас `--lint` — один и тот же чистый офлайн-линтер)
 cargo run -p rouse-agent --all-features -- \
-  -c crates/rouse-agent/examples/agent.toml --lint
+  -c crates/rouse-agent/examples/agent.toml --check-config
 
 # Edge
 cargo run -p rouse-edge -- -c crates/rouse-edge/examples/edge.toml --check-config
@@ -109,6 +109,50 @@ cargo run -p rouse-control -- -c crates/rouse-control/examples/control.toml --ch
 - `rouse-agent --print-default-config toml` (или `yaml`);
 - `rouse-edge --print-default-config`;
 - `rouse-control --print-default-config`.
+
+#### Линтер `rouse-agent --check-config` (алиас `--lint`) и горячая перезагрузка
+
+`rouse-agent -c <файл> --check-config` и `rouse-agent -c <файл> --lint` — один и тот же ключ
+и один путь кода (`--lint` — старый синоним). Линтер выполняется **строго до** открытия дискового
+кэша бандлов (`DiskBundleCache`), `state.json`/`blobs`, WAL, bind TCP/UDP-сокетов и инициализации
+OpenTelemetry exporter: **0 созданных каталогов, 0 изменённых файлов состояния, 0 сетевых
+подключений (NATS/OTLP/ClickHouse/Schema Registry/Kafka)**. Существующий кэш `control-cache`
+не читается и не влияет на результат — проверяется именно переданный TOML/YAML-файл.
+
+Что проверяется офлайн:
+- синтаксис TOML/YAML, уникальность ключей `routes`, запрет `@` в ключе маршрута;
+- **неизвестные ключи во всех вложенных структурах** (`batching.drop_missing_tabel`,
+  `clickhouse.transprot`, опечатки в полях `routes`/`ingress`/`control`/`kafka_pull` и т.д.) —
+  ошибки линтера (боевой парсер при этом продолжает игнорировать лишние ключи старых конфигов,
+  чтобы не ломать их старт при обновлении бинаря; учитываются законные `serde(alias)`, например `[[kafka]]`);
+- общие с боевым стартом проверки `validate_startup_sections` (`AgentConfig::validate`,
+  `generation >= 1`, лимиты и конфликты портов `ingress` с учётом `0.0.0.0`/`::`, `p2p` и multiaddr,
+  `control` и фичи сборки, `otel`, `kafka_pull`), разбор PEM `ca_pem` профилей Schema Registry и
+  `kafka_pull` (SR и `security.ca_pem`), ссылки `push_schema.registry` и `push_schema.mapping_schema_id`;
+- `compile()` (граф `pools`/`shards`/`endpoints`/`schemas`/`transforms`, BLAKE3-хеш файла) и
+  `AgentPreparer::prepare` (компиляция `ch_type`/`definition` схем и VRL в памяти).
+
+Вывод и коды возврата:
+- при ошибках — по строке на ошибку в **stderr** вида
+  `rouse-agent --check-config: <путь.к.полю>: <описание>` и итоговая `Найдено ошибок: N`, **exit code 1**;
+- при успехе — в **stdout** `file: <путь>`, `routes: <N>`, `hash: <bundle_hash>` и строка **`IS OK!`**, **exit code 0**.
+
+Боевой старт выполняет ту же `validate_startup_sections` **до** открытия дискового кэша бандлов,
+bind портов и открытия WAL и прерывается на первой ошибке. Проверка неизвестных ключей — только
+в линтере, боевой старт лишние ключи по-прежнему игнорирует.
+
+Режим горячей перезагрузки локального файла (watch каждые 500 мс):
+- **Hot (доезжают по локальному reload и через Control Plane):** `routes` (пулы, шарды, политики,
+  реплики, лимиты/батчинг/durability маршрута, `push_schema` при уже существующем в стартовом TOML
+  `registry`), `schemas`, `transforms`. При смене через CP учитывайте, что `registry` в
+  `push_schema.registry` должен быть профилем из локального `schema_registries` стартового TOML.
+- **Startup-only (требуют рестарта процесса; изменение отклоняется с `StartupOnlyChanged`,
+  активный снапшот сохраняется):** `listen_http`, `outbox_dir`, `max_outbox_bytes`, вся секция
+  `ingress.*` (включая `max_in_flight_requests`, `max_in_flight_body_bytes`, `durability`,
+  `retry_after_secs`, `relaxed_sync_interval_ms`), `clickhouse.transport` (а также env
+  `ROUSE_TRANSPORT`), `control.*`, `kafka_pull.*`, `p2p.*`, `otel.*`, глобальный `batching.*`,
+  `memory_store.*`, `schema_registries.*`, а также `routes.*.storage` существующего потока.
+  Секции `ingress`, `clickhouse`, `batching` и `schema_registries` через CP-бандл не передаются.
 
 При успешной проверке `rouse-agent --lint`, `rouse-edge --check-config` и
 `rouse-control --check-config` выводят `IS OK!` и завершаются с кодом `0`; при ошибке

@@ -344,6 +344,18 @@ impl fmt::Debug for HttpSchemaRegistry {
     }
 }
 
+/// Разбирает PEM корневого CA (`ca_pem`) в сертификат для HTTP-клиента Schema Registry.
+///
+/// Общая точка разбора для [`HttpSchemaRegistry::new`] и офлайн-валидации конфига:
+/// не создаёт клиент и не выполняет сетевых запросов.
+pub(crate) fn build_ca_cert(pem: &str) -> Result<reqwest::Certificate, String> {
+    use rustls_pki_types::pem::PemObject;
+    let der = rustls_pki_types::CertificateDer::from_pem_slice(pem.as_bytes())
+        .map_err(|err| format!("некорректный PEM сертификат schema_registry.ca_pem: {err}"))?;
+    reqwest::Certificate::from_der(der.as_ref())
+        .map_err(|err| format!("некорректный сертификат schema_registry.ca_pem: {err}"))
+}
+
 impl HttpSchemaRegistry {
     /// Создаёт клиент Schema Registry с проверкой конфигурации и опциональным CA.
     pub fn new(
@@ -359,13 +371,7 @@ impl HttpSchemaRegistry {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("rouse-agent/", env!("CARGO_PKG_VERSION")));
         if let Some(ca_pem) = &config.ca_pem {
-            use rustls_pki_types::pem::PemObject;
-            let der = rustls_pki_types::CertificateDer::from_pem_slice(ca_pem.as_bytes()).map_err(
-                |err| format!("некорректный PEM сертификат schema_registry.ca_pem: {err}"),
-            )?;
-            let cert = reqwest::Certificate::from_der(der.as_ref())
-                .map_err(|err| format!("некорректный сертификат schema_registry.ca_pem: {err}"))?;
-            builder = builder.add_root_certificate(cert);
+            builder = builder.add_root_certificate(build_ca_cert(ca_pem)?);
         }
         let client = builder
             .build()

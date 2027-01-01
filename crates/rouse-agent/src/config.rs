@@ -804,32 +804,85 @@ impl IngressConfig {
     /// и UDP, поэтому не может соседствовать с отдельными `listen_grpc`, `[ingress.udp]`
     /// или пересекаться по адресу и порту с обязательным `listen_http`.
     pub fn validate(&self, listen_http: SocketAddr) -> Result<(), ConfigError> {
-        let Some(unified) = self.listen_unified else {
-            return Ok(());
-        };
-        if self.listen_grpc.is_some() {
-            return Err(ConfigError::Parse(
-                "ingress.listen_unified нельзя сочетать с ingress.listen_grpc: выберите либо единый порт, либо отдельный gRPC-слушатель"
-                    .to_owned(),
-            ));
-        }
-        if self.udp.is_some() {
-            return Err(ConfigError::Parse(
-                "ingress.listen_unified нельзя сочетать с ingress.udp: UDP-сокет уже открывается на адресе listen_unified"
-                    .to_owned(),
-            ));
-        }
-        if unified.port() == listen_http.port()
-            && (unified.ip() == listen_http.ip()
-                || unified.ip().is_unspecified()
-                || listen_http.ip().is_unspecified())
-        {
-            return Err(ConfigError::Parse(format!(
-                "ingress.listen_unified ({unified}) конфликтует с listen_http ({listen_http}) по адресу и порту: выберите разные порты"
-            )));
+        if let Some((_, message)) = self.collect_issues(listen_http).into_iter().next() {
+            return Err(ConfigError::Parse(message));
         }
         Ok(())
     }
+
+    /// Собирает все независимые ошибки секции `ingress` без раннего выхода после первой.
+    ///
+    /// Каждый элемент — `(путь к полю, описание ошибки)`.
+    pub(crate) fn collect_issues(&self, listen_http: SocketAddr) -> Vec<(String, String)> {
+        let mut issues = Vec::new();
+        if let Some(unified) = self.listen_unified {
+            if self.listen_grpc.is_some() {
+                issues.push((
+                    "ingress.listen_grpc".to_owned(),
+                    "ingress.listen_unified нельзя сочетать с ingress.listen_grpc: выберите либо единый порт, либо отдельный gRPC-слушатель".to_owned(),
+                ));
+            }
+            if self.udp.is_some() {
+                issues.push((
+                    "ingress.udp".to_owned(),
+                    "ingress.listen_unified нельзя сочетать с ingress.udp: UDP-сокет уже открывается на адресе listen_unified".to_owned(),
+                ));
+            }
+            if tcp_addrs_overlap(unified, listen_http) {
+                issues.push((
+                    "ingress.listen_unified".to_owned(),
+                    format!(
+                        "ingress.listen_unified ({unified}) конфликтует с listen_http ({listen_http}) по адресу и порту: выберите разные порты"
+                    ),
+                ));
+            }
+        }
+        if let Some(grpc) = self.listen_grpc
+            && tcp_addrs_overlap(grpc, listen_http)
+        {
+            issues.push((
+                "ingress.listen_grpc".to_owned(),
+                format!(
+                    "ingress.listen_grpc ({grpc}) конфликтует с listen_http ({listen_http}) по TCP-порту и адресу: выберите разные порты"
+                ),
+            ));
+        }
+        if self.max_ingress_bytes == 0 {
+            issues.push((
+                "ingress.max_ingress_bytes".to_owned(),
+                "ingress.max_ingress_bytes должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_in_flight_requests == 0 {
+            issues.push((
+                "ingress.max_in_flight_requests".to_owned(),
+                "ingress.max_in_flight_requests должен быть > 0".to_owned(),
+            ));
+        }
+        if self.max_in_flight_body_bytes == 0 {
+            issues.push((
+                "ingress.max_in_flight_body_bytes".to_owned(),
+                "ingress.max_in_flight_body_bytes должен быть > 0".to_owned(),
+            ));
+        }
+        if let Some(udp) = &self.udp
+            && !(1..=65_507).contains(&udp.max_datagram_bytes)
+        {
+            issues.push((
+                "ingress.udp.max_datagram_bytes".to_owned(),
+                format!(
+                    "ingress.udp.max_datagram_bytes ({}) должен быть в диапазоне 1..=65507",
+                    udp.max_datagram_bytes
+                ),
+            ));
+        }
+        issues
+    }
+}
+
+/// Пересечение двух TCP-слушателей по порту с учётом wildcard-адресов (`0.0.0.0`, `::`).
+fn tcp_addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
 const fn default_max_in_flight_requests() -> usize {
@@ -1465,6 +1518,7 @@ struct StartupConfig {
     otel: Option<rouse_telemetry::OtelConfig>,
     batching: BatchingConfig,
     memory_store: MemoryStoreConfig,
+    clickhouse: ClickHouseSectionConfig,
     schema_registries: BTreeMap<String, KafkaSchemaRegistryConfigDto>,
     route_storage: BTreeMap<String, StorageBackend>,
 }
@@ -1482,6 +1536,7 @@ impl From<&AgentConfig> for StartupConfig {
             otel: config.otel.clone(),
             batching: config.batching.clone(),
             memory_store: config.memory_store.clone(),
+            clickhouse: config.clickhouse,
             schema_registries: config.schema_registries.clone(),
             route_storage: config
                 .routes
@@ -1534,6 +1589,26 @@ impl StartupConfig {
                 field: "ingress.relaxed_sync_interval_ms",
             });
         }
+        if self.ingress.max_in_flight_requests != next.ingress.max_in_flight_requests {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.max_in_flight_requests",
+            });
+        }
+        if self.ingress.max_in_flight_body_bytes != next.ingress.max_in_flight_body_bytes {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.max_in_flight_body_bytes",
+            });
+        }
+        if self.ingress.durability != next.ingress.durability {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.durability",
+            });
+        }
+        if self.ingress.retry_after_secs != next.ingress.retry_after_secs {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "ingress.retry_after_secs",
+            });
+        }
         if self.control != next.control {
             return Err(ConfigError::StartupOnlyChanged { field: "control" });
         }
@@ -1554,6 +1629,11 @@ impl StartupConfig {
         if self.memory_store != next.memory_store {
             return Err(ConfigError::StartupOnlyChanged {
                 field: "memory_store",
+            });
+        }
+        if self.clickhouse.transport != next.clickhouse.transport {
+            return Err(ConfigError::StartupOnlyChanged {
+                field: "clickhouse.transport",
             });
         }
         if self.schema_registries != next.schema_registries {
@@ -1634,6 +1714,12 @@ impl AgentConfig {
     /// Проверяет секции `batching`, `memory_store`, `schema_registries`, ссылки `push_schema`
     /// и поля `kafka_pull` до компиляции/применения конфигурации.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.generation == 0 {
+            return Err(ConfigError::Parse(
+                "generation должен быть >= 1 (поколение 0 не проходит fencing начального снапшота)"
+                    .to_owned(),
+            ));
+        }
         self.batching.validate()?;
         self.memory_store.validate()?;
         for (name, dto) in &self.schema_registries {
@@ -1693,6 +1779,13 @@ impl AgentConfig {
                         "routes.{stream}.push_schema.registry ссылается на неизвестный профиль {registry:?}"
                     )));
                 }
+                if let Some(mapping_id) = ps.mapping_schema_id
+                    && !self.schemas.contains_key(&SchemaId(mapping_id))
+                {
+                    return Err(ConfigError::Parse(format!(
+                        "routes.{stream}.push_schema.mapping_schema_id ссылается на отсутствующую в schemas схему {mapping_id}"
+                    )));
+                }
                 if !route.schema_validation {
                     // Без URL/endpoint: реестр профиля идентифицируется только именем маршрута.
                     tracing::warn!(
@@ -1736,6 +1829,308 @@ impl AgentConfig {
         snapshot.bundle_hash = snapshot.compute_bundle_hash()?;
         snapshot.verify_integrity()?;
         Ok(snapshot)
+    }
+}
+
+/// Одна ошибка конфигурации агента, найденная офлайн-валидацией или линтером.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigIssue {
+    /// Путь к полю или секции конфигурации (например `batching.drop_missing_tabel`).
+    pub path: String,
+    /// Понятное человеку описание ошибки.
+    pub message: String,
+}
+
+impl ConfigIssue {
+    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+fn issue_path_from_message(message: &str) -> String {
+    let body = message
+        .strip_prefix("ошибка разбора конфига: ")
+        .unwrap_or(message)
+        .trim();
+    let token = body
+        .split_whitespace()
+        .next()
+        .unwrap_or("config")
+        .trim_end_matches(':');
+    if token.is_empty() || token.len() > 120 {
+        "config".to_owned()
+    } else {
+        token.to_owned()
+    }
+}
+
+/// Общая с боевым стартом офлайн-проверка секций и параметров агента.
+///
+/// Собирает все независимые ошибки (не останавливаясь на первой), не открывает сокеты,
+/// файлы состояния и сетевые подключения. Пустой вектор означает отсутствие ошибок.
+pub fn validate_startup_sections(config: &AgentConfig) -> Vec<ConfigIssue> {
+    let mut issues = Vec::new();
+
+    if let Err(err) = config.validate() {
+        let msg = err.to_string();
+        let path = issue_path_from_message(&msg);
+        issues.push(ConfigIssue::new(path, msg));
+    }
+    for (path, msg) in config.ingress.collect_issues(config.listen_http) {
+        issues.push(ConfigIssue::new(path, msg));
+    }
+
+    if let Some(control) = &config.control {
+        if let Err(err) = control.validate() {
+            issues.push(ConfigIssue::new("control", err.to_string()));
+        }
+        if control.is_nats() {
+            #[cfg(not(feature = "control-nats"))]
+            issues.push(ConfigIssue::new(
+                "control.url",
+                ConfigError::ControlNatsFeatureDisabled.to_string(),
+            ));
+        } else {
+            #[cfg(not(feature = "control-http"))]
+            issues.push(ConfigIssue::new(
+                "control.url",
+                ConfigError::ControlFeatureDisabled.to_string(),
+            ));
+        }
+    }
+
+    #[cfg(not(feature = "kafka"))]
+    if !config.kafka_pull.is_empty() {
+        issues.push(ConfigIssue::new(
+            "kafka_pull",
+            ConfigError::KafkaFeatureDisabled.to_string(),
+        ));
+    }
+    #[cfg(all(feature = "kafka", not(all(feature = "arrow", feature = "schemas"))))]
+    if !config.kafka_pull.is_empty() {
+        issues.push(ConfigIssue::new(
+            "kafka_pull",
+            "секция kafka_pull требует фичи kafka, arrow и schemas",
+        ));
+    }
+
+    if let Some(p2p) = &config.p2p {
+        #[cfg(feature = "p2p")]
+        if let Err(err) = p2p.to_p2p_config() {
+            issues.push(ConfigIssue::new("p2p", err.to_string()));
+        }
+        #[cfg(not(feature = "p2p"))]
+        {
+            if let Err(err) = p2p.validate() {
+                issues.push(ConfigIssue::new("p2p", err.to_string()));
+            }
+            issues.push(ConfigIssue::new(
+                "p2p",
+                ConfigError::P2pFeatureDisabled.to_string(),
+            ));
+        }
+        for other in [
+            Some(config.listen_http),
+            config.ingress.listen_grpc,
+            config.ingress.listen_unified,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if tcp_addrs_overlap(p2p.listen, other) {
+                issues.push(ConfigIssue::new(
+                    "p2p.listen",
+                    format!(
+                        "p2p.listen ({}) конфликтует с TCP-слушателем ({other}) по порту и адресу",
+                        p2p.listen
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (idx, entry) in config.kafka_pull.iter().enumerate() {
+        let security_pem = match &entry.security {
+            KafkaSecurityConfigDto::Ssl { ca_pem }
+            | KafkaSecurityConfigDto::SaslSsl { ca_pem, .. } => ca_pem.as_deref(),
+            KafkaSecurityConfigDto::Plaintext | KafkaSecurityConfigDto::SaslPlaintext { .. } => {
+                None
+            }
+        };
+        if let Some(pem) = security_pem {
+            use rustls_pki_types::pem::PemObject;
+            let parsed: Result<Vec<rustls_pki_types::CertificateDer<'_>>, _> =
+                rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()).collect();
+            match parsed {
+                Ok(certs) if !certs.is_empty() => {}
+                _ => issues.push(ConfigIssue::new(
+                    format!("kafka_pull[{idx}].security.ca_pem"),
+                    "некорректный PEM CA в kafka_pull security.ca_pem: ожидается непустой блок CERTIFICATE".to_owned(),
+                )),
+            }
+        }
+        #[cfg(feature = "kafka")]
+        if entry.validate().is_ok()
+            && let Err(err) = crate::KafkaRdkafkaConfig::from_pull_entry(entry).validate()
+        {
+            issues.push(ConfigIssue::new(
+                format!("kafka_pull[{idx}]"),
+                err.to_string(),
+            ));
+        }
+    }
+
+    #[cfg(all(feature = "arrow", feature = "schemas"))]
+    {
+        for (name, dto) in &config.schema_registries {
+            if let Some(pem) = &dto.ca_pem
+                && let Err(msg) = crate::schema_registry::build_ca_cert(pem)
+            {
+                issues.push(ConfigIssue::new(
+                    format!("schema_registries.{name}.ca_pem"),
+                    msg,
+                ));
+            }
+        }
+        for (idx, entry) in config.kafka_pull.iter().enumerate() {
+            if let Some(pem) = entry
+                .schema_registry
+                .as_ref()
+                .and_then(|sr| sr.ca_pem.as_deref())
+                && let Err(msg) = crate::schema_registry::build_ca_cert(pem)
+            {
+                issues.push(ConfigIssue::new(
+                    format!("kafka_pull[{idx}].schema_registry.ca_pem"),
+                    msg,
+                ));
+            }
+        }
+    }
+
+    if let Err(err) = validate_otel_config(config.otel.as_ref()) {
+        issues.push(ConfigIssue::new("otel", err.to_string()));
+    }
+
+    issues
+}
+
+/// Успешный результат офлайн-линтинга конфигурации агента.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintReport {
+    /// Число маршрутов в скомпилированном из файла снапшоте.
+    pub routes: usize,
+    /// BLAKE3-хеш бандла, вычисленный компиляцией проверяемого файла (не из кэша).
+    pub bundle_hash: BundleHash,
+}
+
+/// Разбирает текст конфига тем же форматом, что и боевой загрузчик, собирая неизвестные ключи.
+pub(crate) fn parse_with_unknown_keys(
+    content: &str,
+    format: ConfigFormat,
+) -> (
+    Result<AgentConfig, String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut ignored = std::collections::BTreeSet::new();
+    let parsed: Result<AgentConfig, String> = match format {
+        ConfigFormat::Toml => match toml::Deserializer::parse(content) {
+            Ok(deserializer) => serde_ignored::deserialize(deserializer, |p| {
+                ignored.insert(p.to_string());
+            })
+            .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        },
+        ConfigFormat::Yaml => {
+            let deserializer = serde_yaml::Deserializer::from_str(content);
+            serde_ignored::deserialize(deserializer, |p| {
+                ignored.insert(p.to_string());
+            })
+            .map_err(|err| err.to_string())
+        }
+    };
+    (parsed, ignored)
+}
+
+/// Чистый офлайн-линтер конфигурации агента (`--lint` и `--check-config`).
+///
+/// Не создаёт каталогов и файлов, не читает и не пишет `state.json`/`blobs`, не открывает
+/// WAL и TCP/UDP-сокеты, не создаёт OTLP exporter и не выполняет сетевых запросов.
+/// Проверяет синтаксис и неизвестные ключи, `validate_startup_sections`, `compile()`
+/// и `AgentPreparer::prepare` (компиляция схем и VRL в памяти).
+pub async fn lint_agent_config(path: &Path) -> Result<LintReport, Vec<ConfigIssue>> {
+    use crate::control::RuntimePreparer as _;
+
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            return Err(vec![ConfigIssue::new(
+                path.display().to_string(),
+                format!("ошибка чтения файла конфигурации: {err}"),
+            )]);
+        }
+    };
+    let format = match ConfigFormat::from_path(path) {
+        Ok(format) => format,
+        Err(err) => return Err(vec![ConfigIssue::new("config", err.to_string())]),
+    };
+
+    let (parsed, ignored) = parse_with_unknown_keys(&content, format);
+
+    let mut issues: Vec<ConfigIssue> = ignored
+        .into_iter()
+        .map(|key| {
+            ConfigIssue::new(
+                key,
+                "неизвестный параметр (опечатка?) — будет проигнорирован, проверьте имя ключа",
+            )
+        })
+        .collect();
+
+    let config = match parsed {
+        Ok(config) => config,
+        Err(err) => {
+            issues.push(ConfigIssue::new(
+                "config",
+                format!("ошибка разбора конфига: {err}"),
+            ));
+            return Err(issues);
+        }
+    };
+
+    issues.extend(validate_startup_sections(&config));
+    let validate_err_msg = config.validate().err().map(|err| err.to_string());
+    match config.clone().compile(now_unix_ms()) {
+        Ok(snapshot) => {
+            let routes = snapshot.routes.streams.len();
+            let bundle_hash = snapshot.bundle_hash;
+            if let Err(err) = (crate::control::AgentPreparer).prepare(&snapshot).await {
+                let msg = err.to_string();
+                let path = if msg.contains("VRL") || msg.contains("трансформац") {
+                    "transforms"
+                } else {
+                    "schemas"
+                };
+                issues.push(ConfigIssue::new(path, msg));
+            }
+            if issues.is_empty() {
+                Ok(LintReport {
+                    routes,
+                    bundle_hash,
+                })
+            } else {
+                Err(issues)
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if validate_err_msg.as_deref() != Some(msg.as_str()) {
+                issues.push(ConfigIssue::new("routes", msg));
+            }
+            Err(issues)
+        }
     }
 }
 
@@ -2819,5 +3214,231 @@ otel:
         let toml_cfg: AgentConfig = toml::from_str(&toml).unwrap();
         let err = toml_cfg.validate().unwrap_err();
         assert!(err.to_string().contains("db.events@3"), "{err}");
+    }
+
+    #[test]
+    fn lint_unknown_keys_toml_and_yaml_with_alias_and_policy() {
+        for format in [ConfigFormat::Toml, ConfigFormat::Yaml] {
+            let example = format.default_example();
+            let (parsed, unknown) = parse_with_unknown_keys(example, format);
+            parsed.unwrap();
+            assert!(
+                unknown.is_empty(),
+                "{format:?}: ложные неизвестные ключи {unknown:?}"
+            );
+
+            // Негативный контроль самого теста: если сломать парсер, пример не пройдёт.
+            let (bad, unknown_bad) = parse_with_unknown_keys(
+                &example
+                    .replace("drop_missing_table", "drop_missing_tabel")
+                    .replace("transport = \"http\"", "transprot = \"http\"")
+                    .replace("transport: \"http\"", "transprot: \"http\""),
+                format,
+            );
+            bad.unwrap();
+            assert!(
+                unknown_bad.contains("batching.drop_missing_tabel"),
+                "{unknown_bad:?}"
+            );
+            assert!(
+                unknown_bad.contains("clickhouse.transprot"),
+                "{unknown_bad:?}"
+            );
+        }
+
+        let rich_toml = r#"
+generation = 1
+[ingress]
+listen_grpc = "127.0.0.1:13381"
+[ingress.udp]
+listen = "127.0.0.1:13382"
+[control]
+url = "http://127.0.0.1:13399"
+agent_id = "a1"
+cohort = "c"
+[batching]
+drop_missing_table = false
+[schema_registries.sr]
+url = "http://127.0.0.1:8081"
+[schema_registries.sr.basic_auth]
+username = "u"
+password = "p"
+[[transforms]]
+name = "t1"
+stream = "db.events"
+source = ". = ."
+[schemas.7]
+id = 7
+generation = 1
+subject = "db.events-value"
+version = 1
+format = "json_schema"
+definition = "{\"type\":\"object\"}"
+[[schemas.7.columns]]
+source_path = "id"
+ch_column = "id"
+ch_type = "UInt64"
+nullable = false
+[routes."db.events"]
+default_pool = "default"
+schema_validation = false
+push_schema = { registry = "sr", subject = "db.events-value", mapping_schema_id = 7 }
+policy = { type = "hash", key_columns = ["id"], bucket_count = 2, bucket_to_pool = {} }
+[routes."db.events".shards]
+0 = "default"
+[routes."db.events".pools.default]
+compression = "None"
+max_in_flight = 4
+[[routes."db.events".pools.default.replicas]]
+endpoint = "http://127.0.0.1:8123"
+weight = 1
+unknown_field = 1
+"#;
+        // Полный набор вложенных секций не должен давать ложных срабатываний неизвестных ключей,
+        // а `unknown_field` внутри маршрута обязан быть найден (и не терять остальной разбор).
+        let (parsed_rich, unknown_rich) = parse_with_unknown_keys(rich_toml, ConfigFormat::Toml);
+        assert!(parsed_rich.is_ok(), "{}", parsed_rich.unwrap_err());
+        assert_eq!(
+            unknown_rich.len(),
+            1,
+            "ожидался только unknown_field: {unknown_rich:?}"
+        );
+        assert!(
+            unknown_rich
+                .iter()
+                .next()
+                .is_some_and(|p| p.contains("unknown_field"))
+        );
+
+        let with_kafka_alias = format!(
+            "{}\n[[kafka]]\nstream = \"db.events\"\nschema_id = 1\nbootstrap_servers = \"127.0.0.1:9092\"\ngroup_id = \"g\"\ntopics = [\"t\"]\n[[kafka]]\nstream = \"db.other\"\nschema_id = 1\nbootstrap_servers = \"127.0.0.1:9092\"\ngroup_id = \"g\"\ntopics = [\"t\"]\n[clickhouse]\ntransport = \"grpc-http2\"\n",
+            valid_toml(1)
+        );
+        let (parsed_alias, unknown_alias) =
+            parse_with_unknown_keys(&with_kafka_alias, ConfigFormat::Toml);
+        assert!(parsed_alias.is_ok(), "{}", parsed_alias.unwrap_err());
+        assert!(
+            unknown_alias.is_empty(),
+            "алиасы не должны считаться неизвестными: {unknown_alias:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lint_agent_config_accepts_examples_and_validates_schemas() {
+        let dir = std::env::temp_dir().join(format!("rouse-lint-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in [
+            ("agent.toml", ConfigFormat::Toml.default_example()),
+            ("agent.yaml", ConfigFormat::Yaml.default_example()),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            let report = lint_agent_config(&path).await.unwrap_or_else(|issues| {
+                panic!("{name} должен проходить офлайн-линтер, ошибки: {issues:?}")
+            });
+            assert_eq!(report.routes, 1);
+        }
+
+        // Битый `ch_type` и битый PEM `ca_pem` и неизвестный ключ — собираются вместе за один прогон.
+        let multi_bad = format!(
+            "{}\n[clickhouse]\ntransprot = \"http\"\n[schema_registries.sr]\nurl = \"http://127.0.0.1:8081\"\nca_pem = \"not-a-pem\"\n",
+            valid_toml(1)
+        );
+        let path = dir.join("multi_bad.toml");
+        std::fs::write(&path, multi_bad).unwrap();
+        let issues = lint_agent_config(&path).await.unwrap_err();
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"clickhouse.transprot"), "{paths:?}");
+        #[cfg(all(feature = "arrow", feature = "schemas"))]
+        assert!(paths.contains(&"schema_registries.sr.ca_pem"), "{paths:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_unchanged_covers_ingress_fields_and_clickhouse_transport() {
+        let store = Arc::new(SnapshotStore::default());
+        let src = LocalConfigSource::new("agent.toml", Arc::clone(&store));
+        let base = format!(
+            "{}\n[ingress]\nmax_in_flight_requests = 256\nmax_in_flight_body_bytes = 1024\ndurability = \"GroupSync\"\nretry_after_secs = 1\n[clickhouse]\ntransport = \"http\"\n",
+            valid_toml(1)
+        );
+        let good = src.apply_text(&base, ConfigFormat::Toml).unwrap();
+
+        for (from, to, expected_field) in [
+            (
+                "max_in_flight_requests = 256",
+                "max_in_flight_requests = 512",
+                "ingress.max_in_flight_requests",
+            ),
+            (
+                "max_in_flight_body_bytes = 1024",
+                "max_in_flight_body_bytes = 2048",
+                "ingress.max_in_flight_body_bytes",
+            ),
+            (
+                "durability = \"GroupSync\"",
+                "durability = \"Relaxed\"",
+                "ingress.durability",
+            ),
+            (
+                "retry_after_secs = 1",
+                "retry_after_secs = 2",
+                "ingress.retry_after_secs",
+            ),
+            (
+                "transport = \"http\"",
+                "transport = \"grpc\"",
+                "clickhouse.transport",
+            ),
+        ] {
+            let next = base
+                .replace("generation = 1", "generation = 2")
+                .replace(from, to);
+            assert!(
+                matches!(
+                    src.apply_text(&next, ConfigFormat::Toml),
+                    Err(ConfigError::StartupOnlyChanged { field }) if field == expected_field
+                ),
+                "ожидался StartupOnlyChanged {{ field: {expected_field} }} для {from} -> {to}"
+            );
+            assert_eq!(store.load().bundle_hash, good.bundle_hash);
+        }
+
+        let legal_route_change = base
+            .replace("generation = 1", "generation = 2")
+            .replace("weight = 10", "weight = 20");
+        let activated = src
+            .apply_text(&legal_route_change, ConfigFormat::Toml)
+            .unwrap();
+        assert_eq!(activated.generation, Generation(2));
+    }
+
+    #[test]
+    fn startup_sections_catch_limits_ports_generation_and_mapping() {
+        let cfg: AgentConfig = toml::from_str(&valid_toml(0)).unwrap();
+        let issues = validate_startup_sections(&cfg);
+        assert!(issues.iter().any(|i| i.message.contains("generation")));
+
+        let cfg: AgentConfig = toml::from_str(&format!(
+            "{}\n[ingress]\nmax_ingress_bytes = 0\nlisten_grpc = \"127.0.0.1:13380\"\n",
+            valid_toml(1)
+        ))
+        .unwrap();
+        let issues = validate_startup_sections(&cfg);
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"ingress.max_ingress_bytes"), "{paths:?}");
+        assert!(paths.contains(&"ingress.listen_grpc"), "{paths:?}");
+        // Порт 0 допустим для bind в тестах, но не в lint — не проверяем порт 0 как ошибку.
+
+        let mapping_bad = valid_toml(1).replace(
+            "default_pool = \"default\"",
+            "default_pool = \"default\"\npush_schema = { mapping_schema_id = 99, subject = \"s\", raw_source_path = \"id\" }",
+        );
+        let cfg: AgentConfig = toml::from_str(&mapping_bad).unwrap();
+        let issues = validate_startup_sections(&cfg);
+        assert!(
+            issues.iter().any(|i| i.path.contains("mapping_schema_id")),
+            "{issues:?}"
+        );
     }
 }

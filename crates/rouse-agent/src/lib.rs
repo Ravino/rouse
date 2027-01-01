@@ -64,12 +64,13 @@ pub mod router;
 pub use ch_http::{ClickHouseHttpConfig, ClickHouseHttpEgress, ClickHouseSummary};
 pub use config::{
     AgentConfig, BatchingConfig, BundleFetcher, ClickHouseSectionConfig, ConfigError, ConfigFormat,
-    ConfigSource, ConfigWatch, ControlConfig, EdgeTransportPreference, IngressConfig,
+    ConfigIssue, ConfigSource, ConfigWatch, ControlConfig, EdgeTransportPreference, IngressConfig,
     KafkaAutoOffsetResetConfig, KafkaBatchLimitsConfig, KafkaLagLimitsConfig, KafkaPullEntryConfig,
     KafkaPullFormatConfig, KafkaSaslMechanismConfig, KafkaSchemaRegistryBasicAuthDto,
     KafkaSchemaRegistryConfigDto, KafkaSchemaWireFormatConfig, KafkaSecurityConfigDto,
-    KafkaSubjectNameStrategyConfig, LocalConfigSource, MemoryStoreConfig, P2pSectionConfig,
-    StaticConfigSource, UdpIngressConfig, validate_otel_config, verify_bundle_bytes,
+    KafkaSubjectNameStrategyConfig, LintReport, LocalConfigSource, MemoryStoreConfig,
+    P2pSectionConfig, StaticConfigSource, UdpIngressConfig, lint_agent_config,
+    validate_otel_config, validate_startup_sections, verify_bundle_bytes,
 };
 #[cfg(feature = "clickhouse")]
 pub use delivery::{DeliveryConfig, DeliveryLoop, DeliveryStats, run_memory_dlq_drainer};

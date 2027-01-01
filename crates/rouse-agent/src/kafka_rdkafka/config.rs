@@ -213,6 +213,72 @@ impl KafkaRdkafkaConfig {
         }
     }
 
+    /// Собирает конфигурацию consumer'а из записи `[[kafka_pull]]` файла агента.
+    ///
+    /// Общая точка сборки для боевого запуска `RdkafkaKafkaSource` и офлайн-проверки
+    /// `validate()` без создания consumer'а и обращений к брокеру.
+    pub fn from_pull_entry(entry: &crate::config::KafkaPullEntryConfig) -> Self {
+        use crate::config::{
+            KafkaAutoOffsetResetConfig, KafkaSaslMechanismConfig, KafkaSecurityConfigDto,
+        };
+
+        let mut cfg = Self::new(
+            entry.bootstrap_servers.clone(),
+            entry.group_id.clone(),
+            entry.topics.clone(),
+        );
+        cfg.client_id = entry.client_id.clone();
+        cfg.auto_offset_reset = match entry.auto_offset_reset {
+            KafkaAutoOffsetResetConfig::Earliest => KafkaAutoOffsetReset::Earliest,
+            KafkaAutoOffsetResetConfig::Latest => KafkaAutoOffsetReset::Latest,
+            KafkaAutoOffsetResetConfig::None => KafkaAutoOffsetReset::None,
+        };
+        cfg.session_timeout = Duration::from_millis(entry.session_timeout_ms);
+        cfg.max_poll_interval = Duration::from_millis(entry.max_poll_interval_ms);
+        cfg.revocation_timeout = Duration::from_millis(entry.revocation_timeout_ms);
+        cfg.commit_timeout = Duration::from_millis(entry.commit_timeout_ms);
+        cfg.lag_limits.max_in_flight_records = entry.lag_limits.max_in_flight_records;
+        cfg.lag_limits.max_in_flight_bytes = entry.lag_limits.max_in_flight_bytes;
+        cfg.lag_limits.high_watermark_pct = entry.lag_limits.high_watermark_pct;
+        cfg.lag_limits.low_watermark_pct = entry.lag_limits.low_watermark_pct;
+        cfg.lag_limits.channel_capacity = entry.lag_limits.channel_capacity;
+        cfg.batch_limits.max_records = entry.batch_limits.max_records;
+        cfg.batch_limits.max_bytes = entry.batch_limits.max_bytes;
+        cfg.batch_limits.max_wait = Duration::from_millis(entry.batch_limits.max_wait_ms);
+        let to_mechanism = |m: KafkaSaslMechanismConfig| match m {
+            KafkaSaslMechanismConfig::Plain => KafkaSaslMechanism::Plain,
+            KafkaSaslMechanismConfig::ScramSha256 => KafkaSaslMechanism::ScramSha256,
+            KafkaSaslMechanismConfig::ScramSha512 => KafkaSaslMechanism::ScramSha512,
+        };
+        cfg.security = match &entry.security {
+            KafkaSecurityConfigDto::Plaintext => KafkaSecurityConfig::Plaintext,
+            KafkaSecurityConfigDto::SaslPlaintext {
+                mechanism,
+                username,
+                password,
+            } => KafkaSecurityConfig::SaslPlaintext {
+                mechanism: to_mechanism(*mechanism),
+                username: username.clone(),
+                password: password.clone(),
+            },
+            KafkaSecurityConfigDto::SaslSsl {
+                mechanism,
+                username,
+                password,
+                ca_pem,
+            } => KafkaSecurityConfig::SaslSsl {
+                mechanism: to_mechanism(*mechanism),
+                username: username.clone(),
+                password: password.clone(),
+                ca_pem: ca_pem.clone(),
+            },
+            KafkaSecurityConfigDto::Ssl { ca_pem } => KafkaSecurityConfig::Ssl {
+                ca_pem: ca_pem.clone(),
+            },
+        };
+        cfg
+    }
+
     pub(crate) fn validate(&self) -> Result<(), KafkaSourceError> {
         if self.bootstrap_servers.trim().is_empty() {
             return Err(KafkaSourceError::Broker(
