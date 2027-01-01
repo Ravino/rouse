@@ -27,7 +27,7 @@ use rouse_agent::control::ManifestSource;
 use rouse_agent::control::ManifestWatch;
 use rouse_agent::control::{
     AgentPreparer, ConfigManager, ConfigManagerHandle, ConfigManagerOptions, DiskBundleCache,
-    LocalRouteContext, RecoveryMode,
+    RecoveryMode,
 };
 #[cfg(feature = "clickhouse")]
 use rouse_agent::delivery::{DeliveryConfig, DeliveryLoop};
@@ -330,10 +330,7 @@ async fn run_data_plane(plan: &StartupPlan, local_source: &LocalConfigSource) ->
             ..ConfigManagerOptions::default()
         },
     )
-    .with_local_route_context(LocalRouteContext {
-        schema_registries: config.schema_registries.keys().cloned().collect(),
-        max_buffered_bytes: config.batching.max_buffered_bytes,
-    });
+    .with_local_route_context(rouse_agent::local_route_context_from_config(config));
 
     // При карантине/fallback на старте аварийно допускаем known-good кэш маршрутов (без фатальных ошибок кэша).
     // Валидный файл в `static`/`auto` без `[control]` кэшем не перекрывается; в `auto` с `[control]` — CP continuity.
@@ -363,20 +360,23 @@ async fn run_data_plane(plan: &StartupPlan, local_source: &LocalConfigSource) ->
         );
     }
 
-    let sidecar_paths = rouse_agent::control::BootstrapPaths {
-        outbox_dir: config.outbox_dir.clone(),
-        state_dir: state_dir.clone(),
-        listen_http: config.listen_http,
-    };
-    let sidecar_cfg_path = plan.config_path.clone();
-    let sidecar_write = tokio::task::spawn_blocking(move || {
-        rouse_agent::control::save_bootstrap_paths(&sidecar_cfg_path, &sidecar_paths)
-    })
-    .await;
-    match sidecar_write {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!(error = %err, "не удалось записать bootstrap sidecar при старте"),
-        Err(err) => warn!(error = %err, "задача записи bootstrap sidecar при старте прервана"),
+    if !plan.quarantine_active {
+        // На старте в карантине sidecar не создаём и не затираем: его пути использованы для старта.
+        let sidecar_paths = rouse_agent::control::BootstrapPaths {
+            outbox_dir: config.outbox_dir.clone(),
+            state_dir: state_dir.clone(),
+            listen_http: config.listen_http,
+        };
+        let sidecar_cfg_path = plan.config_path.clone();
+        let sidecar_write = tokio::task::spawn_blocking(move || {
+            rouse_agent::control::save_bootstrap_paths(&sidecar_cfg_path, &sidecar_paths)
+        })
+        .await;
+        match sidecar_write {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(error = %err, "не удалось записать bootstrap sidecar при старте"),
+            Err(err) => warn!(error = %err, "задача записи bootstrap sidecar при старте прервана"),
+        }
     }
 
     let cancel = CancellationToken::new();

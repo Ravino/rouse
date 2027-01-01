@@ -198,6 +198,10 @@ async fn quarantine_fallback_then_atomic_valid_toml_recovers_with_http_202() {
         1,
         "ровно один .rejected-* файл"
     );
+    assert!(
+        !rouse_agent::control::bootstrap_sidecar_path(&cfg_path).exists(),
+        "на старте в карантине без sidecar файл .bootstrap.json НЕ должен создаваться"
+    );
 
     // При пустых живых маршрутах LiveRoute admission отдаёт 400 до записи в WAL.
     let status_fallback = post_batch(&client, port, "db.ok").await;
@@ -254,6 +258,10 @@ async fn quarantine_fallback_then_atomic_valid_toml_recovers_with_http_202() {
         1,
         "после восстановления новых .rejected-* файлов не должно появиться"
     );
+    let sidecar_after = rouse_agent::control::load_bootstrap_paths(&cfg_path)
+        .expect("после успешного восстановления из валидного файла sidecar записан");
+    assert_eq!(sidecar_after.outbox_dir, outbox_dir);
+    assert_eq!(sidecar_after.listen_http.port(), port);
 
     child.stop();
 }
@@ -325,6 +333,12 @@ async fn broken_syntax_startup_uses_bootstrap_sidecar_paths() {
     let sidecar_state = dir.path().join("custom-sidecar-state");
     let cfg_path = dir.path().join("agent.toml");
 
+    let expected_sidecar_bytes = serde_json::to_vec_pretty(&BootstrapPaths {
+        outbox_dir: sidecar_outbox.clone(),
+        state_dir: sidecar_state.clone(),
+        listen_http: format!("127.0.0.1:{sidecar_port}").parse().unwrap(),
+    })
+    .unwrap();
     save_bootstrap_paths(
         &cfg_path,
         &BootstrapPaths {
@@ -377,6 +391,104 @@ async fn broken_syntax_startup_uses_bootstrap_sidecar_paths() {
         sidecar_state.join("state.json").exists(),
         "state_dir/state.json должен быть в каталоге из sidecar"
     );
+    assert_eq!(
+        fs::read(rouse_agent::control::bootstrap_sidecar_path(&cfg_path)).unwrap(),
+        expected_sidecar_bytes,
+        "при старте в карантине байты существующего sidecar должны остаться неизменными"
+    );
 
     child.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broken_startup_recovers_known_good_cache_routes_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let outbox_dir = dir.path().join("wal-known-good");
+    let cfg_path = dir.path().join("agent.toml");
+    let good_a = valid_route_toml(port, &outbox_dir, 1, "db.cached_a");
+
+    // Процесс 1: валидный конфиг A — пишем бандл в кэш и маршрут работает.
+    fs::write(&cfg_path, &good_a).unwrap();
+    let client = reqwest::Client::new();
+    let mut child1 = ChildGuard::spawn(&cfg_path, dir.path());
+    let mut up1 = false;
+    for _ in 0..80 {
+        assert!(
+            child1.is_running(),
+            "процесс 1 завершился: {}",
+            child1.stderr()
+        );
+        if fetch_metrics(&client, port).await.is_some() {
+            up1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up1, "процесс 1 не поднял HTTP: {}", child1.stderr());
+    assert_eq!(
+        post_batch(&client, port, "db.cached_a").await,
+        StatusCode::ACCEPTED
+    );
+
+    let state_json = outbox_dir.join("control-cache").join("state.json");
+    let blobs_dir = outbox_dir.join("control-cache").join("blobs");
+    assert!(state_json.exists(), "state.json кэша записан на диске");
+    assert!(
+        fs::read_dir(&blobs_dir).unwrap().next().is_some(),
+        "blobs/ содержит сохранённый бандл"
+    );
+    assert!(
+        rouse_agent::control::bootstrap_sidecar_path(&cfg_path).exists(),
+        "на валидном старте sidecar создан"
+    );
+    child1.stop();
+
+    // Оператор сломал конфиг по тому же пути (пути те же, плюс фатальный max_rows = 0).
+    let broken = format!("{good_a}\n[batching]\nmax_rows = 0\n");
+    fs::write(&cfg_path, &broken).unwrap();
+
+    // Процесс 2: старт на битом -c должен поднять маршруты из known-good кэша с gauge = 1.
+    let mut child2 = ChildGuard::spawn(&cfg_path, dir.path());
+    let mut quarantined_up = false;
+    for _ in 0..90 {
+        assert!(
+            child2.is_running(),
+            "процесс 2 завершился: {}",
+            child2.all_logs()
+        );
+        if let Some(body) = fetch_metrics(&client, port).await
+            && metric_present(&body, "rouse_config_quarantine_active 1")
+        {
+            quarantined_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        quarantined_up,
+        "gauge карантина не стал 1: {}",
+        child2.all_logs()
+    );
+    assert!(child2.is_running());
+
+    // Контраст: маршрут из known-good кэша принимается (202), чужой маршрут отвергается (400).
+    assert_eq!(
+        post_batch(&client, port, "db.cached_a").await,
+        StatusCode::ACCEPTED,
+        "маршрут db.cached_a из known-good кэша должен давать 202, а не 400 пустого fallback"
+    );
+    assert_eq!(
+        post_batch(&client, port, "db.unknown_stream").await,
+        StatusCode::BAD_REQUEST,
+        "поток вне маршрутов кэша обязан получать 400 (маршруты не разрешены оптом)"
+    );
+    assert!(!cfg_path.exists(), "битый файл переименован при рестарте");
+    assert_eq!(
+        rejected_files(&cfg_path).len(),
+        1,
+        "один .rejected-* файл битого конфига"
+    );
+
+    child2.stop();
 }

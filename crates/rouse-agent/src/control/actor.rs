@@ -288,6 +288,7 @@ enum Command {
     },
     ApplyLocal {
         snapshot: RuntimeSnapshot,
+        context: Option<LocalRouteContext>,
         reply: oneshot::Sender<Result<Arc<RuntimeSnapshot>, ConfigError>>,
     },
     Rollback {
@@ -336,9 +337,31 @@ impl ConfigManagerHandle {
         &self,
         snapshot: RuntimeSnapshot,
     ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
+        self.apply_local_inner(snapshot, None).await
+    }
+
+    /// Применяет локальный снапшот, проверяя preflight контекстом самого кандидата
+    /// (`LocalRouteContext` из того же TOML) и обновляя сохранённый контекст только при успехе.
+    pub async fn apply_local_with_context(
+        &self,
+        snapshot: RuntimeSnapshot,
+        context: LocalRouteContext,
+    ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
+        self.apply_local_inner(snapshot, Some(context)).await
+    }
+
+    async fn apply_local_inner(
+        &self,
+        snapshot: RuntimeSnapshot,
+        context: Option<LocalRouteContext>,
+    ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(Command::ApplyLocal { snapshot, reply })
+            .send(Command::ApplyLocal {
+                snapshot,
+                context,
+                reply,
+            })
             .await
             .map_err(|_| ConfigError::Stopped)?;
         rx.await.map_err(|_| ConfigError::Stopped)?
@@ -488,6 +511,14 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
 
     /// Проверяет новый снапшот на внутренние ссылки и соответствие локальному контексту агента.
     fn preflight_candidate(&self, next: &RuntimeSnapshot) -> Result<(), ConfigError> {
+        self.preflight_candidate_with(next, self.local_route_context.as_ref())
+    }
+
+    fn preflight_candidate_with(
+        &self,
+        next: &RuntimeSnapshot,
+        ctx: Option<&LocalRouteContext>,
+    ) -> Result<(), ConfigError> {
         for (stream, route) in &next.routes.streams {
             if let Some(ps) = &route.push_schema {
                 if let Some(mapping_id) = ps.mapping_schema_id
@@ -500,7 +531,7 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
                         "routes.{stream}.push_schema.mapping_schema_id ссылается на отсутствующую в schemas схему {mapping_id}"
                     )));
                 }
-                if let Some(ctx) = &self.local_route_context
+                if let Some(ctx) = ctx
                     && let Some(registry) = &ps.registry
                     && !ctx.schema_registries.contains(registry)
                 {
@@ -509,7 +540,7 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
                     )));
                 }
             }
-            if let Some(ctx) = &self.local_route_context
+            if let Some(ctx) = ctx
                 && let Some(ov) = &route.batching
                 && let Some(max_bytes) = ov.max_bytes
                 && max_bytes > ctx.max_buffered_bytes
@@ -769,8 +800,14 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
                                 let result = self.apply_remote(desired).await;
                                 let _ = reply.send(result);
                             }
-                            Command::ApplyLocal { snapshot, reply } => {
-                                let result = self.apply_local_snapshot(snapshot).await;
+                            Command::ApplyLocal {
+                                snapshot,
+                                context,
+                                reply,
+                            } => {
+                                let result = self
+                                    .apply_local_snapshot_with_context(snapshot, context)
+                                    .await;
                                 let _ = reply.send(result);
                             }
                             Command::Rollback { target, reply } => {
@@ -1054,12 +1091,25 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
 
     async fn apply_local_snapshot(
         &mut self,
+        snapshot: RuntimeSnapshot,
+    ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
+        self.apply_local_snapshot_with_context(snapshot, None).await
+    }
+
+    async fn apply_local_snapshot_with_context(
+        &mut self,
         mut snapshot: RuntimeSnapshot,
+        context: Option<LocalRouteContext>,
     ) -> Result<Arc<RuntimeSnapshot>, ConfigError> {
         let active = self.store.load_full();
         snapshot.bundle_hash = snapshot.compute_bundle_hash()?;
         snapshot.verify_integrity()?;
-        if let Err(err) = self.preflight_candidate(&snapshot) {
+        // Для локального кандидата preflight проверяется его собственным контекстом;
+        // сохранённое поле обновится ниже только после успешного CAS в store.
+        if let Err(err) = self.preflight_candidate_with(
+            &snapshot,
+            context.as_ref().or(self.local_route_context.as_ref()),
+        ) {
             self.telemetry.inc_config_activation_error();
             return Err(err);
         }
@@ -1106,6 +1156,9 @@ impl<P: RuntimePreparer + 'static> ConfigManager<P> {
             }
         };
         self.active_prepared = Some(prepared);
+        if let Some(ctx) = context {
+            self.local_route_context = Some(ctx);
+        }
         state.previous_known_good =
             (active.bundle_hash != BundleHash::ZERO).then(|| CachedBundle::from_snapshot(&active));
         state.active = Some(CachedBundle::from_snapshot(&activated));
@@ -2311,5 +2364,101 @@ mod tests {
             .unwrap();
         manager2.apply_bootstrap(fallback_snap).await.unwrap();
         assert!(cache.load_state().is_ok());
+    }
+
+    #[tokio::test]
+    async fn apply_local_with_context_preflights_candidate_and_updates_only_on_success() {
+        use rouse_core::{PushSchemaRouteConfig, RouteBatchingOverride};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskBundleCache::open(dir.path()).unwrap();
+        let store = Arc::new(SnapshotStore::default());
+        // Имитация контекста, оставшегося от fallback_default (профилей SR нет, маленький лимит).
+        let fallback_ctx = LocalRouteContext {
+            schema_registries: std::collections::BTreeSet::new(),
+            max_buffered_bytes: 4_096,
+        };
+        let mut manager = manager_for_cache(&cache, &store, Telemetry::new())
+            .with_local_route_context(fallback_ctx);
+        manager
+            .apply_bootstrap(local_ctx_snapshot(1))
+            .await
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let (handle, task) = manager.spawn(cancel.child_token());
+
+        let make_candidate = |generation: u64, registry: &str| {
+            let mut snap = local_ctx_snapshot(generation);
+            let route = snap.routes.streams.get_mut("db.t").unwrap();
+            route.push_schema = Some(PushSchemaRouteConfig {
+                registry: Some(registry.to_owned()),
+                ..PushSchemaRouteConfig::default()
+            });
+            route.batching = Some(RouteBatchingOverride {
+                max_bytes: Some(8_192),
+                ..RouteBatchingOverride::default()
+            });
+            snap.bundle_hash = snap.compute_bundle_hash().unwrap();
+            snap
+        };
+
+        // Прежний apply_local со старым контекстом действительно отклоняет маршрут с sr_ok.
+        let cand2 = make_candidate(2, "sr_ok");
+        assert!(
+            handle.apply_local(cand2.clone()).await.is_err(),
+            "без обновления контекста старый fallback preflight обязан отклонить sr_ok"
+        );
+
+        // Новый apply_local_with_context проверяет preflight контекстом кандидата и применяет.
+        let ctx_ok = LocalRouteContext {
+            schema_registries: ["sr_ok".to_owned()].into_iter().collect(),
+            max_buffered_bytes: 16_384,
+        };
+        let active2 = handle
+            .apply_local_with_context(cand2, ctx_ok)
+            .await
+            .expect("кандидат с sr_ok и max_bytes 8192 проходит против своего контекста");
+        assert_eq!(active2.generation, Generation(2));
+
+        // Сохранённый local_route_context обновился при Ok: прежний apply_local (без context)
+        // теперь тоже принимает маршрут с sr_ok и max_bytes 8192 (gen=3).
+        let active3 = handle
+            .apply_local(make_candidate(3, "sr_ok"))
+            .await
+            .expect("сохранённый контекст должен был обновиться после успешного локального apply");
+        assert_eq!(active3.generation, Generation(3));
+
+        // Отказ кандидата (registry absent_profile нет в контексте кандидата sr_other, max_bytes 8192 > 1024):
+        // ни снапшот, ни сохранённый local_route_context не меняются.
+        let cand4_bad = make_candidate(4, "absent_profile");
+        let bad_ctx = LocalRouteContext {
+            schema_registries: ["sr_other".to_owned()].into_iter().collect(),
+            max_buffered_bytes: 1_024,
+        };
+        assert!(
+            handle
+                .apply_local_with_context(cand4_bad, bad_ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.load().generation, Generation(3));
+        assert!(
+            store.load().routes.streams["db.t"]
+                .push_schema
+                .as_ref()
+                .and_then(|p| p.registry.as_deref())
+                == Some("sr_ok")
+        );
+
+        // Прежний сохранённый контекст не перезаписан неудачным кандидатом (gen=5 с sr_ok проходит).
+        let active5 = handle
+            .apply_local(make_candidate(5, "sr_ok"))
+            .await
+            .unwrap();
+        assert_eq!(active5.generation, Generation(5));
+
+        cancel.cancel();
+        let _ = task.await;
     }
 }

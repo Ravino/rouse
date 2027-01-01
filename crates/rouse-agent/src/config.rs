@@ -2459,6 +2459,14 @@ pub async fn quarantine_config_file(path: &Path) -> std::io::Result<PathBuf> {
     .map_err(|err| std::io::Error::other(format!("задача карантина прервана: {err}")))?
 }
 
+/// Единая функция построения `LocalRouteContext` из `AgentConfig` для старта и локального reload.
+pub fn local_route_context_from_config(config: &AgentConfig) -> crate::control::LocalRouteContext {
+    crate::control::LocalRouteContext {
+        schema_registries: config.schema_registries.keys().cloned().collect(),
+        max_buffered_bytes: config.batching.max_buffered_bytes,
+    }
+}
+
 /// Пути sidecar/кэша из валидного конфига по тому же правилу, что и боевой старт.
 pub fn bootstrap_paths_for_config(config: &AgentConfig) -> crate::control::BootstrapPaths {
     crate::control::BootstrapPaths {
@@ -2590,11 +2598,28 @@ pub(crate) fn rebase_local_for_recovery(
     Ok(snapshot.rebased(Generation(target), now_unix_ms())?)
 }
 
+const FAILED_RETRY_BASE_MS: u64 = 5_000;
+const FAILED_RETRY_MAX_MS: u64 = 30_000;
+
+fn retry_backoff_ms(attempts: u32) -> u64 {
+    let exp = attempts.saturating_sub(1).min(3);
+    FAILED_RETRY_BASE_MS
+        .saturating_mul(1u64 << exp)
+        .min(FAILED_RETRY_MAX_MS)
+}
+
+#[derive(Debug)]
+struct FailedApply {
+    raw_hash: BundleHash,
+    attempts: u32,
+    last_failed_at_ms: u64,
+}
+
 #[derive(Debug)]
 struct WatchMachine {
     running_startup: Option<StartupConfig>,
     last_applied_raw_hash: Option<BundleHash>,
-    last_failed_raw_hash: Option<BundleHash>,
+    failed_apply: Option<FailedApply>,
     pending_bad_hash: Option<BundleHash>,
     quarantined_hashes: std::collections::VecDeque<BundleHash>,
     warned_startup_hashes: std::collections::VecDeque<BundleHash>,
@@ -2615,7 +2640,7 @@ impl WatchMachine {
         Self {
             running_startup,
             last_applied_raw_hash,
-            last_failed_raw_hash: None,
+            failed_apply: None,
             pending_bad_hash: None,
             quarantined_hashes,
             warned_startup_hashes: std::collections::VecDeque::new(),
@@ -2627,15 +2652,16 @@ impl WatchMachine {
         &mut self,
         input: WatchStepInput,
         active_generation: u64,
+        now_ms: u64,
     ) -> WatchStepAction {
         match input {
             WatchStepInput::Missing | WatchStepInput::Unreadable => {
                 self.pending_bad_hash = None;
-                self.last_failed_raw_hash = None;
+                self.failed_apply = None;
                 WatchStepAction::None
             }
             WatchStepInput::Broken { raw_hash, reason } => {
-                self.last_failed_raw_hash = None;
+                self.failed_apply = None;
                 if self.quarantined_hashes.contains(&raw_hash) {
                     self.pending_bad_hash = None;
                     self.quarantine_active = true;
@@ -2661,13 +2687,18 @@ impl WatchMachine {
                 if !self.quarantine_active && self.last_applied_raw_hash == Some(raw_hash) {
                     return WatchStepAction::None;
                 }
-                if self.last_failed_raw_hash == Some(raw_hash) {
+                // Временная ошибка применения не блокирует файл навсегда: повторная попытка
+                // того же хеша допускается только после backoff-интервала.
+                if let Some(f) = &self.failed_apply
+                    && f.raw_hash == raw_hash
+                    && now_ms.saturating_sub(f.last_failed_at_ms) < retry_backoff_ms(f.attempts)
+                {
                     return WatchStepAction::None;
                 }
-                // Во время карантина первый валидный файл принимаем без сравнения с дефолтами
-                // fallback; после применения он становится новой точкой `running_startup`.
-                if !self.quarantine_active
-                    && let Some(rs) = &self.running_startup
+                // check_unchanged пропускается только при отсутствии running_startup
+                // (первичный старт в карантине/fallback); далее сравниваем всегда, чтобы
+                // не применять маршруты с чужим startup-only портом/путями и не писать неверный sidecar.
+                if let Some(rs) = &self.running_startup
                     && let Err(err) = rs.check_unchanged(&startup)
                 {
                     let field = match err {
@@ -2692,23 +2723,43 @@ impl WatchMachine {
                     } else {
                         snapshot
                     };
+                let route_context = local_route_context_from_config(&config);
                 WatchStepAction::Apply {
                     raw_hash,
                     snapshot: Box::new(snapshot),
                     startup: Box::new(startup),
+                    route_context,
                 }
             }
         }
     }
 
-    fn complete_apply(&mut self, raw_hash: BundleHash, startup: StartupConfig, ok: bool) {
+    fn complete_apply(
+        &mut self,
+        raw_hash: BundleHash,
+        startup: StartupConfig,
+        ok: bool,
+        now_ms: u64,
+    ) {
         if ok {
             self.running_startup = Some(startup);
             self.last_applied_raw_hash = Some(raw_hash);
-            self.last_failed_raw_hash = None;
+            self.failed_apply = None;
             self.quarantine_active = false;
         } else {
-            self.last_failed_raw_hash = Some(raw_hash);
+            match &mut self.failed_apply {
+                Some(f) if f.raw_hash == raw_hash => {
+                    f.attempts = f.attempts.saturating_add(1);
+                    f.last_failed_at_ms = now_ms;
+                }
+                _ => {
+                    self.failed_apply = Some(FailedApply {
+                        raw_hash,
+                        attempts: 1,
+                        last_failed_at_ms: now_ms,
+                    });
+                }
+            }
         }
     }
 }
@@ -2740,6 +2791,7 @@ enum WatchStepAction {
         raw_hash: BundleHash,
         snapshot: Box<RuntimeSnapshot>,
         startup: Box<StartupConfig>,
+        route_context: crate::control::LocalRouteContext,
     },
 }
 
@@ -2834,8 +2886,9 @@ impl LocalConfigSource {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
+                        let now_ms = now_unix_ms();
                         let input = read_local_watch_input(&path, format).await;
-                        match machine.decide_watch_step(input, stream_gen) {
+                        match machine.decide_watch_step(input, stream_gen, now_ms) {
                             WatchStepAction::None => {}
                             WatchStepAction::StartupOnlyRejected { warn_once, field } => {
                                 if warn_once {
@@ -2848,13 +2901,13 @@ impl LocalConfigSource {
                                     Err(err) => tracing::warn!(path = %path.display(), error = %err, "не удалось переименовать битый конфиг в карантин"),
                                 }
                             }
-                            WatchStepAction::Apply { raw_hash, snapshot, startup } => {
+                            WatchStepAction::Apply { raw_hash, snapshot, startup, .. } => {
                                 stream_gen = snapshot.generation.0;
                                 if tx.send(Ok(*snapshot)).await.is_err() {
-                                    machine.complete_apply(raw_hash, *startup, false);
+                                    machine.complete_apply(raw_hash, *startup, false, now_ms);
                                     break;
                                 }
-                                machine.complete_apply(raw_hash, *startup, true);
+                                machine.complete_apply(raw_hash, *startup, true, now_ms);
                             }
                         }
                     }
@@ -2904,9 +2957,10 @@ impl LocalConfigSource {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
+                        let now_ms = now_unix_ms();
                         let active_gen = handle.load().generation.0;
                         let input = read_local_watch_input(&path, format).await;
-                        let action = machine.decide_watch_step(input, active_gen);
+                        let action = machine.decide_watch_step(input, active_gen, now_ms);
                         match action {
                             WatchStepAction::None => {}
                             WatchStepAction::StartupOnlyRejected { warn_once, field } => {
@@ -2926,18 +2980,26 @@ impl LocalConfigSource {
                                     }
                                 }
                             }
-                            WatchStepAction::Apply { raw_hash, snapshot, startup } => {
-                                match handle.apply_local(*snapshot).await {
+                            WatchStepAction::Apply {
+                                raw_hash,
+                                snapshot,
+                                startup,
+                                route_context,
+                            } => {
+                                match handle
+                                    .apply_local_with_context(*snapshot, route_context)
+                                    .await
+                                {
                                     Ok(active) => {
                                         let sidecar = sidecar_paths_from_startup(&startup);
-                                        machine.complete_apply(raw_hash, *startup, true);
+                                        machine.complete_apply(raw_hash, *startup, true, now_unix_ms());
                                         telemetry.set_config_quarantine(false);
                                         telemetry.set_config_active_generation(active.generation.0);
                                         write_sidecar_best_effort(&path, sidecar).await;
                                         tracing::info!(path = %path.display(), generation = %active.generation, "валидный локальный конфиг применён, карантин снят");
                                     }
                                     Err(err) => {
-                                        machine.complete_apply(raw_hash, *startup, false);
+                                        machine.complete_apply(raw_hash, *startup, false, now_unix_ms());
                                         tracing::warn!(path = %path.display(), error = %err, "локальный reload отклонён ConfigManager, прежний снапшот сохранён");
                                     }
                                 }
@@ -4292,7 +4354,7 @@ unknown_field = 1
         // Отсутствие файла не сбрасывает gauge и не вызывает действий.
         let mut missing_m = WatchMachine::new(None, None, true, None);
         assert!(matches!(
-            missing_m.decide_watch_step(WatchStepInput::Missing, 1),
+            missing_m.decide_watch_step(WatchStepInput::Missing, 1, 1_000),
             WatchStepAction::None
         ));
         assert!(missing_m.quarantine_active);
@@ -4304,7 +4366,7 @@ unknown_field = 1
         };
         // 1-й битый тик: только pending_bad_hash, без rename и gauge остаётся 0.
         assert!(matches!(
-            m.decide_watch_step(broken(), 1),
+            m.decide_watch_step(broken(), 1, 1_000),
             WatchStepAction::None
         ));
         assert!(!m.quarantine_active);
@@ -4314,17 +4376,17 @@ unknown_field = 1
             reason: "other".to_owned(),
         };
         assert!(matches!(
-            m.decide_watch_step(other_bad(), 1),
+            m.decide_watch_step(other_bad(), 1, 1_000),
             WatchStepAction::None
         ));
         assert!(matches!(
-            m.decide_watch_step(broken(), 1),
+            m.decide_watch_step(broken(), 1, 1_000),
             WatchStepAction::None
         ));
         assert!(!m.quarantine_active);
         // Подряд два тика одного хеша -> карантин и rename.
         assert!(matches!(
-            m.decide_watch_step(broken(), 1),
+            m.decide_watch_step(broken(), 1, 1_000),
             WatchStepAction::Quarantine { .. }
         ));
         assert!(m.quarantine_active);
@@ -4332,25 +4394,26 @@ unknown_field = 1
         // повтор тех же байтов НЕ вызывает повторного Quarantine на каждом тике.
         for _ in 0..5 {
             assert!(matches!(
-                m.decide_watch_step(broken(), 1),
+                m.decide_watch_step(broken(), 1, 1_000),
                 WatchStepAction::None
             ));
             assert!(m.quarantine_active);
         }
         // Пропажа файла после карантина держит gauge=1.
         assert!(matches!(
-            m.decide_watch_step(WatchStepInput::Missing, 1),
+            m.decide_watch_step(WatchStepInput::Missing, 1, 1_000),
             WatchStepAction::None
         ));
         assert!(m.quarantine_active);
 
         // Валидный файл оператора с generation=1 после активного кэша generation=5:
         // пересчёт поколения до 6, консистентные routes.generation и verify_integrity.
-        let action = m.decide_watch_step(pure_valid_input(&valid_toml(1), 77), 5);
+        let action = m.decide_watch_step(pure_valid_input(&valid_toml(1), 77), 5, 1_000);
         let WatchStepAction::Apply {
             raw_hash,
             snapshot,
             startup,
+            ..
         } = action
         else {
             panic!("ожидался Apply валидного файла из карантина");
@@ -4359,7 +4422,7 @@ unknown_field = 1
         assert_eq!(snapshot.routes.generation, Generation(6));
         assert_eq!(snapshot.schemas.generation, Generation(6));
         snapshot.verify_integrity().unwrap();
-        m.complete_apply(raw_hash, *startup, true);
+        m.complete_apply(raw_hash, *startup, true, 1_000);
         assert!(!m.quarantine_active);
         assert!(m.running_startup.is_some());
     }
@@ -4384,7 +4447,7 @@ unknown_field = 1
         };
 
         for i in 0..4 {
-            match m.decide_watch_step(make_startup_input(55), 1) {
+            match m.decide_watch_step(make_startup_input(55), 1, 1_000) {
                 WatchStepAction::StartupOnlyRejected { warn_once, field } => {
                     assert_eq!(field, "listen_http");
                     assert_eq!(warn_once, i == 0, "warn_once только на первом тике");
@@ -4436,5 +4499,119 @@ unknown_field = 1
                 .to_string()
                 .contains(".rejected-1700000000000-1")
         );
+    }
+
+    #[test]
+    fn watch_machine_failed_apply_backs_off_then_retries_same_hash() {
+        let mut m = WatchMachine::new(None, None, true, None);
+        let hash_tag = 201;
+        let apply_decision = |m: &mut WatchMachine, now_ms: u64| {
+            m.decide_watch_step(pure_valid_input(&valid_toml(1), hash_tag), 1, now_ms)
+        };
+
+        // Первая попытка в t=1_000 мс.
+        let first = match apply_decision(&mut m, 1_000) {
+            WatchStepAction::Apply {
+                raw_hash, startup, ..
+            } => (raw_hash, *startup),
+            _ => panic!("первый валидный кандидат должен сразу идти в Apply"),
+        };
+        m.complete_apply(first.0, first.1, false, 1_000);
+
+        // До истечения 5 с (5000 мс) повтор того же хеша запрещён на каждом тике.
+        for t in [1_500, 2_000, 4_999, 5_999] {
+            assert!(matches!(apply_decision(&mut m, t), WatchStepAction::None));
+            assert!(m.quarantine_active, "при неуспехе gauge/карантин остаётся");
+        }
+
+        // Другой raw_hash проверяется СРАЗУ без ожидания старого backoff.
+        let other = m.decide_watch_step(pure_valid_input(&valid_toml(1), 202), 1, 1_200);
+        assert!(matches!(other, WatchStepAction::Apply { .. }));
+
+        // Ровно через 5 с после первой ошибки (t=6_000) тот же хеш снова допускается.
+        let second = match apply_decision(&mut m, 6_000) {
+            WatchStepAction::Apply {
+                raw_hash, startup, ..
+            } => (raw_hash, *startup),
+            _ => panic!("после backoff интервал должен быть повтор"),
+        };
+        assert_eq!(second.0, first.0);
+        // Вторая ошибка на том же хеше -> attempts=2, интервал 10 с (до t=16_000).
+        m.complete_apply(second.0, second.1, false, 6_000);
+        assert!(matches!(
+            apply_decision(&mut m, 15_999),
+            WatchStepAction::None
+        ));
+        assert!(matches!(
+            apply_decision(&mut m, 16_000),
+            WatchStepAction::Apply { .. }
+        ));
+
+        // Потолок интервала 30 с.
+        assert_eq!(retry_backoff_ms(1), 5_000);
+        assert_eq!(retry_backoff_ms(2), 10_000);
+        assert_eq!(retry_backoff_ms(3), 20_000);
+        assert_eq!(retry_backoff_ms(4), 30_000);
+        assert_eq!(retry_backoff_ms(100), 30_000);
+
+        // Успешное применение полностью очищает состояние неудачи.
+        m.complete_apply(hash_tag_hash(), pure_startup(), true, 20_000);
+        assert!(m.failed_apply.is_none());
+    }
+
+    fn hash_tag_hash() -> BundleHash {
+        BundleHash::compute(&[201])
+    }
+
+    fn pure_startup() -> StartupConfig {
+        let cfg: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        StartupConfig::from(&cfg)
+    }
+
+    #[test]
+    fn watch_machine_quarantine_with_running_startup_checks_unchanged() {
+        let base = pure_startup();
+        let base_hash = BundleHash::compute(&[88]);
+        // Процесс работал с running_startup, затем ушёл в карантин (gauge=1).
+        let mut m = WatchMachine::new(Some(base), Some(base_hash), true, None);
+
+        let mut bad_port_cfg: AgentConfig = toml::from_str(&valid_toml(1)).unwrap();
+        bad_port_cfg.listen_http = "127.0.0.1:18888".parse().unwrap();
+        let make_changed = |tag: u8, cfg: &AgentConfig| WatchStepInput::Valid {
+            raw_hash: BundleHash::compute(&[tag]),
+            snapshot: Box::new(cfg.clone().compile(now_unix_ms()).unwrap()),
+            config: Box::new(cfg.clone()),
+        };
+
+        // В карантине при Some(running_startup) смена startup-only listen_http НЕ применяется,
+        // gauge остаётся 1, warn_once только на первом тике этого хеша.
+        for i in 0..3 {
+            match m.decide_watch_step(make_changed(99, &bad_port_cfg), 3, 10_000 + i) {
+                WatchStepAction::StartupOnlyRejected { warn_once, field } => {
+                    assert_eq!(field, "listen_http");
+                    assert_eq!(warn_once, i == 0);
+                    assert!(
+                        m.quarantine_active,
+                        "gauge должен оставаться 1 при StartupOnlyChanged"
+                    );
+                }
+                _ => panic!("ожидался StartupOnlyRejected без Apply"),
+            }
+        }
+
+        // Валидный файл с ТЕМ ЖЕ startup-only портом/путями проходит и снимает карантин при Ok.
+        let action = m.decide_watch_step(pure_valid_input(&valid_toml(1), 100), 3, 11_000);
+        let WatchStepAction::Apply {
+            raw_hash,
+            snapshot,
+            startup,
+            route_context: _,
+        } = action
+        else {
+            panic!("файл с неизменными startup-only полями обязан дать Apply");
+        };
+        assert!(snapshot.generation.0 > 3);
+        m.complete_apply(raw_hash, *startup, true, 11_000);
+        assert!(!m.quarantine_active);
     }
 }
