@@ -1167,11 +1167,10 @@ mod kafka {
         }
 
         /// Разбирает отчёт librdkafka: учитывает партиции `desired=true` и `unknown=false`.
-        /// Для активных (`fetch_state="active"`) числовой lag попадает в сумму/максимум, а
-        /// отрицательный `consumer_lag` идёт в unknown, а не в ноль. Партиции с неактивным
-        /// `fetch_state` (`paused` и т.п.) дополнительно учитываются в `unknown_partitions`
-        /// (чтобы не давать иллюзию `lag=0` при стойле/паузе), а известный неотрицательный
-        /// `consumer_lag` также включается в сумму и максимум.
+        /// Числовой неотрицательный `consumer_lag` попадает в сумму/максимум независимо от
+        /// `fetch_state` (неактивная/`paused` партиция с известным бэклогом не даёт иллюзию
+        /// `lag=0` и НЕ увеличивает счётчик неизвестного лага). Отрицательный `consumer_lag`
+        /// по-прежнему идёт только в `unknown_partitions`, сохраняя прежний контракт метрики.
         pub(crate) fn record_statistics(&self, stats: &Statistics) {
             let mut sum_records = 0u64;
             let mut max_records = 0u64;
@@ -1185,8 +1184,7 @@ mod kafka {
                         let lag = partition.consumer_lag as u64;
                         sum_records = sum_records.saturating_add(lag);
                         max_records = max_records.max(lag);
-                    }
-                    if partition.fetch_state != "active" || partition.consumer_lag < 0 {
+                    } else {
                         unknown_partitions = unknown_partitions.saturating_add(1);
                     }
                 }
@@ -1478,7 +1476,7 @@ mod kafka {
             render_gauge_u64(
                 out,
                 "rouse_kafka_consumer_lag_unknown_partitions",
-                "Число назначенных партиций с неизвестным lag или неактивным fetch_state (paused и др.)",
+                "Число назначенных партиций с неизвестным consumer lag",
                 &[],
                 lag_unknown,
             );
@@ -1752,6 +1750,29 @@ mod tests {
             consumer_lag: lag,
             ..Partition::default()
         };
+        // Сначала только paused-партиция с известным положительным lag: лаг виден в
+        // lag_records, но счётчик неизвестного лага остаётся 0 (контракт неизменен).
+        let mut single_paused = Statistics::default();
+        single_paused.topics.insert(
+            "events".to_owned(),
+            Topic {
+                topic: "events".to_owned(),
+                partitions: [(0, partition(0, "paused", 40))].into_iter().collect(),
+                ..Topic::default()
+            },
+        );
+        metrics.record_statistics(handle.slot(), &single_paused);
+        let mut out = String::new();
+        metrics.collect(&mut out);
+        assert!(
+            out.contains("rouse_kafka_consumer_lag_records 40\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("rouse_kafka_consumer_lag_unknown_partitions 0\n"),
+            "paused с известным lag не должен увеличивать unknown_partitions:\n{out}"
+        );
+
         let mut stats = Statistics::default();
         stats.topics.insert(
             "events".to_owned(),
@@ -1769,7 +1790,7 @@ mod tests {
         );
         metrics.record_statistics(handle.slot(), &stats);
 
-        let mut out = String::new();
+        out.clear();
         metrics.collect(&mut out);
         // Активная партиция (5) + приостановленная с известным lag (40): сумма 45, max 40.
         assert!(
@@ -1780,9 +1801,9 @@ mod tests {
             out.contains("rouse_kafka_consumer_lag_max_records 40\n"),
             "{out}"
         );
-        // Обе неактивные партиции отражены в unknown_partitions (lag=-1 и paused со стойлом).
+        // Только партиция с consumer_lag < 0 увеличивает unknown_partitions.
         assert!(
-            out.contains("rouse_kafka_consumer_lag_unknown_partitions 2\n"),
+            out.contains("rouse_kafka_consumer_lag_unknown_partitions 1\n"),
             "{out}"
         );
     }

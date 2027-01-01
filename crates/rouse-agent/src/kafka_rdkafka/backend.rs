@@ -195,6 +195,19 @@ impl ConsumerContext for RdkafkaContext {
                     Ok(assignment) => assignment,
                     Err(error) => {
                         tracing::error!(%error, "не удалось прочитать полное назначение Kafka");
+                        // incremental_assign/assign уже успешен: cgrp перешёл в STEADY, и C уже
+                        // начал фетчить новые партиции из `tpl`. Безопасно откатываем только их
+                        // локальным incremental_unassign (для cooperative в STEADY это допустимый
+                        // метод, не меняющий join_state и не открывающий новый handshake) или
+                        // unassign в eager-режиме, чтобы C не фетчил партиции с generation=0.
+                        let rollback = if self.inner.cooperative {
+                            base_consumer.incremental_unassign(tpl)
+                        } else {
+                            base_consumer.unassign()
+                        };
+                        if let Err(rb_err) = rollback {
+                            tracing::warn!(%rb_err, "не удалось откатить назначение Kafka после ошибки чтения полного назначения");
+                        }
                         let partitions = tpl_partitions(tpl).unwrap_or_default();
                         if let Ok(mut assigned_since) = self.inner.assigned_since.lock() {
                             for part in &partitions {

@@ -1153,13 +1153,13 @@ kafka_pull:
 
 Метрики consumer lag (`rouse_kafka_consumer_lag_records`, `rouse_kafka_consumer_lag_max_records`,
 `rouse_kafka_consumer_lag_unknown_partitions`) учитывают все назначенные партиции с `desired=true`
-и `unknown=false`. Партиции с `fetch_state != "active"` (например `paused`, включая паузу от
-rebalance-callback или `agent_paused`) больше не отбрасываются как «лаг = 0»: их известный
-неотрицательный `consumer_lag` включается в сумму и максимум, а сами они **дополнительно**
-учитываются в `rouse_kafka_consumer_lag_unknown_partitions` (также туда идут партиции с
-`consumer_lag < 0`). Поэтому при стойле/паузе назначенной партиции `consumer_lag_unknown_partitions > 0`
-показывает проблему, а реальное отставание видно в `consumer_lag_records`/`max_records`, а не маскируется
-нулём.
+и `unknown=false`. Неактивные назначенные партиции с `fetch_state != "active"` (например `paused`,
+включая паузу от rebalance-callback или `agent_paused`) больше не отбрасываются как «лаг = 0»:
+при неотрицательном `consumer_lag` они учитываются в `consumer_lag_records` своим реальным лагом
+(и в `consumer_lag_max_records`), поэтому отставание видно, а не маскируется нулём. При этом
+`rouse_kafka_consumer_lag_unknown_partitions` сохраняет прежний смысл — это строго число партиций
+с **неизвестным** лагом (`consumer_lag < 0`): неактивная партиция с известным лагом в неё НЕ входит
+и штатный алерт на неё не срабатывает.
 
 **Инициализация в коде (для кастомных декодеров, например Protobuf):**
 
