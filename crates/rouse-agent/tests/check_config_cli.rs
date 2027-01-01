@@ -200,7 +200,7 @@ fn multiple_independent_errors_are_all_reported() {
     let dir = TestDir::new();
     let mut text = bad_ch_type_toml(&dir.path().join("outbox"));
     text = format!(
-        "{text}\n[batching]\ndrop_missing_tabel = false\n[clickhouse]\ntransprot = \"http\"\n[schema_registries.sr]\nurl = \"http://127.0.0.1:8081\"\nca_pem = \"definitely-not-pem\"\n"
+        "{text}\n[batching]\nmax_rows = 0\ndrop_missing_tabel = false\n[clickhouse]\ntransprot = \"http\"\n[schema_registries.sr]\nurl = \"http://127.0.0.1:8081\"\nca_pem = \"definitely-not-pem\"\n"
     );
     let path = dir.write("multi.toml", &text);
 
@@ -221,6 +221,7 @@ fn multiple_independent_errors_are_all_reported() {
             stderr.contains("rouse-agent --check-config: clickhouse.transprot:"),
             "stderr:\n{stderr}"
         );
+        assert!(stderr.contains("batching.max_rows"), "stderr:\n{stderr}");
         assert!(stderr.contains("Найдено ошибок:"), "stderr:\n{stderr}");
         assert!(
             !stderr.contains("panicked"),
@@ -309,6 +310,73 @@ routes:
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("db.events@2"), "{stderr}");
+}
+
+#[test]
+fn syntax_error_produces_single_line_entries_matching_count() {
+    let dir = TestDir::new();
+    let bad_toml = dir.write(
+        "syntax.toml",
+        "generation = 1\nlisten_http = \"unterminated string\nroutes = [\n",
+    );
+    let bad_yaml = dir.write("syntax.yaml", "generation: 1\nroutes: [\n  broken: [\n");
+    for (path, flag) in [
+        (&bad_toml, "--check-config"),
+        (&bad_toml, "--lint"),
+        (&bad_yaml, "--check-config"),
+        (&bad_yaml, "--lint"),
+    ] {
+        let out = run_lint(path, flag);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "синтаксическая ошибка даёт exit 1"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        let last = *lines.last().unwrap_or(&"");
+        let count: usize = last
+            .strip_prefix("Найдено ошибок: ")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| {
+                panic!("последняя строка должна быть 'Найдено ошибок: N': {stderr}")
+            });
+        let prefixed: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("rouse-agent --check-config: "))
+            .collect();
+        assert_eq!(
+            prefixed.len(),
+            count,
+            "число строк ошибок должно равняться N:\n{stderr}"
+        );
+        for line in &lines {
+            assert!(
+                line.starts_with("rouse-agent --check-config: ")
+                    || line.starts_with("Найдено ошибок: "),
+                "каждая строка stderr обязана иметь префикс:\n{line}\nвесь stderr:\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ephemeral_port_zero_passes_cli_linter() {
+    let dir = TestDir::new();
+    let text = valid_toml(&dir.path().join("outbox"))
+        .replace("127.0.0.1:13380", "127.0.0.1:0")
+        .replace(
+            "listen_grpc = \"127.0.0.1:13381\"",
+            "listen_grpc = \"127.0.0.1:0\"",
+        );
+    let path = dir.write("ephemeral.toml", &text);
+    let out = run_lint(&path, "--check-config");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "порт 0 должен быть разрешён: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

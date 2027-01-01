@@ -85,10 +85,14 @@ async fn main() -> ExitCode {
             }
             Err(issues) => {
                 for issue in &issues {
-                    eprintln!(
-                        "rouse-agent --check-config: {}: {}",
-                        issue.path, issue.message
-                    );
+                    // Ровно одна строка на ошибку (Display toml/serde_yaml содержит сниппет с `\n`).
+                    let message = issue
+                        .message
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let path = issue.path.split_whitespace().collect::<Vec<_>>().join(" ");
+                    eprintln!("rouse-agent --check-config: {path}: {message}");
                 }
                 eprintln!("Найдено ошибок: {}", issues.len());
                 ExitCode::FAILURE

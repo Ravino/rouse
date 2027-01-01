@@ -881,7 +881,12 @@ impl IngressConfig {
 }
 
 /// Пересечение двух TCP-слушателей по порту с учётом wildcard-адресов (`0.0.0.0`, `::`).
+///
+/// Порт `0` запрашивает у ОС свободный эфемерный порт — каждый сокет получит свой номер.
 fn tcp_addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || b.port() == 0 {
+        return false;
+    }
     a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
@@ -1867,6 +1872,39 @@ fn issue_path_from_message(message: &str) -> String {
     }
 }
 
+fn push_unique_issue(issues: &mut Vec<ConfigIssue>, issue: ConfigIssue) {
+    if !issues
+        .iter()
+        .any(|existing| existing.message == issue.message)
+    {
+        issues.push(issue);
+    }
+}
+
+fn kafka_issue_path(idx: usize, message: &str) -> String {
+    for field in [
+        "bootstrap_servers",
+        "retry_backoff_ms",
+        "record_columns",
+        "schema_registry",
+        "session_timeout_ms",
+        "max_poll_interval_ms",
+        "revocation_timeout_ms",
+        "commit_timeout_ms",
+        "stream",
+        "group_id",
+        "topics",
+        "lag_limits",
+        "batch_limits",
+        "security",
+    ] {
+        if message.contains(field) {
+            return format!("kafka_pull[{idx}].{field}");
+        }
+    }
+    format!("kafka_pull[{idx}]")
+}
+
 /// Общая с боевым стартом офлайн-проверка секций и параметров агента.
 ///
 /// Собирает все независимые ошибки (не останавливаясь на первой), не открывает сокеты,
@@ -1877,10 +1915,20 @@ pub fn validate_startup_sections(config: &AgentConfig) -> Vec<ConfigIssue> {
     if let Err(err) = config.validate() {
         let msg = err.to_string();
         let path = issue_path_from_message(&msg);
-        issues.push(ConfigIssue::new(path, msg));
+        push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
+    }
+    if let Err(err) = config.batching.validate() {
+        let msg = err.to_string();
+        let path = issue_path_from_message(&msg);
+        push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
+    }
+    if let Err(err) = config.memory_store.validate() {
+        let msg = err.to_string();
+        let path = issue_path_from_message(&msg);
+        push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
     }
     for (path, msg) in config.ingress.collect_issues(config.listen_http) {
-        issues.push(ConfigIssue::new(path, msg));
+        push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
     }
 
     if let Some(control) = &config.control {
@@ -1952,7 +2000,22 @@ pub fn validate_startup_sections(config: &AgentConfig) -> Vec<ConfigIssue> {
         }
     }
 
+    #[cfg(all(feature = "arrow", feature = "schemas"))]
+    for (name, dto) in &config.schema_registries {
+        if let Err(err) = dto.to_runtime() {
+            let err = ConfigError::Parse(format!("schema_registries.{name}: {err}"));
+            let msg = err.to_string();
+            let path = issue_path_from_message(&msg);
+            push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
+        }
+    }
+
     for (idx, entry) in config.kafka_pull.iter().enumerate() {
+        if let Err(err) = entry.validate() {
+            let msg = err.to_string();
+            let path = kafka_issue_path(idx, &msg);
+            push_unique_issue(&mut issues, ConfigIssue::new(path, msg));
+        }
         let security_pem = match &entry.security {
             KafkaSecurityConfigDto::Ssl { ca_pem }
             | KafkaSecurityConfigDto::SaslSsl { ca_pem, .. } => ca_pem.as_deref(),
@@ -1966,20 +2029,23 @@ pub fn validate_startup_sections(config: &AgentConfig) -> Vec<ConfigIssue> {
                 rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()).collect();
             match parsed {
                 Ok(certs) if !certs.is_empty() => {}
-                _ => issues.push(ConfigIssue::new(
-                    format!("kafka_pull[{idx}].security.ca_pem"),
-                    "некорректный PEM CA в kafka_pull security.ca_pem: ожидается непустой блок CERTIFICATE".to_owned(),
-                )),
+                _ => push_unique_issue(
+                    &mut issues,
+                    ConfigIssue::new(
+                        format!("kafka_pull[{idx}].security.ca_pem"),
+                        "некорректный PEM CA в kafka_pull security.ca_pem: ожидается непустой блок CERTIFICATE",
+                    ),
+                ),
             }
         }
         #[cfg(feature = "kafka")]
         if entry.validate().is_ok()
             && let Err(err) = crate::KafkaRdkafkaConfig::from_pull_entry(entry).validate()
         {
-            issues.push(ConfigIssue::new(
-                format!("kafka_pull[{idx}]"),
-                err.to_string(),
-            ));
+            push_unique_issue(
+                &mut issues,
+                ConfigIssue::new(format!("kafka_pull[{idx}]"), err.to_string()),
+            );
         }
     }
 
@@ -3428,7 +3494,6 @@ unknown_field = 1
         let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.contains(&"ingress.max_ingress_bytes"), "{paths:?}");
         assert!(paths.contains(&"ingress.listen_grpc"), "{paths:?}");
-        // Порт 0 допустим для bind в тестах, но не в lint — не проверяем порт 0 как ошибку.
 
         let mapping_bad = valid_toml(1).replace(
             "default_pool = \"default\"",
@@ -3439,6 +3504,84 @@ unknown_field = 1
         assert!(
             issues.iter().any(|i| i.path.contains("mapping_schema_id")),
             "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn ephemeral_port_zero_is_not_a_tcp_conflict() {
+        let http0: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let grpc0: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert!(!tcp_addrs_overlap(http0, grpc0));
+        assert!(!tcp_addrs_overlap(
+            "0.0.0.0:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap()
+        ));
+        assert!(tcp_addrs_overlap(
+            "0.0.0.0:13380".parse().unwrap(),
+            "127.0.0.1:13380".parse().unwrap()
+        ));
+
+        let toml_text = valid_toml(1).replace("127.0.0.1:13380", "127.0.0.1:0")
+            + "\n[ingress]\nlisten_grpc = \"127.0.0.1:0\"\n";
+        let cfg: AgentConfig = toml::from_str(&toml_text).unwrap();
+        let issues = validate_startup_sections(&cfg);
+        assert!(
+            !issues.iter().any(|i| i.path.starts_with("ingress.")),
+            "эфемерные порты 0 не конфликтуют: {issues:?}"
+        );
+        assert!(cfg.ingress.validate(cfg.listen_http).is_ok());
+    }
+
+    #[test]
+    fn startup_sections_collect_across_sections_and_all_kafka_entries() {
+        let mut text = format!("{}\n[batching]\nmax_rows = 0\n", valid_toml(1));
+        text.push_str(
+            "\n[[kafka_pull]]\nstream = \"db.events\"\nschema_id = 1\nbootstrap_servers = \"127.0.0.1:9092\"\ngroup_id = \"g1\"\ntopics = [\"t1\"]\nretry_backoff_ms = 0\n",
+        );
+        text.push_str(
+            "\n[[kafka_pull]]\nstream = \"db.events\"\nschema_id = 1\nbootstrap_servers = \"\"\ngroup_id = \"g2\"\ntopics = [\"t2\"]\n",
+        );
+        #[cfg(all(feature = "arrow", feature = "schemas"))]
+        text.push_str(
+            "\n[schema_registries.sr]\nurl = \"http://127.0.0.1:8081\"\nca_pem = \"broken-pem\"\n",
+        );
+
+        let cfg: AgentConfig = toml::from_str(&text).unwrap();
+        let issues = validate_startup_sections(&cfg);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("batching.max_rows")),
+            "ошибка batching обязана быть: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path.starts_with("kafka_pull[0].")
+                    && i.message.contains("retry_backoff_ms")),
+            "ошибка kafka_pull[0] не должна теряться за ошибкой batching: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path.starts_with("kafka_pull[1].")
+                    && i.message.contains("bootstrap_servers")),
+            "ошибка kafka_pull[1] обязана быть видна: {issues:?}"
+        );
+        #[cfg(all(feature = "arrow", feature = "schemas"))]
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "schema_registries.sr.ca_pem"),
+            "ошибка ca_pem обязана быть: {issues:?}"
+        );
+
+        let unique_messages: std::collections::BTreeSet<&str> =
+            issues.iter().map(|i| i.message.as_str()).collect();
+        assert_eq!(
+            unique_messages.len(),
+            issues.len(),
+            "дубли сообщений в issues не допускаются: {issues:?}"
         );
     }
 }
