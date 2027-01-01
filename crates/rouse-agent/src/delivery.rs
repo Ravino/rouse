@@ -36,6 +36,7 @@ use crate::egress::{
 use crate::telemetry::{ChErrorClass, Telemetry, ValueDropReason};
 
 mod coalesce;
+mod code252;
 mod probe;
 
 use self::probe::{DEFAULT_PROBE_INTERVAL, RereadProbe};
@@ -2084,8 +2085,31 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                 }
                 return UnitCompletion::Fallback(entries.to_vec());
             }
-            // Одиночный кадр сам содержит >100 партиций: повтор тех же неизменных байт число
-            // партиций не уменьшит, поэтому уводим кадр в durable DLQ вместо вечного retry.
+            // Одиночный кадр: сначала пробуем разрезать тело по строкам внутри самого кадра.
+            // Разрез подтверждает исходный batch_id только после полного покрытия и не шлёт его в DLQ по 252.
+            if let Some(ec) = code252::run_row_split_252(
+                outbox,
+                egress,
+                code252::RowSplitContext {
+                    entry: first,
+                    root_body: &payload,
+                    base_metadata: &metadata,
+                    columns: &columns,
+                    insert_format,
+                    router,
+                    route: route.as_ref(),
+                    delivery: &delivery,
+                    err_text: &err.to_string(),
+                },
+                config,
+                cancel,
+                observers,
+            )
+            .await
+            {
+                return from_entry_completion(ec);
+            }
+            // Тело/формат не поддерживает срез строк (или <2 строк): прежний безопасный DLQ по Code 252.
             if let Some(t) = telemetry {
                 t.inc_delivery_ch_error(ChErrorClass::Permanent);
             }
@@ -3347,7 +3371,12 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
     if cancel.is_cancelled() {
         return EntryCompletion::Cancelled;
     }
-    let batch = EgressBatch::new(metadata.clone(), payload, attempt, EgressTarget::DirectHttp);
+    let batch = EgressBatch::new(
+        metadata.clone(),
+        payload.clone(),
+        attempt,
+        EgressTarget::DirectHttp,
+    );
     let batch = match &columns {
         Some(cols) => batch.with_columns(cols.clone()),
         None => batch,
@@ -3507,15 +3536,36 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
         }
         Err(EgressError::Cancelled) => EntryCompletion::Cancelled,
         Err(err @ EgressError::Backpressure { .. }) if err.is_too_many_partitions_block() => {
-            // Одиночный кадр с >100 партиций: повтор тех же байт не уменьшит число партиций —
-            // durable DLQ с явным кодом 252 вместо бесконечного Backpressure retry.
             delivery.set_error("too_many_partitions_block");
+            if let Some(ec) = code252::run_row_split_252(
+                outbox,
+                egress,
+                code252::RowSplitContext {
+                    entry: &entry,
+                    root_body: &payload,
+                    base_metadata: &metadata,
+                    columns: &columns,
+                    insert_format,
+                    router,
+                    route: route.as_ref(),
+                    delivery: &delivery,
+                    err_text: &err.to_string(),
+                },
+                config,
+                cancel,
+                observers,
+            )
+            .await
+            {
+                return ec;
+            }
+            // Нерезаемый по строкам формат/однострочный кадр: прежний durable DLQ с кодом 252.
             if let Some(t) = telemetry {
                 t.inc_delivery_ch_error(ChErrorClass::Permanent);
             }
             tracing::warn!(
                 batch_id = %batch_id,
-                "одиночный INSERT отклонён Code 252 Too many partitions: кадр переводится в durable DLQ"
+                "одиночный INSERT отклонён Code 252 Too many partitions (формат не режется по строкам): кадр переводится в durable DLQ"
             );
             let reason = DlqReason::clickhouse_permanent(None, Some(252), err.to_string());
             complete_dlq(outbox, batch_id, reason, config, cancel, observers).await
@@ -7083,6 +7133,904 @@ mod tests {
         );
         assert!(split_out.is_none());
         assert_eq!(outbox.dlq_entries().unwrap().len(), 1);
+    }
+
+    /// Парсит значения первого столбца каждого кортежа `(id, p)` из тела `FORMAT Values`.
+    fn parse_values_first_col(body: &[u8]) -> Vec<usize> {
+        let mut ids = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (i, &b) in body.iter().enumerate() {
+            match b {
+                b'(' => {
+                    if depth == 0 {
+                        start = i + 1;
+                    }
+                    depth += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let inner = &body[start..i];
+                        let first = inner
+                            .split(|c| *c == b',' || *c == b' ')
+                            .next()
+                            .unwrap_or(&[]);
+                        ids.push(
+                            std::str::from_utf8(first)
+                                .expect("utf8")
+                                .parse()
+                                .expect("id"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        ids
+    }
+
+    struct Row252PartitionMock {
+        max_partitions: usize,
+        partitions_count: usize,
+        transient_calls: std::sync::atomic::AtomicUsize,
+        always_252_row: Option<usize>,
+        tokens: Mutex<Vec<String>>,
+        ok_tokens: Mutex<Vec<String>>,
+        query_ids: Mutex<Vec<String>>,
+        interpret_flags: Mutex<Vec<bool>>,
+        insert_formats: Mutex<Vec<Option<InsertFormat>>>,
+        columns_seen: Mutex<Vec<Option<Vec<String>>>>,
+        pins_seen: Mutex<Vec<bool>>,
+        slice_sizes: Mutex<Vec<usize>>,
+        poison_single_attempts: std::sync::atomic::AtomicUsize,
+        poison_attempts: std::sync::atomic::AtomicUsize,
+        inserted_ids: Mutex<Vec<usize>>,
+    }
+
+    impl Row252PartitionMock {
+        fn new(max_partitions: usize, partitions_count: usize) -> Self {
+            Self {
+                max_partitions,
+                partitions_count,
+                transient_calls: std::sync::atomic::AtomicUsize::new(0),
+                always_252_row: None,
+                tokens: Mutex::new(Vec::new()),
+                ok_tokens: Mutex::new(Vec::new()),
+                query_ids: Mutex::new(Vec::new()),
+                interpret_flags: Mutex::new(Vec::new()),
+                insert_formats: Mutex::new(Vec::new()),
+                columns_seen: Mutex::new(Vec::new()),
+                pins_seen: Mutex::new(Vec::new()),
+                slice_sizes: Mutex::new(Vec::new()),
+                poison_single_attempts: std::sync::atomic::AtomicUsize::new(0),
+                poison_attempts: std::sync::atomic::AtomicUsize::new(0),
+                inserted_ids: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Egress for Row252PartitionMock {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            self.tokens.lock().unwrap().push(batch.dedup_token.clone());
+            self.query_ids.lock().unwrap().push(batch.query_id.clone());
+            self.interpret_flags
+                .lock()
+                .unwrap()
+                .push(batch.values_interpret_expressions);
+            self.insert_formats
+                .lock()
+                .unwrap()
+                .push(batch.insert_format);
+            self.columns_seen
+                .lock()
+                .unwrap()
+                .push(batch.columns.as_ref().map(|c| c.to_vec()));
+            self.pins_seen
+                .lock()
+                .unwrap()
+                .push(batch.pin_single_insert_block);
+            let ids = parse_values_first_col(&batch.payload);
+            self.slice_sizes.lock().unwrap().push(ids.len());
+            let parts: HashSet<usize> = ids.iter().map(|id| id % self.partitions_count).collect();
+            let poison_252 = self.always_252_row.is_some_and(|r| ids.contains(&r));
+            if parts.len() > self.max_partitions || poison_252 {
+                if poison_252 {
+                    self.poison_attempts.fetch_add(1, Ordering::Relaxed);
+                    if ids.len() == 1 {
+                        self.poison_single_attempts.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return Err(err_252_partitions());
+            }
+            if self.transient_calls.load(Ordering::Relaxed) > 0
+                && self.transient_calls.fetch_sub(1, Ordering::Relaxed) > 0
+            {
+                return Err(EgressError::Transient("injected slice transient".into()));
+            }
+            let n = ids.len() as u64;
+            self.ok_tokens
+                .lock()
+                .unwrap()
+                .push(batch.dedup_token.clone());
+            self.inserted_ids.lock().unwrap().extend(ids);
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                n,
+            ))
+        }
+    }
+
+    fn make_multirow_values_entry(id: BatchId, rows: usize, interpret: bool) -> OutboxEntry {
+        let mut body = String::with_capacity(rows * 10);
+        for k in 0..rows {
+            if k > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!("({k},{})", k % 120));
+        }
+        OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: id,
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::RawBytes,
+                compression: Compression::None,
+                row_count: rows as u64,
+                uncompressed_bytes: body.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from(body),
+            sequence: 1,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: vec!["id".to_owned(), "p".to_owned()],
+            body_kind: if interpret {
+                BodyKind::ValuesTuplesInterpret
+            } else {
+                BodyKind::ValuesTuples
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_single_frame_row_split_unit_delivers_all_rows_without_dlq() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 2000, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(Row252PartitionMock::new(100, 120));
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: std::slice::from_ref(&entry),
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(
+            matches!(completion, UnitCompletion::Delivered),
+            "ожидался Delivered, получено {completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0, "кадр не должен уходить в DLQ");
+        assert_eq!(outbox.dlq_entries().unwrap().len(), 0);
+        assert_eq!(
+            outbox.checkpoint().await.unwrap().pending_count,
+            0,
+            "исходный кадр подтверждён в Outbox после полного покрытия"
+        );
+        let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(
+            inserted.len(),
+            2000,
+            "ни одна строка не потеряна и не вставлена повторно"
+        );
+        assert_eq!(inserted, (0..2000usize).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn code_252_single_frame_row_split_deliver_entry_without_coalesce() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 2000, false);
+        let id = entry.metadata.batch_id;
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(Row252PartitionMock::new(100, 120));
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let completion = deliver_entry(
+            &*outbox,
+            &*mock,
+            None,
+            entry.clone(),
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+        )
+        .await;
+        assert!(
+            matches!(completion, EntryCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.dlq_entries().unwrap().len(), 0);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(inserted, (0..2000usize).collect::<Vec<_>>());
+        assert_eq!(id, entry.metadata.batch_id);
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_loop_modes_deliver_merged_residue_and_single() {
+        // Режим 1: run_direct (coalesce выключен). Режим 2: run_coalescing, где merged группа
+        // падает на дереве и однокадровый остаток (кадр на 2000 строк) доезжает через fallback_queue
+        // и внутренний row split без потери кадров группы.
+        for coalesce_enabled in [false, true] {
+            let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+            let big = make_multirow_values_entry(BatchId::new(), 2000, false);
+            append_entries(&outbox, std::slice::from_ref(&big)).await;
+            let mut extra_ids = Vec::new();
+            if coalesce_enabled {
+                for k in 2000..2002usize {
+                    let mut small = make_multirow_values_entry(BatchId::new(), 1, false);
+                    small.payload = Bytes::from(format!("({k},{})", k % 120));
+                    append_entries(&outbox, std::slice::from_ref(&small)).await;
+                    extra_ids.push(k);
+                }
+            }
+            let mock = Arc::new(Row252PartitionMock::new(100, 120));
+            let cancel = CancellationToken::new();
+            let cfg = DeliveryConfig {
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(2),
+                idle_poll_interval: Duration::from_millis(5),
+                ..test_delivery_config()
+            };
+            let loop_ = DeliveryLoop::new(outbox.clone(), mock.clone(), cfg, cancel.clone())
+                .unwrap()
+                .with_coalesce(crate::config::BatchingConfig {
+                    enabled: coalesce_enabled,
+                    max_rows: 10_000,
+                    max_bytes: 64 << 20,
+                    max_wait_ms: 20,
+                    ..Default::default()
+                });
+            let stats = loop_.stats();
+            let handle = tokio::spawn(loop_.run());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                let pending = outbox.checkpoint().await.unwrap().pending_count;
+                if pending == 0 && stats.dlq() == 0 && stats.delivered() >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+            handle.await.unwrap();
+
+            assert_eq!(stats.dlq(), 0, "coalesce={coalesce_enabled}: DLQ пуст");
+            assert_eq!(outbox.dlq_entries().unwrap().len(), 0);
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+            let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+            inserted.sort_unstable();
+            let mut expected: Vec<usize> = (0..2000usize).collect();
+            expected.extend(extra_ids);
+            assert_eq!(
+                inserted, expected,
+                "coalesce={coalesce_enabled}: все строки вставлены ровно один раз"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_preserves_interpret_format_columns_and_slice_tokens() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 2000, true);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(Row252PartitionMock::new(100, 120));
+        // Две первые отправки срезов падают transient — проверяем сохранение токена на retry.
+        mock.transient_calls.store(2, Ordering::Relaxed);
+        let cfg = DeliveryConfig {
+            compression: Compression::Zstd { level: 3 },
+            max_attempts: 8,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..test_delivery_config()
+        };
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: std::slice::from_ref(&entry),
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(
+            matches!(completion, UnitCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+        let interpret = mock.interpret_flags.lock().unwrap();
+        assert!(!interpret.is_empty() && interpret.iter().all(|&v| v));
+        let formats = mock.insert_formats.lock().unwrap();
+        assert!(formats.iter().all(|f| *f == Some(InsertFormat::Values)));
+        let cols = mock.columns_seen.lock().unwrap();
+        assert!(
+            cols.iter()
+                .all(|c| *c == Some(vec!["id".to_owned(), "p".to_owned()]))
+        );
+        let pins = mock.pins_seen.lock().unwrap();
+        assert!(
+            pins.len() > 1 && pins[1..].iter().all(|&p| p),
+            "подкуски пинят один INSERT-блок (корень одиночного кадра без пина)"
+        );
+
+        // Все успешные срезы имеют разные уникальные dedup-токены; query_id уникален на каждую попытку.
+        let ok_tokens = mock.ok_tokens.lock().unwrap();
+        assert_eq!(
+            ok_tokens.iter().collect::<HashSet<_>>().len(),
+            ok_tokens.len(),
+            "ни один успешно вставленный срез не отправлен повторно"
+        );
+        let tokens = mock.tokens.lock().unwrap();
+        let root_token = entry.metadata.batch_id.dedup_token();
+        let slice_attempts: Vec<&String> = tokens.iter().filter(|t| **t != root_token).collect();
+        assert!(
+            slice_attempts.len() > ok_tokens.len(),
+            "были retry подкусков"
+        );
+        for t in &slice_attempts {
+            assert!(
+                ok_tokens.contains(t),
+                "retry относится к существующему срезу"
+            );
+        }
+        let qids = mock.query_ids.lock().unwrap();
+        assert_eq!(qids.iter().collect::<HashSet<_>>().len(), qids.len());
+
+        let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(inserted, (0..2000usize).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_retries_partial_transient_without_loss() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 2000, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(Row252PartitionMock::new(100, 120));
+        mock.transient_calls.store(3, Ordering::Relaxed);
+        let cfg = DeliveryConfig {
+            max_attempts: 8,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..test_delivery_config()
+        };
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let completion = deliver_entry(
+            &*outbox,
+            &*mock,
+            None,
+            entry,
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+        )
+        .await;
+        assert!(
+            matches!(completion, EntryCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(
+            stats.retries(),
+            3,
+            "3 transient ретрая выполнены внутри куска"
+        );
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(inserted, (0..2000usize).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_never_splits_single_row_and_keeps_frame_pending() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 2000, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mut mock_inner = Row252PartitionMock::new(100, 120);
+        mock_inner.always_252_row = Some(777);
+        let mock = Arc::new(mock_inner);
+        let cfg = DeliveryConfig {
+            max_attempts: 4,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..test_delivery_config()
+        };
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*mock,
+            None,
+            DeliverUnitBatch {
+                entries: std::slice::from_ref(&entry),
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(
+            matches!(completion, UnitCompletion::Pending { .. }),
+            "застрявший на 252 кусок <=N строк оставляет кадр Pending, а не DLQ: {completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.dlq_entries().unwrap().len(), 0);
+        assert_eq!(
+            outbox.checkpoint().await.unwrap().pending_count,
+            1,
+            "частично покрытый исходный кадр НЕ помечен mark_delivered"
+        );
+        let poison_attempts = mock.poison_attempts.load(Ordering::Relaxed);
+        assert!(
+            (2..=4).contains(&poison_attempts),
+            "1 корень + <=3 попыток куска <=N строк при повторном 252: {poison_attempts}"
+        );
+        let sizes = mock.slice_sizes.lock().unwrap();
+        assert!(
+            sizes.len() > 1 && sizes[1..].iter().all(|&n| (1..=100).contains(&n)),
+            "все подкуски после корня имеют 1..=100 строк, кусок <=N не делится дальше: {:?}",
+            &sizes[1..]
+        );
+        assert_eq!(
+            mock.poison_single_attempts.load(Ordering::Relaxed),
+            0,
+            "кусок <=N строк не дробится дальше на 1-строчные при Code 252"
+        );
+        let inserted = mock.inserted_ids.lock().unwrap();
+        assert_eq!(
+            inserted.iter().collect::<HashSet<_>>().len(),
+            inserted.len(),
+            "уже успешно доставленные в этом прогоне строки не переотправлялись"
+        );
+        assert!(tokens_count_bounded(&mock), "вызовы ограничены и конечны");
+    }
+
+    fn tokens_count_bounded(mock: &Row252PartitionMock) -> bool {
+        mock.tokens.lock().unwrap().len() < 500
+    }
+
+    struct MissingTable252Mock;
+
+    impl Egress for MissingTable252Mock {
+        async fn send(&self, _batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            Err(EgressError::Permanent {
+                http_status: Some(404),
+                code: Some(60),
+                message: "Code: 60. Unknown table".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_respects_drop_missing_table_flag_on_slices() {
+        // Первый INSERT целиком получает 252, но срезы получают 60: флаг drop_missing_table
+        // выбрасывает кадр по политике unknown_table, а не в DLQ и без бесконечного сплита.
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 500, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        struct RootThen60(AtomicU64);
+        impl Egress for RootThen60 {
+            async fn send(
+                &self,
+                _batch: EgressBatch,
+            ) -> Result<rouse_core::DeliveryAck, EgressError> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(err_252_partitions());
+                }
+                MissingTable252Mock.send(_batch).await
+            }
+        }
+        let mock = RootThen60(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &mock,
+            None,
+            DeliverUnitBatch {
+                entries: std::slice::from_ref(&entry),
+                pre_encoded: None,
+                is_merged: false,
+            },
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+            &mut split_out,
+        )
+        .await;
+        assert!(
+            matches!(completion, UnitCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.dlq_entries().unwrap().len(), 0);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+    }
+
+    struct JsonRowMock {
+        inserted: Mutex<Vec<usize>>,
+        tokens: Mutex<Vec<String>>,
+    }
+
+    impl Egress for JsonRowMock {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            assert_eq!(batch.insert_format, Some(InsertFormat::JsonEachRow));
+            let text = std::str::from_utf8(&batch.payload).unwrap();
+            let mut ids = Vec::new();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let first = line
+                    .trim()
+                    .trim_start_matches('{')
+                    .trim_start_matches("\"id\":");
+                let num: String = first.chars().take_while(|c| c.is_ascii_digit()).collect();
+                ids.push(num.parse::<usize>().expect("json id"));
+            }
+            let parts: HashSet<usize> = ids.iter().map(|id| id % 120).collect();
+            if parts.len() > 100 {
+                return Err(err_252_partitions());
+            }
+            let n = ids.len() as u64;
+            self.tokens.lock().unwrap().push(batch.dedup_token);
+            self.inserted.lock().unwrap().extend(ids);
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                n,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_json_each_row_delivers_all_rows() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let id = BatchId::new();
+        let mut lines = String::new();
+        for k in 0..1500usize {
+            lines.push_str(&format!("{{\"id\":{k},\"p\":{}}}\n", k % 120));
+        }
+        let entry = OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: id,
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.json_parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::JsonEachRow,
+                compression: Compression::None,
+                row_count: 1500,
+                uncompressed_bytes: lines.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from(lines),
+            sequence: 1,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: vec!["id".to_owned(), "p".to_owned()],
+            body_kind: BodyKind::Standard,
+        };
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(JsonRowMock {
+            inserted: Mutex::new(Vec::new()),
+            tokens: Mutex::new(Vec::new()),
+        });
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let completion = deliver_entry(
+            &*outbox,
+            &*mock,
+            None,
+            entry,
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+        )
+        .await;
+        assert!(
+            matches!(completion, EntryCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        let mut inserted = mock.inserted.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(inserted, (0..1500usize).collect::<Vec<_>>());
+        let tokens = mock.tokens.lock().unwrap();
+        assert_eq!(tokens.iter().collect::<HashSet<_>>().len(), tokens.len());
+    }
+
+    struct RowCount252Mock {
+        rows_ok: Mutex<u64>,
+        tokens: Mutex<HashSet<String>>,
+    }
+
+    impl Egress for RowCount252Mock {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            if batch.metadata.row_count > 100 {
+                return Err(err_252_partitions());
+            }
+            *self.rows_ok.lock().unwrap() += batch.metadata.row_count;
+            assert!(self.tokens.lock().unwrap().insert(batch.dedup_token));
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                batch.metadata.row_count,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_arrow_frame_and_unsplittable_rowbinary_fallback() {
+        use arrow_array::UInt64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        let mut schema_meta = std::collections::HashMap::new();
+        schema_meta.insert(
+            rouse_codec::ch_type::CH_TYPE_METADATA_KEY.to_owned(),
+            "UInt64".to_owned(),
+        );
+        let field = Field::new("id", DataType::UInt64, false).with_metadata(schema_meta);
+        let schema = std::sync::Arc::new(Schema::new(vec![field]));
+        let vals: Vec<u64> = (0..1500u64).collect();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![std::sync::Arc::new(UInt64Array::from(vals))],
+        )
+        .unwrap();
+        let payload = encode_arrow_ipc(&batch).unwrap();
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: BatchId::new(),
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.arrow_parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::ArrowIpc,
+                compression: Compression::None,
+                row_count: 1500,
+                uncompressed_bytes: payload.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload,
+            sequence: 1,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: vec!["id".to_owned()],
+            body_kind: BodyKind::Standard,
+        };
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(RowCount252Mock {
+            rows_ok: Mutex::new(0),
+            tokens: Mutex::new(HashSet::new()),
+        });
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let cfg = DeliveryConfig {
+            output_format: PayloadFormat::Native,
+            ..test_delivery_config()
+        };
+        let completion = deliver_entry(
+            &*outbox,
+            &*mock,
+            None,
+            entry,
+            &cfg,
+            &cancel,
+            test_observers(&stats),
+        )
+        .await;
+        assert!(
+            matches!(completion, EntryCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(*mock.rows_ok.lock().unwrap(), 1500);
+        assert_eq!(stats.dlq(), 0);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+        // Нерезаемый сырой RowBinary кадр с >1 строкой: среза без схемы нет -> прежний DLQ по 252.
+        struct Always252Egress;
+        impl Egress for Always252Egress {
+            async fn send(&self, _b: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+                Err(err_252_partitions())
+            }
+        }
+        let rb_outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let rb_entry = OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: BatchId::new(),
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.rb".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::RowBinary,
+                compression: Compression::None,
+                row_count: 500,
+                uncompressed_bytes: 10,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: Bytes::from_static(b"\x01\x00\x02\x00\x03\x00"),
+            sequence: 1,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: vec!["a".into()],
+            body_kind: BodyKind::Standard,
+        };
+        append_entries(&rb_outbox, std::slice::from_ref(&rb_entry)).await;
+        let rb_mock = Arc::new(Always252Egress);
+        let rb_stats = DeliveryStats::default();
+        let rb_completion = deliver_entry(
+            &*rb_outbox,
+            &*rb_mock,
+            None,
+            rb_entry,
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&rb_stats),
+        )
+        .await;
+        assert!(
+            matches!(rb_completion, EntryCompletion::Dlq),
+            "{rb_completion:?}"
+        );
+        assert_eq!(rb_outbox.dlq_entries().unwrap().len(), 1);
+        assert_eq!(rb_stats.dlq(), 1);
+    }
+
+    struct MultiBlockNative252Mock {
+        rows_ok: Mutex<u64>,
+        slices_rows: Mutex<Vec<u64>>,
+    }
+
+    impl Egress for MultiBlockNative252Mock {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            let scan = scan_native(&batch.payload).expect("valid Native block");
+            let rows = scan.total_rows;
+            self.slices_rows.lock().unwrap().push(rows);
+            if rows > 100 {
+                return Err(err_252_partitions());
+            }
+            *self.rows_ok.lock().unwrap() += rows;
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                rows,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn code_252_row_split_multi_block_native_slices_by_blocks() {
+        use arrow_array::UInt64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        let mut schema_meta = std::collections::HashMap::new();
+        schema_meta.insert(
+            rouse_codec::ch_type::CH_TYPE_METADATA_KEY.to_owned(),
+            "UInt64".to_owned(),
+        );
+        let field = Field::new("p", DataType::UInt64, false).with_metadata(schema_meta);
+        let schema = std::sync::Arc::new(Schema::new(vec![field]));
+        let mut native_buf = Vec::new();
+        for b in 0..10usize {
+            let vals: Vec<u64> = (0..40u64).map(|r| (b * 40) as u64 + r).collect();
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![std::sync::Arc::new(UInt64Array::from(vals))],
+            )
+            .unwrap();
+            let encoded = rouse_codec::clickhouse::encode_clickhouse_batch(
+                &batch,
+                PayloadFormat::Native,
+                Compression::None,
+            )
+            .unwrap();
+            native_buf.extend_from_slice(&encoded.body);
+        }
+        let native_bytes = Bytes::from(native_buf);
+        assert_eq!(scan_native(&native_bytes).unwrap().blocks.len(), 10);
+
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = OutboxEntry {
+            metadata: BatchMetadata {
+                batch_id: BatchId::new(),
+                bundle_hash: BundleHash::ZERO,
+                schema_id: SchemaId(1),
+                schema_generation: Generation::INITIAL,
+                route_generation: Generation::INITIAL,
+                stream: "db.native_parts".to_owned(),
+                target: RouteTarget::DefaultPool,
+                format: PayloadFormat::Native,
+                compression: Compression::None,
+                row_count: 400,
+                uncompressed_bytes: native_bytes.len() as u64,
+                created_at_unix_ms: 1,
+                pinned_route: None,
+            },
+            payload: native_bytes,
+            sequence: 1,
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: Vec::new(),
+            body_kind: BodyKind::Standard,
+        };
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let mock = Arc::new(MultiBlockNative252Mock {
+            rows_ok: Mutex::new(0),
+            slices_rows: Mutex::new(Vec::new()),
+        });
+        let cancel = CancellationToken::new();
+        let stats = DeliveryStats::default();
+        let completion = deliver_entry(
+            &*outbox,
+            &*mock,
+            None,
+            entry,
+            &test_delivery_config(),
+            &cancel,
+            test_observers(&stats),
+        )
+        .await;
+        assert!(
+            matches!(completion, EntryCompletion::Delivered),
+            "{completion:?}"
+        );
+        assert_eq!(*mock.rows_ok.lock().unwrap(), 400);
+        {
+            let slices = mock.slices_rows.lock().unwrap();
+            assert_eq!(slices[0], 400, "первый вызов — исходный кадр целиком");
+            assert!(slices[1..].iter().all(|&r| r > 0 && r <= 100));
+        }
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        assert_eq!(stats.dlq(), 0);
     }
 
     struct Root252ArrowEgress {
