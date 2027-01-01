@@ -613,9 +613,9 @@ Rouse склеивает кадры **после** записи в очеред�
 числа групп и памяти — глобальные `max_open_groups` и `max_buffered_bytes` (общий потолок цикла
 доставки). Секция `[batching]` — **startup-only**.
 
-Пороги можно переопределить для отдельного маршрута блоком `routes.<stream>.batching` с
-необязательными `enabled`, `max_rows`, `max_bytes`, `max_wait_ms` (`null`/отсутствие = наследовать
-глобальный `[batching]`). Это **reloadable** настройка: старые открытые группы флашатся по своим
+Пороги и drop-флаги можно переопределить для отдельного маршрута блоком `routes.<stream>.batching`
+(`[routes."db.t".batching]` в TOML) с необязательными `enabled`, `max_rows`, `max_bytes`, `max_wait_ms`,
+`drop_missing_table`, `drop_missing_column` (`null`/отсутствие = наследовать глобальный `[batching]`). Это **reloadable** настройка: старые открытые группы флашатся по своим
 прежним порогам и дедлайну, новые кадры формируют группы с новыми порогами. Значения порогов должны
 быть `> 0`, а `max_bytes` маршрута — не больше глобального `max_buffered_bytes`. `enabled: true` на
 маршруте включает склейку для него даже при глобальном `[batching].enabled = false` (работает и
@@ -898,6 +898,17 @@ ID схемы передаётся заголовком `X-Rouse-Schema-Id` (HTT
   - **`batching.drop_missing_column` (дефолт `true`)**: `true` — код `16` выбрасывается в «/dev/null»
     **без ретрая и без DLQ**; `false` — прежний путь `Permanent` → `complete_dlq` для одиночного кадра и
     `Fallback` → одиночный DLQ для merged-группы.
+  - **Маршрутные override `drop_missing_*` (hot/reloadable, без рестарта):** глобальные флаги секции
+    `[batching]` — базовый дефолт и относятся к **startup-only** (меняются только рестартом агента).
+    Внутри блока `[routes."db.t".batching]` можно задать `drop_missing_table = false/true` и/или
+    `drop_missing_column = false/true`: `None`/отсутствие поля наследует глобальный флаг, `Some(v)`
+    переопределяет его только для этого потока (см. `RouteBatchingOverride::effective_drop_missing`;
+    поле `enabled` этого блока на drop-флаги не влияет — оно управляет лишь склейкой групп). Причём
+    override читается из **активного** `RouteSnapshot` на каждом решении по кодам `60`/`16` в прямом
+    (`run_direct`) и склеивающем (`run_coalescing`) режимах и в окне дробления: изменение маршрутного
+    `batching` через локальный reload TOML или CP-бандл меняет `bundle_hash` и вступает в силу на лету,
+    без рестарта процесса и без рестарта `DeliveryLoop`. Если таблица в CH не создана или удалена,
+    `drop_missing_table = false` на маршруте оставляет кадры на диске (WAL) в отложенном ретрае.
   - При `true` оба кода **не дробятся окном и не повторяются INSERT**: весь кадр или вся merged-группа
     терминально снимаются одним `mark_delivered_many` (ретраится только запись в WAL при сбое ack — без
     двойного счёта метрики и без повторного INSERT уже ack-нутых). WAL checkpoint проходит, кадры помечены

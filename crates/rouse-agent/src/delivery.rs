@@ -1853,6 +1853,16 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     metadata.compression = route
         .as_ref()
         .map_or(config.compression, crate::router::RouteHandle::compression);
+    let stream_name = route
+        .as_ref()
+        .map_or(metadata.stream.as_str(), |r| r.stream.as_str());
+    let (drop_missing_table, drop_missing_column) = effective_drop_flags(
+        router,
+        stream_name,
+        metadata.target,
+        config.drop_missing_table,
+        config.drop_missing_column,
+    );
     if prepared.skip_empty_insert {
         // Только проверенный пустой декодированный Arrow батч подтверждается без INSERT.
         // Сырые кадры (даже с row_count == 0) всегда отправляются в ClickHouse.
@@ -1907,8 +1917,8 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
             if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
                 if let Some(drop_reason) = missing_drop_reason(
                     ack.clickhouse_code,
-                    config.drop_missing_table,
-                    config.drop_missing_column,
+                    drop_missing_table,
+                    drop_missing_column,
                 ) {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -2004,7 +2014,7 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
             message,
         }) => {
             if let Some(drop_reason) =
-                missing_drop_reason(code, config.drop_missing_table, config.drop_missing_column)
+                missing_drop_reason(code, drop_missing_table, drop_missing_column)
             {
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -2273,6 +2283,33 @@ fn record_value_drop(
             "пакеты выброшены без DLQ по политике ошибок доставки и сняты с Outbox"
         );
     }
+}
+
+/// Эффективная пара `(drop_missing_table, drop_missing_column)` для потока: глобальные `base_*`
+/// переопределяются `RouteBatchingOverride` из **активного** живого `RouteSnapshot` (маршрутный
+/// override подхватывается на лету после `SnapshotStore::activate` без рестарта `DeliveryLoop`).
+/// Поток нормализуется от суффикса `@N` так же, как при поиске маршрута в `Router`.
+fn effective_drop_flags(
+    router: Option<&Arc<crate::router::Router>>,
+    stream: &str,
+    target: rouse_core::RouteTarget,
+    base_table: bool,
+    base_column: bool,
+) -> (bool, bool) {
+    let Some(router) = router else {
+        return (base_table, base_column);
+    };
+    let stream_name = crate::router::normalize_stream_target(stream, target)
+        .map(|(name, _)| name)
+        .unwrap_or(stream);
+    let snap = router.snapshot();
+    snap.routes
+        .streams
+        .get(stream_name)
+        .and_then(|route| route.batching.as_ref())
+        .map_or((base_table, base_column), |ov| {
+            ov.effective_drop_missing(base_table, base_column)
+        })
 }
 
 /// Причина выброса отсутствующей таблицы/колонки при включённом соответствующем флаге.
@@ -2653,11 +2690,14 @@ async fn run_value_parse_window<O: Outbox + ?Sized, E: Egress + ?Sized>(
             t.observe_delivery_attempt(attempt_started.elapsed());
         }
 
-        match classify_window_result(
-            &send_result,
+        let (drop_table, drop_col) = effective_drop_flags(
+            router,
+            route.map_or(base_metadata.stream.as_str(), |r| r.stream.as_str()),
+            base_metadata.target,
             config.drop_missing_table,
             config.drop_missing_column,
-        ) {
+        );
+        match classify_window_result(&send_result, drop_table, drop_col) {
             WindowStep::Delivered => {
                 if let Some(done) =
                     ack_delivered_window_ids(outbox, entries, pos, end, config, cancel, observers)
@@ -3444,6 +3484,16 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
     metadata.compression = route
         .as_ref()
         .map_or(config.compression, crate::router::RouteHandle::compression);
+    let stream_name = route
+        .as_ref()
+        .map_or(metadata.stream.as_str(), |r| r.stream.as_str());
+    let (drop_missing_table, drop_missing_column) = effective_drop_flags(
+        router,
+        stream_name,
+        metadata.target,
+        config.drop_missing_table,
+        config.drop_missing_column,
+    );
     if prepared.skip_empty_insert {
         // Пустой INSERT в Native ClickHouse 25.8 отклоняет с Code 62 (Empty query).
         // Подтверждаем без INSERT только реально пустой декодированный Arrow батч;
@@ -3492,8 +3542,8 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
             if !matches!(ack.status, AckStatus::Delivered | AckStatus::Cancelled) {
                 if let Some(drop_reason) = missing_drop_reason(
                     ack.clickhouse_code,
-                    config.drop_missing_table,
-                    config.drop_missing_column,
+                    drop_missing_table,
+                    drop_missing_column,
                 ) {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -3566,7 +3616,7 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
             message,
         }) => {
             if let Some(drop_reason) =
-                missing_drop_reason(code, config.drop_missing_table, config.drop_missing_column)
+                missing_drop_reason(code, drop_missing_table, drop_missing_column)
             {
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -9370,5 +9420,626 @@ mod tests {
         assert_eq!(telemetry.delivery_dropped(ValueDropReason::RouteMissing), 1);
         assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
         assert!(outbox.dlq_entries().unwrap().is_empty());
+    }
+
+    // --- Маршрутные (per-route) горячие override флагов drop_missing_table / drop_missing_column ---
+
+    struct DropFlagChMock {
+        url: String,
+        attempts: Arc<AtomicU64>,
+        cancel: CancellationToken,
+    }
+
+    impl Drop for DropFlagChMock {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl DropFlagChMock {
+        async fn start(code: u32) -> Self {
+            use http_body_util::{BodyExt, Full};
+            use hyper::{Request, Response};
+            use hyper_util::rt::TokioIo;
+            use std::convert::Infallible;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempts = Arc::new(AtomicU64::new(0));
+            let cancel = CancellationToken::new();
+            let child = cancel.child_token();
+            let att = Arc::clone(&attempts);
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        _ = child.cancelled() => break,
+                        r = listener.accept() => r,
+                    };
+                    let Ok((stream, _)) = accepted else { break };
+                    let att = Arc::clone(&att);
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(
+                            move |req: Request<hyper::body::Incoming>| {
+                                let att = Arc::clone(&att);
+                                async move {
+                                    let (parts, body) = req.into_parts();
+                                    let _ = body.collect().await;
+                                    if parts.uri.path() == "/ping" {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(200)
+                                                .body(Full::new(Bytes::from_static(b"Ok.")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    att.fetch_add(1, Ordering::Relaxed);
+                                    let (status, text): (u16, &str) = if code == 60 {
+                                        (
+                                            404,
+                                            "Code: 60. DB::Exception: Unknown table 'db.t' (UNKNOWN_TABLE)",
+                                        )
+                                    } else {
+                                        (
+                                            500,
+                                            "Code: 16. DB::Exception: No such column 'id' (NO_SUCH_COLUMN_IN_TABLE)",
+                                        )
+                                    };
+                                    Ok(Response::builder()
+                                        .status(status)
+                                        .header("x-clickhouse-exception-code", code.to_string())
+                                        .body(Full::new(Bytes::from(text)))
+                                        .unwrap())
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://{addr}"),
+                attempts,
+                cancel,
+            }
+        }
+    }
+
+    fn drop_test_stream_route(
+        endpoint: &str,
+        batching: Option<rouse_core::RouteBatchingOverride>,
+    ) -> rouse_core::StreamRoute {
+        rouse_core::StreamRoute {
+            default_pool: "default".to_owned(),
+            policy: rouse_core::ShardPolicy::Explicit,
+            shards: std::collections::BTreeMap::new(),
+            pools: [(
+                "default".to_owned(),
+                rouse_core::PoolConfig {
+                    replicas: vec![rouse_core::ReplicaConfig {
+                        endpoint: endpoint.to_owned(),
+                        weight: 1,
+                    }],
+                    compression: Compression::None,
+                    max_in_flight: 8,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            max_outbox_bytes: None,
+            max_pending_batches: None,
+            storage: rouse_core::StorageBackend::Disk,
+            push_schema: None,
+            schema_validation: false,
+            batching,
+            durability: None,
+        }
+    }
+
+    fn drop_test_snapshot(
+        generation: u64,
+        endpoint: &str,
+        streams: &[(&str, Option<rouse_core::RouteBatchingOverride>)],
+    ) -> rouse_core::RuntimeSnapshot {
+        rouse_core::RuntimeSnapshot {
+            generation: Generation(generation),
+            bundle_hash: BundleHash::ZERO,
+            routes: rouse_core::RouteSnapshot {
+                generation: Generation(generation),
+                streams: streams
+                    .iter()
+                    .map(|(name, ov)| {
+                        (
+                            (*name).to_owned(),
+                            drop_test_stream_route(endpoint, ov.clone()),
+                        )
+                    })
+                    .collect(),
+            },
+            schemas: rouse_core::SchemaSnapshot {
+                generation: Generation(generation),
+                schemas: std::collections::BTreeMap::new(),
+            },
+            transforms: Vec::new(),
+            created_at_unix_ms: generation,
+        }
+    }
+
+    async fn append_drop_test_entries(outbox: &InMemoryOutbox, stream: &str, n: usize) {
+        for i in 0..n {
+            let id = BatchId::new();
+            let body = format!("({i})");
+            outbox
+                .append(NewOutboxEntry {
+                    metadata: BatchMetadata {
+                        batch_id: id,
+                        bundle_hash: BundleHash::ZERO,
+                        schema_id: SchemaId(0),
+                        schema_generation: Generation::INITIAL,
+                        route_generation: Generation::INITIAL,
+                        stream: stream.to_owned(),
+                        target: RouteTarget::DefaultPool,
+                        format: PayloadFormat::RawBytes,
+                        compression: Compression::None,
+                        row_count: 1,
+                        uncompressed_bytes: body.len() as u64,
+                        created_at_unix_ms: 1,
+                        pinned_route: None,
+                    },
+                    payload: Bytes::from(body),
+                    durability: Durability::Relaxed,
+                    table_quota: rouse_store::TableQuota::default(),
+                    #[cfg(feature = "otel")]
+                    trace_context: None,
+                    columns: vec!["id".to_owned()],
+                    body_kind: rouse_store::BodyKind::ValuesTuples,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    fn spawn_drop_test_loop(
+        outbox: Arc<InMemoryOutbox>,
+        store: Arc<rouse_core::SnapshotStore>,
+        ch_url: &str,
+        base_table: bool,
+        base_col: bool,
+        coalesce: bool,
+    ) -> (tokio::task::JoinHandle<()>, CancellationToken, Telemetry) {
+        let cancel = CancellationToken::new();
+        let telemetry = Telemetry::new();
+        let router = Arc::new(crate::router::Router::new(
+            store,
+            crate::router::RouterConfig {
+                replica_client: crate::router::ReplicaClientConfig::DirectHttp(
+                    crate::ch_http::ClickHouseHttpConfig::new(ch_url, "default", ""),
+                ),
+                ..Default::default()
+            },
+        ));
+        let loop_ = DeliveryLoop::new_with_router(
+            outbox,
+            router,
+            DeliveryConfig {
+                compression: Compression::None,
+                idle_poll_interval: Duration::from_millis(5),
+                initial_backoff: Duration::from_millis(25),
+                max_backoff: Duration::from_millis(100),
+                drop_missing_table: base_table,
+                drop_missing_column: base_col,
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(crate::config::BatchingConfig {
+            enabled: coalesce,
+            max_rows: 100,
+            max_wait_ms: 15,
+            drop_missing_table: base_table,
+            drop_missing_column: base_col,
+            ..Default::default()
+        })
+        .with_telemetry(telemetry.clone());
+        let handle = tokio::spawn(loop_.run());
+        (handle, cancel, telemetry)
+    }
+
+    async fn wait_drop_flag(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !cond() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("таймаут ожидания: {what}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn route_drop_ov(
+        table: Option<bool>,
+        col: Option<bool>,
+    ) -> Option<rouse_core::RouteBatchingOverride> {
+        Some(rouse_core::RouteBatchingOverride {
+            drop_missing_table: table,
+            drop_missing_column: col,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn effective_drop_flags_reads_live_snapshot_and_normalizes_shard_stream() {
+        let ch_url = "http://127.0.0.1:18123";
+        let store = Arc::new(rouse_core::SnapshotStore::default());
+        store
+            .activate(
+                None,
+                drop_test_snapshot(
+                    1,
+                    ch_url,
+                    &[("db.keep_t", route_drop_ov(Some(false), Some(true)))],
+                ),
+            )
+            .unwrap();
+        let router = Arc::new(crate::router::Router::new(
+            store,
+            crate::router::RouterConfig::default(),
+        ));
+        // Суффикс шарда @0 в metadata.stream и явный target Shard(0) ссылаются на базовый маршрут.
+        assert_eq!(
+            effective_drop_flags(
+                Some(&router),
+                "db.keep_t@0",
+                RouteTarget::DefaultPool,
+                true,
+                false
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            effective_drop_flags(
+                Some(&router),
+                "db.keep_t",
+                RouteTarget::Shard(0),
+                true,
+                false
+            ),
+            (false, true)
+        );
+        // Незаданный поток или отсутствующий router -> глобальная база.
+        assert_eq!(
+            effective_drop_flags(
+                Some(&router),
+                "db.other",
+                RouteTarget::DefaultPool,
+                true,
+                false
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            effective_drop_flags(None, "db.keep_t", RouteTarget::DefaultPool, true, false),
+            (true, false)
+        );
+
+        // TOML формат `[routes."db.t".batching]` подтверждён десериализацией секции в RouteBatchingOverride.
+        let toml_val: toml::Value = toml::from_str(
+            "[routes.\"db.t\".batching]\ndrop_missing_table = false\ndrop_missing_column = false\n",
+        )
+        .unwrap();
+        let ov: rouse_core::RouteBatchingOverride = toml_val["routes"]["db.t"]["batching"]
+            .clone()
+            .try_into()
+            .unwrap();
+        assert_eq!(ov.effective_drop_missing(true, true), (false, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn route_drop_missing_table_override_vs_global_in_direct_and_coalesce() {
+        for coalesce in [false, true] {
+            // Сценарий 1: глобально drop=true, на маршруте override Some(false) -> НЕ выбрасывается, ретраится.
+            {
+                let ch = DropFlagChMock::start(60).await;
+                let store = Arc::new(rouse_core::SnapshotStore::default());
+                store
+                    .activate(
+                        None,
+                        drop_test_snapshot(
+                            1,
+                            &ch.url,
+                            &[
+                                ("db.keep_t", route_drop_ov(Some(false), None)),
+                                ("db.plain", None),
+                            ],
+                        ),
+                    )
+                    .unwrap();
+                let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+                append_drop_test_entries(&outbox, "db.keep_t", 2).await;
+                let (handle, cancel, telemetry) = spawn_drop_test_loop(
+                    Arc::clone(&outbox),
+                    Arc::clone(&store),
+                    &ch.url,
+                    true,
+                    true,
+                    coalesce,
+                );
+                // Ждём минимум 2 обращения к CH на кадр (исходная попытка + отложенный ретрай).
+                wait_drop_flag(
+                    "ретраи override=false при глобальном true",
+                    || ch.attempts.load(Ordering::Relaxed) >= 4,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let cp = outbox.checkpoint().await.unwrap();
+                assert_eq!(
+                    cp.dlq_count, 0,
+                    "coalesce={coalesce}: override=false не в DLQ"
+                );
+                assert_eq!(
+                    cp.pending_count, 2,
+                    "coalesce={coalesce}: кадры override=false живы в Outbox"
+                );
+                assert_eq!(
+                    telemetry.delivery_dropped(ValueDropReason::UnknownTable),
+                    0,
+                    "coalesce={coalesce}: unknown_table drop метрика не растёт"
+                );
+                cancel.cancel();
+                handle.await.unwrap();
+            }
+
+            // Сценарий 2: глобально drop=false, на маршруте override Some(true) -> выбрасывается в drop.
+            {
+                let ch = DropFlagChMock::start(60).await;
+                let store = Arc::new(rouse_core::SnapshotStore::default());
+                store
+                    .activate(
+                        None,
+                        drop_test_snapshot(
+                            1,
+                            &ch.url,
+                            &[
+                                ("db.drop_t", route_drop_ov(Some(true), None)),
+                                ("db.keep_t", None),
+                            ],
+                        ),
+                    )
+                    .unwrap();
+                let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+                append_drop_test_entries(&outbox, "db.drop_t", 3).await;
+                // Поток без override наследует глобальный false -> тоже остаётся ретраиться.
+                append_drop_test_entries(&outbox, "db.keep_t", 1).await;
+                let (handle, cancel, telemetry) = spawn_drop_test_loop(
+                    Arc::clone(&outbox),
+                    Arc::clone(&store),
+                    &ch.url,
+                    false,
+                    true,
+                    coalesce,
+                );
+                wait_drop_flag(
+                    "drop по override=true при глобальном false",
+                    || telemetry.delivery_dropped(ValueDropReason::UnknownTable) == 3,
+                )
+                .await;
+                wait_drop_flag(
+                    "повторный ретрай наследующего маршрута",
+                    || ch.attempts.load(Ordering::Relaxed) >= 5,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let cp = outbox.checkpoint().await.unwrap();
+                assert_eq!(cp.dlq_count, 0, "coalesce={coalesce}: drop без DLQ");
+                assert_eq!(
+                    cp.pending_count, 1,
+                    "coalesce={coalesce}: только поток без override остаётся Pending"
+                );
+                assert_eq!(telemetry.delivery_dropped(ValueDropReason::UnknownTable), 3);
+                let prom = telemetry.render_prometheus();
+                assert!(
+                    prom.contains("rouse_delivery_dropped_total{reason=\"unknown_table\"} 3"),
+                    "prometheus unknown_table=3 ожидался, coalesce={coalesce}"
+                );
+                cancel.cancel();
+                handle.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn route_drop_missing_table_hot_reload_via_snapshot_store_without_restart() {
+        for coalesce in [false, true] {
+            let ch = DropFlagChMock::start(60).await;
+            let store = Arc::new(rouse_core::SnapshotStore::default());
+            store
+                .activate(
+                    None,
+                    drop_test_snapshot(
+                        1,
+                        &ch.url,
+                        &[("db.hot_t", route_drop_ov(Some(true), None))],
+                    ),
+                )
+                .unwrap();
+            let hash1 = store.load().bundle_hash;
+            let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+            let (handle, cancel, telemetry) = spawn_drop_test_loop(
+                Arc::clone(&outbox),
+                Arc::clone(&store),
+                &ch.url,
+                true,
+                true,
+                coalesce,
+            );
+
+            // 1) Пакет 1: route override Some(true) -> выброшен в drop.
+            append_drop_test_entries(&outbox, "db.hot_t", 2).await;
+            wait_drop_flag(
+                "первый пакет выброшен до hot-reload",
+                || telemetry.delivery_dropped(ValueDropReason::UnknownTable) == 2,
+            )
+            .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while outbox.checkpoint().await.unwrap().pending_count != 0 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let attempts_after_drop = ch.attempts.load(Ordering::Relaxed);
+
+            // 2) На том же живом SnapshotStore и БЕЗ рестарта DeliveryLoop активируем gen 2 с Some(false).
+            store
+                .activate(
+                    Some(hash1),
+                    drop_test_snapshot(
+                        2,
+                        &ch.url,
+                        &[("db.hot_t", route_drop_ov(Some(false), None))],
+                    ),
+                )
+                .unwrap();
+            let hash2 = store.load().bundle_hash;
+            assert_ne!(
+                hash1, hash2,
+                "bundle_hash обязан измениться от route batching"
+            );
+
+            append_drop_test_entries(&outbox, "db.hot_t", 2).await;
+            // Второй пакет должен уйти в ретрай (несколько попыток INSERT) и остаться Pending.
+            wait_drop_flag(
+                "второй пакет ретраится после hot-reload override=false",
+                || ch.attempts.load(Ordering::Relaxed) >= attempts_after_drop + 4,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let cp = outbox.checkpoint().await.unwrap();
+            assert_eq!(
+                telemetry.delivery_dropped(ValueDropReason::UnknownTable),
+                2,
+                "coalesce={coalesce}: после hot-reload override=false второй пакет НЕ выброшен"
+            );
+            assert_eq!(cp.pending_count, 2);
+            assert_eq!(cp.dlq_count, 0);
+
+            // 3) Обратный hot-reload gen 3: override снова None -> наследует глобальный true, кадры снимаются.
+            store
+                .activate(
+                    Some(hash2),
+                    drop_test_snapshot(3, &ch.url, &[("db.hot_t", None)]),
+                )
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while telemetry.delivery_dropped(ValueDropReason::UnknownTable) != 4 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "coalesce={coalesce}: третий пакет обязан выброситься после отката override"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let cp = outbox.checkpoint().await.unwrap();
+            assert_eq!(cp.pending_count, 0);
+            assert_eq!(cp.dlq_count, 0);
+
+            cancel.cancel();
+            handle.await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn route_drop_missing_column_override_vs_global_in_direct_and_coalesce() {
+        for coalesce in [false, true] {
+            // Глобально drop_column=true: override Some(false) отменяет выброс (уходит в прежний путь DLQ),
+            // поток без override выбрасывается по unknown_column.
+            {
+                let ch = DropFlagChMock::start(16).await;
+                let store = Arc::new(rouse_core::SnapshotStore::default());
+                store
+                    .activate(
+                        None,
+                        drop_test_snapshot(
+                            1,
+                            &ch.url,
+                            &[
+                                ("db.col_keep", route_drop_ov(None, Some(false))),
+                                ("db.col_drop", None),
+                            ],
+                        ),
+                    )
+                    .unwrap();
+                let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+                append_drop_test_entries(&outbox, "db.col_keep", 2).await;
+                append_drop_test_entries(&outbox, "db.col_drop", 2).await;
+                let (handle, cancel, telemetry) = spawn_drop_test_loop(
+                    Arc::clone(&outbox),
+                    Arc::clone(&store),
+                    &ch.url,
+                    true,
+                    true,
+                    coalesce,
+                );
+                wait_drop_flag(
+                    "override=false по 16 уходит не-drop путём, наследник выброшен",
+                    || telemetry.delivery_dropped(ValueDropReason::UnknownColumn) == 2,
+                )
+                .await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while outbox.checkpoint().await.unwrap().dlq_count != 2 {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let cp = outbox.checkpoint().await.unwrap();
+                assert_eq!(cp.pending_count, 0);
+                assert_eq!(cp.dlq_count, 2);
+                assert_eq!(
+                    telemetry.delivery_dropped(ValueDropReason::UnknownColumn),
+                    2
+                );
+                assert_eq!(telemetry.delivery_dropped(ValueDropReason::UnknownTable), 0);
+                cancel.cancel();
+                handle.await.unwrap();
+            }
+
+            // Глобально drop_column=false, на маршруте override Some(true) -> код 16 выбрасывается в drop.
+            {
+                let ch = DropFlagChMock::start(16).await;
+                let store = Arc::new(rouse_core::SnapshotStore::default());
+                store
+                    .activate(
+                        None,
+                        drop_test_snapshot(
+                            1,
+                            &ch.url,
+                            &[("db.col_drop", route_drop_ov(None, Some(true)))],
+                        ),
+                    )
+                    .unwrap();
+                let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+                append_drop_test_entries(&outbox, "db.col_drop", 2).await;
+                let (handle, cancel, telemetry) = spawn_drop_test_loop(
+                    Arc::clone(&outbox),
+                    Arc::clone(&store),
+                    &ch.url,
+                    true,
+                    false,
+                    coalesce,
+                );
+                wait_drop_flag(
+                    "override=true по 16 выбрасывает вопреки глобальному false",
+                    || telemetry.delivery_dropped(ValueDropReason::UnknownColumn) == 2,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let cp = outbox.checkpoint().await.unwrap();
+                assert_eq!(cp.dlq_count, 0);
+                assert_eq!(cp.pending_count, 0);
+                assert_eq!(
+                    telemetry.delivery_dropped(ValueDropReason::UnknownColumn),
+                    2
+                );
+                cancel.cancel();
+                handle.await.unwrap();
+            }
+        }
     }
 }

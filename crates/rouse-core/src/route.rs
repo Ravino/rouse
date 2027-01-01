@@ -191,9 +191,34 @@ pub struct RouteBatchingOverride {
     /// Максимальное время ожидания кадра в группе в миллисекундах (`Some(v)` с `v > 0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Маршрутное переопределение `batching.drop_missing_table` (reloadable): при `None`
+    /// используется глобальная настройка `batching.drop_missing_table`; при `Some(v)` переопределяет
+    /// её для этого потока/таблицы; `false` означает не выбрасывать кадры при ошибке отсутствия
+    /// таблицы CH (код `60`), а откладывать ретрай на диске (WAL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_missing_table: Option<bool>,
+    /// Маршрутное переопределение `batching.drop_missing_column` (reloadable): при `None`
+    /// используется глобальная настройка `batching.drop_missing_column`; при `Some(v)` переопределяет
+    /// её для этого потока/таблицы; `false` означает не выбрасывать кадры при ошибке отсутствия
+    /// колонки CH (код `16`) сразу по флагу (для кода `16` далее действует общая ошибочная политика).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_missing_column: Option<bool>,
 }
 
 impl RouteBatchingOverride {
+    /// Возвращает эффективную пару `(drop_missing_table, drop_missing_column)`.
+    ///
+    /// Каждое поле независимо берётся по правилу `field.unwrap_or(base)` — точно так же,
+    /// как `max_rows`/`max_bytes`/`max_wait_ms` поверх глобального `[batching]`.
+    /// Поле `enabled` этой структуры управляет только склейкой post-WAL групп и НЕ отключает
+    /// остальные поля override: при `enabled == Some(false)` заданные `drop_missing_*` применяются.
+    pub fn effective_drop_missing(&self, base_table: bool, base_column: bool) -> (bool, bool) {
+        (
+            self.drop_missing_table.unwrap_or(base_table),
+            self.drop_missing_column.unwrap_or(base_column),
+        )
+    }
+
     fn validate(&self, stream: &str) -> Result<(), RouteError> {
         for (field, value) in [
             ("batching.max_rows", self.max_rows),
@@ -1780,6 +1805,7 @@ mod tests {
                 max_rows: Some(500),
                 max_bytes: Some(1 << 20),
                 max_wait_ms: Some(25),
+                ..RouteBatchingOverride::default()
             });
         }
         snap.validate().unwrap();
@@ -1869,6 +1895,85 @@ mod tests {
         assert!(
             err.to_string().contains("повторяющийся ключ маршрута"),
             "неожиданный текст ошибки: {err}"
+        );
+    }
+
+    #[test]
+    fn route_batching_drop_missing_override_inheritance_and_enabled_semantics() {
+        // (а) None наследует базу в обе стороны.
+        let empty = RouteBatchingOverride::default();
+        assert_eq!(empty.effective_drop_missing(true, false), (true, false));
+        assert_eq!(empty.effective_drop_missing(false, true), (false, true));
+
+        // (б) Асимметричная база и частичный Some: table и column не переставляются местами.
+        let only_table_false = RouteBatchingOverride {
+            drop_missing_table: Some(false),
+            ..RouteBatchingOverride::default()
+        };
+        assert_eq!(
+            only_table_false.effective_drop_missing(true, false),
+            (false, false)
+        );
+        assert_eq!(
+            only_table_false.effective_drop_missing(false, true),
+            (false, true)
+        );
+        let only_col_false = RouteBatchingOverride {
+            drop_missing_column: Some(false),
+            ..RouteBatchingOverride::default()
+        };
+        assert_eq!(
+            only_col_false.effective_drop_missing(true, true),
+            (true, false)
+        );
+        assert_eq!(
+            only_col_false.effective_drop_missing(false, false),
+            (false, false)
+        );
+
+        // (в) enabled = Some(false) управляет только склейкой и не гасит drop_missing override
+        // (как и для max_rows/max_wait_ms, которые берутся через unwrap_or независимо от enabled).
+        let direct_with_drop = RouteBatchingOverride {
+            enabled: Some(false),
+            max_rows: Some(10),
+            drop_missing_table: Some(false),
+            drop_missing_column: Some(true),
+            ..RouteBatchingOverride::default()
+        };
+        assert_eq!(
+            direct_with_drop.effective_drop_missing(true, false),
+            (false, true)
+        );
+        let direct_inherit = RouteBatchingOverride {
+            enabled: Some(false),
+            ..RouteBatchingOverride::default()
+        };
+        assert_eq!(
+            direct_inherit.effective_drop_missing(false, true),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn route_batching_drop_missing_omitted_in_json() {
+        // (г) Без новых полей сериализация побайтово совпадает со старым набором полей.
+        let legacy_fields = RouteBatchingOverride {
+            enabled: Some(false),
+            max_rows: Some(500),
+            max_bytes: Some(1 << 20),
+            max_wait_ms: Some(25),
+            drop_missing_table: None,
+            drop_missing_column: None,
+        };
+        let json = String::from_utf8(serde_json::to_vec(&legacy_fields).unwrap()).unwrap();
+        assert!(!json.contains("drop_missing"));
+        assert_eq!(
+            json,
+            "{\"enabled\":false,\"max_rows\":500,\"max_bytes\":1048576,\"max_wait_ms\":25}"
+        );
+        assert_eq!(
+            serde_json::to_string(&RouteBatchingOverride::default()).unwrap(),
+            "{}"
         );
     }
 }
