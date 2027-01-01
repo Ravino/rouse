@@ -1524,4 +1524,88 @@ mod tests {
             .expect("shutdown завис при полном канале событий");
         assert!(state.committed.lock().unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn actor_ignores_stale_revoke_finished_after_reassign() {
+        let (backend, state) = MockBackend::new();
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(1, &[0, 1])))
+            .unwrap();
+        let gen1 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 1, получено {other:?}"),
+        };
+        assert_eq!(gen1.generation, 1);
+
+        // Начинаем revoke [p0, p1]: токен отзыва получен агентом, но решение ещё не принято.
+        reb_tx
+            .send(ContextRebalance::Revoke(vec![partition(0), partition(1)]))
+            .unwrap();
+        let revocation = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(token)) => token,
+            other => panic!("ожидался Revoked, получено {other:?}"),
+        };
+
+        // До завершения старого revoke приходит новое назначение тех же партиций (gen 2).
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[0, 1])))
+            .unwrap();
+        let gen2 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 2, получено {other:?}"),
+        };
+        assert_eq!(gen2.generation, 2);
+
+        // Запоздалый RevokeFinished от старого отзыва не должен снимать с назначения
+        // партиции, которые уже активно переназначены новым поколением.
+        revocation.complete(RevocationOutcome::Appended);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let unassigned = state.unassigned.lock().unwrap();
+        assert!(
+            unassigned.is_empty(),
+            "запоздалый RevokeFinished вызвал incremental_unassign переназначенных партиций: {unassigned:?}"
+        );
+        drop(unassigned);
+        source.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn actor_resumes_callback_paused_partitions_on_assign() {
+        let (backend, state) = MockBackend::new();
+        // Состояние после base_consumer.pause(tpl) в rebalance-callback (backend.rs):
+        // партиции уже стоят на паузе в librdkafka, но ActorState.agent_paused о них не знает.
+        backend
+            .pause(&[partition(0), partition(1)])
+            .expect("pause в моке не падает");
+        let (reb_tx, reb_rx) = mpsc::unbounded_channel();
+        let source =
+            RdkafkaKafkaSource::spawn(backend, test_config(), reb_rx, CancellationToken::new());
+
+        reb_tx
+            .send(ContextRebalance::Assigned(assignment(2, &[0, 1])))
+            .unwrap();
+        let gen2 = match source.next_event().await.unwrap().unwrap() {
+            KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(a)) => a,
+            other => panic!("ожидалось Assigned gen 2, получено {other:?}"),
+        };
+        assert_eq!(gen2.generation, 2);
+
+        // При новом назначении партиции вне agent_paused обязаны быть возобновлены,
+        // иначе librdkafka оставит их на паузе навсегда.
+        let mut resumed: Vec<KafkaPartition> = state
+            .resumed
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        resumed.sort_by_key(|p| p.partition);
+        assert_eq!(resumed, vec![partition(0), partition(1)]);
+        source.shutdown().await;
+    }
 }
