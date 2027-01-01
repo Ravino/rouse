@@ -41,7 +41,7 @@ pub enum ChErrorClass {
 }
 
 /// Причина терминального выброса пакета в «/dev/null» (`rouse_delivery_dropped_total`).
-/// Лейбл строго ограничен пятью статическими значениями — без кодов CH и `batch_id`.
+/// Лейбл строго ограничен шестью статическими значениями — без кодов CH и `batch_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueDropReason {
     /// Ошибка разбора значения / синтаксиса VALUES (коды CH 6 и 62).
@@ -54,16 +54,19 @@ pub enum ValueDropReason {
     UnknownTable,
     /// `No such column` (код CH 16) при включённом `drop_missing_column`.
     UnknownColumn,
+    /// Поток отсутствует в текущем живом конфиге маршрутов агента.
+    RouteMissing,
 }
 
 impl ValueDropReason {
     /// Все допустимые значения label `reason`.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ParseValue,
         Self::ParseJson,
         Self::TruncatedBinary,
         Self::UnknownTable,
         Self::UnknownColumn,
+        Self::RouteMissing,
     ];
 
     pub const fn index(self) -> usize {
@@ -73,6 +76,7 @@ impl ValueDropReason {
             Self::TruncatedBinary => 2,
             Self::UnknownTable => 3,
             Self::UnknownColumn => 4,
+            Self::RouteMissing => 5,
         }
     }
 
@@ -83,6 +87,7 @@ impl ValueDropReason {
             Self::TruncatedBinary => "truncated_binary",
             Self::UnknownTable => "unknown_table",
             Self::UnknownColumn => "unknown_column",
+            Self::RouteMissing => "route_missing",
         }
     }
 
@@ -173,7 +178,7 @@ struct TelemetryInner {
     delivery_attempt_duration: Histogram,
     delivery_native_dropped: [Counter; 4],
     delivery_native_accepted: Counter,
-    delivery_dropped: [Counter; 5],
+    delivery_dropped: [Counter; 6],
 
     wal_pending_batches: Gauge,
     wal_pending_bytes: Gauge,
@@ -1525,6 +1530,44 @@ pub use sr_metrics::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_drop_reason_route_missing_is_sixth_bounded_label() {
+        assert_eq!(ValueDropReason::ALL.len(), 6);
+        assert_eq!(ValueDropReason::RouteMissing.index(), 5);
+        assert_eq!(ValueDropReason::RouteMissing.as_str(), "route_missing");
+        for (expected_idx, reason) in ValueDropReason::ALL.iter().enumerate() {
+            assert_eq!(
+                reason.index(),
+                expected_idx,
+                "индекс reason должен совпадать с позицией"
+            );
+        }
+        for (i, a) in ValueDropReason::ALL.iter().enumerate() {
+            for b in &ValueDropReason::ALL[i + 1..] {
+                assert_ne!(a.as_str(), b.as_str(), "имена reason уникальны");
+            }
+        }
+        let telemetry = Telemetry::new();
+        telemetry.inc_delivery_dropped_by(ValueDropReason::RouteMissing, 3);
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::RouteMissing), 3);
+        let out = telemetry.render_prometheus();
+        assert!(
+            out.contains("rouse_delivery_dropped_total{reason=\"route_missing\"} 3"),
+            "метрика route_missing должна рендериться с шестью reason: {out}"
+        );
+        for reason in ValueDropReason::ALL {
+            let needle = format!(
+                "rouse_delivery_dropped_total{{reason=\"{}\"}}",
+                reason.as_str()
+            );
+            assert_eq!(
+                out.lines().filter(|l| l.starts_with(&needle)).count(),
+                1,
+                "ровно одна серия метрики для {needle}"
+            );
+        }
+    }
 
     #[test]
     fn histogram_renders_cumulative_buckets_and_plus_inf() {

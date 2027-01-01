@@ -336,63 +336,62 @@ impl IngressCore {
         };
         let mut table_quota = TableQuota::default();
         let mut durability = self.config.durability;
-        if !snapshot.routes.streams.is_empty() {
-            #[cfg(feature = "clickhouse")]
-            {
-                // На admission сразу фиксируем выбранный пул, бакет и конфигурацию реплик в WAL:
-                // retry после любого числа reload и рестарта процесса не пересчитывает маршрут.
-                let pinned =
-                    crate::router::resolve_pinned_route(&snapshot.routes, &metadata, &payload)
-                        .map_err(|err| {
-                            self.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
-                            if let Some(t) = &telemetry {
-                                t.inc_ingress_rejected();
-                            }
-                            IngestError::Invalid(format!("маршрут отклонён: {err}"))
-                        })?;
-                metadata.pinned_route = Some(pinned);
-            }
-            #[cfg(not(feature = "clickhouse"))]
-            {
-                let pool = snapshot
-                    .routes
-                    .resolve_admission(&metadata.stream, metadata.target)
-                    .map_err(|e| {
-                        self.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
-                        if let Some(t) = &telemetry {
-                            t.inc_ingress_rejected();
-                        }
-                        IngestError::Invalid(format!("маршрут отклонён: {e}"))
-                    })?;
-                let pool_id = match metadata.target {
-                    RouteTarget::DefaultPool => snapshot.routes.streams[&metadata.stream]
-                        .default_pool
-                        .clone(),
-                    RouteTarget::Shard(shard) => {
-                        snapshot.routes.streams[&metadata.stream].shards[&shard].clone()
+        // Маршрут разрешается безусловно по живому снапшоту: нет потока/шарда в `routes` —
+        // отказ клиенту до WAL, без fallback на пустой конфиг или дефолтный пул.
+        #[cfg(feature = "clickhouse")]
+        {
+            // На admission сразу фиксируем выбранный пул, бакет и конфигурацию реплик в WAL:
+            // retry после любого числа reload и рестарта процесса не пересчитывает маршрут.
+            let pinned = crate::router::resolve_pinned_route(&snapshot.routes, &metadata, &payload)
+                .map_err(|err| {
+                    self.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+                    if let Some(t) = &telemetry {
+                        t.inc_ingress_rejected();
                     }
-                };
-                metadata.pinned_route = Some(rouse_core::PinnedRoute {
-                    pool_id,
-                    bucket: None,
-                    pool: pool.clone(),
-                });
-            }
-            // Квоты читаются из того же `RouteSnapshot`, что и `pinned_route`: маршрут и лимит
-            // применяются атомарно для поколения бандла и подхватываются при hot-reload.
-            if let Ok(stream_name) = normalize_quota_stream(&metadata.stream, metadata.target)
-                && let Some(route) = snapshot.routes.streams.get(stream_name)
-            {
-                table_quota = TableQuota {
-                    max_outbox_bytes: route.max_outbox_bytes,
-                    max_pending_batches: route.max_pending_batches,
-                };
-                durability = effective_durability(route.durability, self.config.durability);
-            }
-            metadata.bundle_hash = snapshot.bundle_hash;
-            metadata.route_generation = snapshot.routes.generation;
-            metadata.schema_generation = snapshot.schemas.generation;
+                    IngestError::Invalid(format!("маршрут отклонён: {err}"))
+                })?;
+            metadata.pinned_route = Some(pinned);
         }
+        #[cfg(not(feature = "clickhouse"))]
+        {
+            let pool = snapshot
+                .routes
+                .resolve_admission(&metadata.stream, metadata.target)
+                .map_err(|e| {
+                    self.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+                    if let Some(t) = &telemetry {
+                        t.inc_ingress_rejected();
+                    }
+                    IngestError::Invalid(format!("маршрут отклонён: {e}"))
+                })?;
+            let pool_id = match metadata.target {
+                RouteTarget::DefaultPool => snapshot.routes.streams[&metadata.stream]
+                    .default_pool
+                    .clone(),
+                RouteTarget::Shard(shard) => {
+                    snapshot.routes.streams[&metadata.stream].shards[&shard].clone()
+                }
+            };
+            metadata.pinned_route = Some(rouse_core::PinnedRoute {
+                pool_id,
+                bucket: None,
+                pool: pool.clone(),
+            });
+        }
+        // Квоты читаются из того же `RouteSnapshot`, что и `pinned_route`: маршрут и лимит
+        // применяются атомарно для поколения бандла и подхватываются при hot-reload.
+        if let Ok(stream_name) = normalize_quota_stream(&metadata.stream, metadata.target)
+            && let Some(route) = snapshot.routes.streams.get(stream_name)
+        {
+            table_quota = TableQuota {
+                max_outbox_bytes: route.max_outbox_bytes,
+                max_pending_batches: route.max_pending_batches,
+            };
+            durability = effective_durability(route.durability, self.config.durability);
+        }
+        metadata.bundle_hash = snapshot.bundle_hash;
+        metadata.route_generation = snapshot.routes.generation;
+        metadata.schema_generation = snapshot.schemas.generation;
         if metadata.uncompressed_bytes == 0 {
             metadata.uncompressed_bytes = payload.len() as u64;
         }
@@ -1256,6 +1255,214 @@ mod durability_tests {
             0
         );
 
+        wal.shutdown().await.unwrap();
+    }
+
+    fn empty_routes_snapshot(generation: Generation) -> RuntimeSnapshot {
+        let mut snap = snapshot_with(generation, None, None);
+        snap.routes.streams.clear();
+        snap
+    }
+
+    #[tokio::test]
+    async fn empty_routes_from_start_rejects_admission_with_zero_pending() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(WalConfig::new(dir.path(), 64 << 20))
+            .await
+            .unwrap();
+        let store = Arc::new(SnapshotStore::new(empty_routes_snapshot(
+            Generation::INITIAL,
+        )));
+        assert!(store.load().routes.streams.is_empty());
+        let metrics = Arc::new(IngressMetrics::default());
+        let core = IngressCore::new(
+            OutboxRouter::from_disk(wal.clone()),
+            store,
+            IngressConfig::default(),
+            metrics.clone(),
+        );
+        let err = core
+            .submit(metadata_for("db.events"), Bytes::from_static(b"payload"))
+            .await
+            .expect_err("при пустых routes admission обязан вернуть Invalid, а не 202");
+        assert!(
+            matches!(err, IngestError::Invalid(ref m) if m.contains("маршрут отклонён")),
+            "получено {err:?}"
+        );
+        assert_eq!(metrics.rejected_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.accepted_total.load(Ordering::Relaxed), 0);
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 0);
+        assert!(
+            wal.read(
+                rouse_store::OutboxCursor::default(),
+                rouse_store::ReadLimits {
+                    max_entries: 10,
+                    max_bytes: 1 << 20,
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_live_routes_reject_admission_even_with_old_pinned_route() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(WalConfig::new(dir.path(), 64 << 20))
+            .await
+            .unwrap();
+        let store = Arc::new(SnapshotStore::new(snapshot_with(
+            Generation::INITIAL,
+            None,
+            None,
+        )));
+        let metrics = Arc::new(IngressMetrics::default());
+        let telemetry = crate::telemetry::Telemetry::new();
+        metrics.attach_telemetry(telemetry.clone());
+        let core = IngressCore::new(
+            OutboxRouter::from_disk(wal.clone()),
+            Arc::clone(&store),
+            IngressConfig {
+                durability: Durability::Relaxed,
+                ..IngressConfig::default()
+            },
+            metrics.clone(),
+        );
+
+        // Пока маршрут в живом конфиге есть — кадр принимается и получает pinned_route.
+        let accepted = core
+            .submit(metadata_for("db.events"), Bytes::from_static(b"ok-1"))
+            .await
+            .expect("живой маршрут должен принимать пакет");
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 1);
+
+        // Маршрут удалили из живого конфига (streams пуст) — даже старый pinned_route не спасает.
+        store
+            .activate(None, empty_routes_snapshot(Generation::INITIAL.next()))
+            .unwrap();
+        let mut stale_meta = metadata_for("db.events");
+        stale_meta.pinned_route = accepted_pinned_route(&wal, accepted.batch_id).await;
+        assert!(stale_meta.pinned_route.is_some());
+        let err = core
+            .submit(stale_meta, Bytes::from_static(b"must-drop"))
+            .await
+            .expect_err("пустой живой routes обязан отклонять admission");
+        assert!(
+            matches!(err, IngestError::Invalid(ref m) if m.contains("маршрут отклонён")),
+            "ожидался Invalid('маршрут отклонён ...'), получено {err:?}"
+        );
+        assert_eq!(metrics.rejected_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.accepted_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            wal.checkpoint().await.unwrap().pending_count,
+            1,
+            "отклонённый пакет не должен попадать в Outbox/WAL"
+        );
+        assert_eq!(
+            wal.read(
+                rouse_store::OutboxCursor::default(),
+                rouse_store::ReadLimits {
+                    max_entries: 10,
+                    max_bytes: 1 << 20,
+                }
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+
+        // С самого старта пустой живой конфиг (без первичного маршрута) — тоже отказ и 0 записей.
+        store
+            .activate(None, empty_routes_snapshot(Generation(10)))
+            .unwrap();
+        let err = core
+            .submit(
+                metadata_for("db.events"),
+                Bytes::from_static(b"must-drop-2"),
+            )
+            .await
+            .expect_err("при изначально пустом routes пакет не принимается");
+        assert!(matches!(err, IngestError::Invalid(_)));
+        assert_eq!(metrics.rejected_total.load(Ordering::Relaxed), 2);
+        assert!(
+            telemetry
+                .render_prometheus()
+                .lines()
+                .any(|l| l.starts_with("rouse_ingress_rejected_total ") && l.ends_with(" 2"))
+        );
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 1);
+        wal.shutdown().await.unwrap();
+    }
+
+    async fn accepted_pinned_route(
+        wal: &WalOutbox,
+        batch_id: BatchId,
+    ) -> Option<rouse_core::PinnedRoute> {
+        let entries = wal
+            .read(
+                rouse_store::OutboxCursor::default(),
+                rouse_store::ReadLimits {
+                    max_entries: 10,
+                    max_bytes: 1 << 20,
+                },
+            )
+            .await
+            .ok()?;
+        entries
+            .into_iter()
+            .find(|e| e.metadata.batch_id == batch_id)
+            .and_then(|e| e.metadata.pinned_route)
+    }
+
+    #[tokio::test]
+    async fn unknown_shard_on_live_route_rejected_before_wal() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(WalConfig::new(dir.path(), 64 << 20))
+            .await
+            .unwrap();
+        let mut snap = snapshot_with(Generation::INITIAL, None, None);
+        if let Some(route) = snap.routes.streams.get_mut("db.events") {
+            route.shards.insert(1, "default".to_owned());
+        }
+        let store = Arc::new(SnapshotStore::new(snap));
+        let metrics = Arc::new(IngressMetrics::default());
+        let core = IngressCore::new(
+            OutboxRouter::from_disk(wal.clone()),
+            store,
+            IngressConfig::default(),
+            metrics.clone(),
+        );
+
+        let mut explicit_shard = metadata_for("db.events");
+        explicit_shard.target = RouteTarget::Shard(99);
+        for meta in [explicit_shard, metadata_for("db.events@99")] {
+            let err = core
+                .submit(meta, Bytes::from_static(b"shard-data"))
+                .await
+                .expect_err("неизвестный шард должен отклоняться до WAL");
+            assert!(
+                matches!(err, IngestError::Invalid(ref m) if m.contains("маршрут отклонён")),
+                "ожидался Invalid маршрут отклонён, получено {err:?}"
+            );
+        }
+        assert_eq!(metrics.rejected_total.load(Ordering::Relaxed), 2);
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 0);
+
+        // Валидный шард 1 по-прежнему принимается.
+        let mut valid_shard = metadata_for("db.events");
+        valid_shard.target = RouteTarget::Shard(1);
+        let ok = core
+            .submit(valid_shard, Bytes::from_static(b"shard-1"))
+            .await
+            .expect("известный шард принимается");
+        assert!(ok.sequence >= 1);
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 1);
         wal.shutdown().await.unwrap();
     }
 }

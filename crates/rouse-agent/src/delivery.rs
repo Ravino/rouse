@@ -55,7 +55,8 @@ static NATIVE_DROP_LOG_WINDOW_SEC: [AtomicU64; 4] = [
 ];
 
 /// Окна rate-limit логов выброшенных в «/dev/null» мусорных пакетов доставки: 1 строка/с на `reason`.
-static VALUE_DROP_LOG_WINDOW_SEC: [AtomicU64; 5] = [
+static VALUE_DROP_LOG_WINDOW_SEC: [AtomicU64; 6] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -1733,6 +1734,42 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
     }
 
     let DeliveryObservers { telemetry, .. } = observers;
+    if let Some(router) = router {
+        let mut missing: Vec<&OutboxEntry> = Vec::new();
+        let mut live: Vec<OutboxEntry> = Vec::new();
+        for entry in entries {
+            if has_live_route(router, &entry.metadata) {
+                live.push(entry.clone());
+            } else {
+                missing.push(entry);
+            }
+        }
+        if !missing.is_empty() {
+            let missing_ids: Vec<BatchId> = missing.iter().map(|e| e.metadata.batch_id).collect();
+            let first_missing = missing[0];
+            let completion = drop_route_missing_entries(
+                outbox,
+                &missing_ids,
+                first_missing.sequence,
+                &first_missing.metadata.stream,
+                config,
+                cancel,
+                observers,
+            )
+            .await;
+            if live.is_empty() || completion != EntryCompletion::Delivered {
+                return from_entry_completion(completion);
+            }
+            // Страховка для смешанного юнита: снятые кадры помечаем resolved_ids, чтобы цикл
+            // убрал их из pending_ids, а кадры живых потоков ушли в штатный одиночный Fallback.
+            *split_out = Some(SplitProgress {
+                resolved_ids: missing_ids,
+                unresolved_ids: live.iter().map(|e| e.metadata.batch_id).collect(),
+                min_unresolved_sequence: live.iter().map(|e| e.sequence).min().unwrap_or(0),
+            });
+            return UnitCompletion::Fallback(live);
+        }
+    }
     let route = if let Some(router) = router {
         let (route_meta, route_payload): (&BatchMetadata, &[u8]) = match &pre_encoded {
             Some(data) if data.metadata.pinned_route.is_some() => {
@@ -2374,6 +2411,42 @@ async fn drop_missing_entries<O: Outbox + ?Sized>(
         let first_id = batch_ids.first().copied().unwrap_or_else(BatchId::new);
         let count = u64::try_from(batch_ids.len()).unwrap_or(u64::MAX);
         record_value_drop(observers, reason, first_id, first_sequence, count, code);
+    }
+    completion
+}
+
+/// Поток кадра присутствует в текущем живом снапшоте маршрутов (без учёта `pinned_route` из WAL).
+fn has_live_route(router: &crate::router::Router, metadata: &BatchMetadata) -> bool {
+    crate::router::normalize_stream_target(&metadata.stream, metadata.target)
+        .ok()
+        .is_some_and(|(stream, _)| router.has_live_stream(stream))
+}
+
+/// Терминально снимает кадры с маршрутом, удалённым из живого конфига, в «чёрную дыру»:
+/// только `mark_delivered_many` через [`ack_dropped_value_ids`] (ретрай WAL-ack без INSERT),
+/// без `complete_dlq`/DLQ и без учёта в доставленных. Метрика `route_missing` — после ack Outbox.
+async fn drop_route_missing_entries<O: Outbox + ?Sized>(
+    outbox: &O,
+    batch_ids: &[BatchId],
+    first_sequence: u64,
+    stream: &str,
+    config: &DeliveryConfig,
+    cancel: &CancellationToken,
+    observers: DeliveryObservers<'_>,
+) -> EntryCompletion {
+    let completion = ack_dropped_value_ids(outbox, batch_ids, config, cancel, observers).await;
+    if completion == EntryCompletion::Delivered && !batch_ids.is_empty() {
+        let count = u64::try_from(batch_ids.len()).unwrap_or(u64::MAX);
+        if let Some(t) = observers.telemetry {
+            t.inc_delivery_dropped_by(ValueDropReason::RouteMissing, count);
+        }
+        tracing::warn!(
+            batch_id = %batch_ids[0],
+            sequence = first_sequence,
+            stream = %stream,
+            dropped_count = batch_ids.len(),
+            "маршрут отсутствует в живом конфиге: пакеты сняты с Outbox без вставки и DLQ"
+        );
     }
     completion
 }
@@ -3309,6 +3382,20 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
 
     let DeliveryObservers { telemetry, .. } = observers;
     let batch_id = entry.metadata.batch_id;
+    if let Some(router) = router
+        && !has_live_route(router, &entry.metadata)
+    {
+        return drop_route_missing_entries(
+            outbox,
+            std::slice::from_ref(&batch_id),
+            entry.sequence,
+            &entry.metadata.stream,
+            config,
+            cancel,
+            observers,
+        )
+        .await;
+    }
     let route = if let Some(router) = router {
         match router.resolve_batch(&entry.metadata, &entry.payload) {
             Ok(route) => {
@@ -8898,5 +8985,390 @@ mod tests {
             0,
             "повторный /ping OK не будит кадр досрочно"
         );
+    }
+
+    struct EndpointRecordingEgress {
+        endpoint: String,
+        sent: Arc<Mutex<Vec<(String, BatchId)>>>,
+    }
+
+    impl Egress for EndpointRecordingEgress {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((self.endpoint.clone(), batch.metadata.batch_id));
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                1,
+            ))
+        }
+    }
+
+    fn live_stream_route(pool_id: &str, endpoint: &str) -> rouse_core::StreamRoute {
+        rouse_core::StreamRoute {
+            default_pool: pool_id.to_owned(),
+            policy: rouse_core::ShardPolicy::Explicit,
+            shards: std::collections::BTreeMap::new(),
+            pools: std::collections::BTreeMap::from([(
+                pool_id.to_owned(),
+                rouse_core::PoolConfig {
+                    replicas: vec![rouse_core::ReplicaConfig {
+                        endpoint: endpoint.to_owned(),
+                        weight: 1,
+                    }],
+                    compression: Compression::None,
+                    max_in_flight: 4,
+                },
+            )]),
+            max_outbox_bytes: None,
+            max_pending_batches: None,
+            storage: StorageBackend::Disk,
+            push_schema: None,
+            schema_validation: false,
+            batching: None,
+            durability: None,
+        }
+    }
+
+    fn live_routes_snapshot(
+        generation: u64,
+        streams: &[(&str, rouse_core::StreamRoute)],
+    ) -> rouse_core::RuntimeSnapshot {
+        rouse_core::RuntimeSnapshot {
+            generation: Generation(generation),
+            bundle_hash: BundleHash::ZERO,
+            routes: rouse_core::RouteSnapshot {
+                generation: Generation(generation),
+                streams: streams
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            },
+            schemas: rouse_core::SchemaSnapshot {
+                generation: Generation(generation),
+                schemas: std::collections::BTreeMap::new(),
+            },
+            transforms: Vec::new(),
+            created_at_unix_ms: 1,
+        }
+    }
+
+    fn router_with_recording_replicas(
+        store: Arc<rouse_core::SnapshotStore>,
+        sent: &Arc<Mutex<Vec<(String, BatchId)>>>,
+    ) -> Arc<crate::router::Router> {
+        let sent_for_factory = Arc::clone(sent);
+        let factory: Arc<crate::router::ReplicaClientFactory> =
+            Arc::new(move |replica: &rouse_core::ReplicaConfig, _| {
+                let endpoint = replica.endpoint.clone();
+                let sent = Arc::clone(&sent_for_factory);
+                let egress: Arc<dyn crate::router::DynEgress> =
+                    Arc::new(EndpointRecordingEgress { endpoint, sent });
+                Ok(egress)
+            });
+        Arc::new(crate::router::Router::with_client_factory(
+            store,
+            crate::router::RouterConfig::default(),
+            factory,
+        ))
+    }
+
+    fn raw_row_entry(
+        stream: &str,
+        id: BatchId,
+        pin_from: &rouse_core::RouteSnapshot,
+    ) -> NewOutboxEntry {
+        let mut metadata = meta(id);
+        metadata.stream = stream.to_owned();
+        metadata.format = PayloadFormat::RowBinary;
+        metadata.pinned_route = crate::router::resolve_pinned_route(pin_from, &metadata, b"r").ok();
+        NewOutboxEntry {
+            metadata,
+            payload: Bytes::from_static(b"row-payload"),
+            durability: Durability::Relaxed,
+            table_quota: TableQuota::default(),
+            #[cfg(feature = "otel")]
+            trace_context: None,
+            columns: Vec::new(),
+            body_kind: BodyKind::Standard,
+        }
+    }
+
+    async fn wait_outbox_drained(outbox: &InMemoryOutbox) {
+        for _ in 0..200 {
+            let pending = outbox.checkpoint().await.unwrap().pending_count;
+            if pending == 0 {
+                // Даём возможному фоновому повтору задачи тоже исполниться (не должен).
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("Outbox не опустел за отведённое время");
+    }
+
+    #[tokio::test]
+    async fn removed_live_route_is_dropped_without_egress_or_dlq_in_direct_and_coalescing() {
+        for coalescing in [false, true] {
+            let pin_snap = live_routes_snapshot(
+                1,
+                &[(
+                    "db.removed_t",
+                    live_stream_route("default", "http://old-pool:8123"),
+                )],
+            );
+            let store = Arc::new(rouse_core::SnapshotStore::new(live_routes_snapshot(
+                2,
+                &[(
+                    "db.alive_t",
+                    live_stream_route("default", "http://alive-pool:8123"),
+                )],
+            )));
+            let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+            let id1 = BatchId::new();
+            let id2 = BatchId::new();
+            let e1 = raw_row_entry("db.removed_t", id1, &pin_snap.routes);
+            assert!(e1.metadata.pinned_route.is_some());
+            // Второй кадр — legacy без pinned_route: раньше завис бы в RouteSnapshotUnavailable/Pending.
+            let mut e2 = raw_row_entry("db.removed_t", id2, &pin_snap.routes);
+            e2.metadata.pinned_route = None;
+            e2.metadata.route_generation = Generation(99);
+            e2.metadata.bundle_hash = BundleHash::from_bytes([7u8; 32]);
+            outbox.append(e1).await.unwrap();
+            outbox.append(e2).await.unwrap();
+
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let router = router_with_recording_replicas(store, &sent);
+            let telemetry = Telemetry::new();
+            let cancel = CancellationToken::new();
+            let cfg = DeliveryConfig {
+                idle_poll_interval: Duration::from_millis(5),
+                initial_backoff: Duration::from_millis(1),
+                ..Default::default()
+            };
+            let loop_ = DeliveryLoop::new_with_router(outbox.clone(), router, cfg, cancel.clone())
+                .unwrap()
+                .with_coalesce(crate::config::BatchingConfig {
+                    enabled: coalescing,
+                    max_rows: 2,
+                    max_wait_ms: 10,
+                    ..Default::default()
+                })
+                .with_telemetry(telemetry.clone());
+            let stats = loop_.stats();
+            let handle = tokio::spawn(loop_.run());
+
+            wait_outbox_drained(&outbox).await;
+            cancel.cancel();
+            handle.await.unwrap();
+
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                0,
+                "coalescing={coalescing}: кадры удалённого маршрута не должны уходить в egress/старый pinned пул"
+            );
+            assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+            assert!(
+                outbox.dlq_entries().unwrap().is_empty(),
+                "DLQ должен быть пуст"
+            );
+            assert_eq!(stats.dlq(), 0);
+            assert_eq!(
+                stats.delivered(),
+                0,
+                "снятие в чёрную дыру не считается вставкой в CH"
+            );
+            assert_eq!(
+                telemetry.delivery_dropped(ValueDropReason::RouteMissing),
+                2,
+                "coalescing={coalescing}: route_missing должен вырасти ровно на число кадров (2)"
+            );
+            for other in ValueDropReason::ALL {
+                if other != ValueDropReason::RouteMissing {
+                    assert_eq!(telemetry.delivery_dropped(other), 0);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_route_delivers_normally_with_pinned_route_and_ignores_removed_sibling() {
+        // pinned_route указывает на старый пул old_pool, живой маршрут db.alive_t — на new_pool.
+        let mut pin_snap = live_routes_snapshot(
+            1,
+            &[(
+                "db.alive_t",
+                live_stream_route("old_pool", "http://old-pool:8123"),
+            )],
+        );
+        let store = Arc::new(rouse_core::SnapshotStore::new(live_routes_snapshot(
+            2,
+            &[(
+                "db.alive_t",
+                live_stream_route("new_pool", "http://new-pool:8123"),
+            )],
+        )));
+        // Закреплённый маршрут для db.removed_t (которого уже нет в живом снапшоте).
+        pin_snap.routes.streams.insert(
+            "db.removed_t".to_owned(),
+            live_stream_route("old_pool", "http://removed-pool:8123"),
+        );
+
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let alive_ids = [BatchId::new(), BatchId::new()];
+        for id in alive_ids {
+            outbox
+                .append(raw_row_entry("db.alive_t", id, &pin_snap.routes))
+                .await
+                .unwrap();
+        }
+        let removed_id = BatchId::new();
+        outbox
+            .append(raw_row_entry("db.removed_t", removed_id, &pin_snap.routes))
+            .await
+            .unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let router = router_with_recording_replicas(Arc::clone(&store), &sent);
+        let telemetry = Telemetry::new();
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new_with_router(
+            outbox.clone(),
+            router,
+            DeliveryConfig {
+                idle_poll_interval: Duration::from_millis(5),
+                initial_backoff: Duration::from_millis(1),
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(no_coalesce())
+        .with_telemetry(telemetry.clone());
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+        wait_outbox_drained(&outbox).await;
+        cancel.cancel();
+        handle.await.unwrap();
+
+        {
+            let recorded = sent.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                2,
+                "оба кадра живого маршрута доставлены ровно по разу"
+            );
+            for id in alive_ids {
+                assert!(
+                    recorded
+                        .iter()
+                        .any(|(ep, bid)| ep == "http://old-pool:8123" && *bid == id),
+                    "живой маршрут сохраняет прежний pinned_route пул old-pool: {recorded:?}"
+                );
+            }
+            assert!(
+                !recorded.iter().any(|(_, bid)| *bid == removed_id),
+                "кадр удалённого маршрута не отправлялся"
+            );
+        }
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+        assert!(outbox.dlq_entries().unwrap().is_empty());
+        assert_eq!(stats.delivered(), 2);
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::RouteMissing), 1);
+    }
+
+    #[tokio::test]
+    async fn deliver_unit_mixed_group_drops_only_missing_stream_entries() {
+        let store = Arc::new(rouse_core::SnapshotStore::new(live_routes_snapshot(
+            2,
+            &[(
+                "db.alive_t",
+                live_stream_route("default", "http://alive-pool:8123"),
+            )],
+        )));
+        let pin_snap = live_routes_snapshot(
+            1,
+            &[
+                (
+                    "db.alive_t",
+                    live_stream_route("default", "http://alive-pool:8123"),
+                ),
+                (
+                    "db.removed_t",
+                    live_stream_route("default", "http://removed-pool:8123"),
+                ),
+            ],
+        );
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let removed_id = BatchId::new();
+        let alive_id = BatchId::new();
+        let removed = raw_row_entry("db.removed_t", removed_id, &pin_snap.routes);
+        let alive = raw_row_entry("db.alive_t", alive_id, &pin_snap.routes);
+        outbox.append(removed.clone()).await.unwrap();
+        outbox.append(alive.clone()).await.unwrap();
+        let entries = [
+            outbox
+                .read(
+                    rouse_store::OutboxCursor::default(),
+                    ReadLimits {
+                        max_entries: 10,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|e| e.metadata.batch_id == removed_id)
+                .unwrap(),
+            outbox
+                .read(
+                    rouse_store::OutboxCursor::default(),
+                    ReadLimits {
+                        max_entries: 10,
+                        max_bytes: 1 << 20,
+                    },
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|e| e.metadata.batch_id == alive_id)
+                .unwrap(),
+        ];
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let router = router_with_recording_replicas(store, &sent);
+        let telemetry = Telemetry::new();
+        let stats = DeliveryStats::default();
+        let cancel = CancellationToken::new();
+        let mut split_out = None;
+        let completion = deliver_unit(
+            &*outbox,
+            &*Arc::new(MockEgress::default()),
+            Some(&router),
+            DeliverUnitBatch {
+                entries: &entries,
+                pre_encoded: None,
+                is_merged: true,
+            },
+            &DeliveryConfig::default(),
+            &cancel,
+            DeliveryObservers {
+                stats: &stats,
+                telemetry: Some(&telemetry),
+            },
+            &mut split_out,
+        )
+        .await;
+        assert!(
+            matches!(completion, UnitCompletion::Fallback(ref f) if f.len() == 1 && f[0].metadata.batch_id == alive_id)
+        );
+        let progress = split_out.expect("resolved_ids снятых кадров должны быть переданы в учёт");
+        assert_eq!(progress.resolved_ids, vec![removed_id]);
+        assert_eq!(progress.unresolved_ids, vec![alive_id]);
+        assert_eq!(telemetry.delivery_dropped(ValueDropReason::RouteMissing), 1);
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+        assert!(outbox.dlq_entries().unwrap().is_empty());
     }
 }

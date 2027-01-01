@@ -911,3 +911,64 @@ async fn grpc_ingest_enforces_transport_concurrency_and_decoding_limits() {
     assert_eq!(entries.len(), 1);
     wal.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn http_admission_rejects_stream_missing_from_live_routes_before_wal() {
+    let mut harness = TestHarness::start(1 << 20, None).await;
+    // 1. Поток отсутствует в непустых живых routes -> HTTP 400 и пустой WAL.
+    // `values` формат проходит нормализацию passthrough независимо от наличия маршрута.
+    let (status, _, body) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.absent"), ("x-rouse-format", "values")],
+        b"(1,'missing-route')",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        String::from_utf8_lossy(&body).contains("маршрут отклонён"),
+        "ожидалось тело ошибки маршрута, получено: {}",
+        String::from_utf8_lossy(&body)
+    );
+    {
+        let wal = harness.wal.as_ref().unwrap();
+        assert_eq!(wal.checkpoint().await.unwrap().pending_count, 0);
+    }
+
+    // 2. Базовый поток валиден -> 202, затем маршрут удаляют из живого конфига (routes пуст) -> 400 без записи.
+    let (ok_status, _, _) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events"), ("x-rouse-format", "values")],
+        b"(1,'alive-before-remove')",
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::ACCEPTED);
+
+    let mut empty_snap = test_snapshot();
+    empty_snap.generation = Generation(99);
+    empty_snap.routes.generation = Generation(99);
+    empty_snap.routes.streams.clear();
+    empty_snap.bundle_hash = empty_snap.compute_bundle_hash().unwrap();
+    harness.store.activate(None, empty_snap).unwrap();
+
+    let (after_status, _, after_body) = http_post(
+        harness.http_addr,
+        "/v1/batches",
+        &[("x-rouse-table", "db.events"), ("x-rouse-format", "values")],
+        b"(1,'after-route-removed')",
+    )
+    .await;
+    assert_eq!(after_status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&after_body).contains("маршрут отклонён"));
+
+    let wal = harness.wal.take().unwrap();
+    let entries = wal
+        .read(OutboxCursor::default(), ReadLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1, "отклонённые кадры не попадают в WAL");
+    assert_eq!(wal.checkpoint().await.unwrap().pending_count, 1);
+    harness.servers.take().unwrap().shutdown().await;
+    wal.shutdown().await.unwrap();
+}

@@ -97,12 +97,40 @@ async fn metrics_endpoint_exports_all_required_series_and_classes() {
     let store = Arc::new(rouse_core::SnapshotStore::default());
 
     // Активируем поколение 1 и фиксируем одну ошибку активации.
+    // В живом routes добавлен минимальный маршрут db.t: admission принимает только потоки живого конфига.
+    let minimal_route = rouse_core::StreamRoute {
+        default_pool: "default".to_owned(),
+        policy: rouse_core::ShardPolicy::Explicit,
+        shards: Default::default(),
+        pools: [(
+            "default".to_owned(),
+            rouse_core::PoolConfig {
+                replicas: vec![rouse_core::ReplicaConfig {
+                    endpoint: "http://127.0.0.1:8123".to_owned(),
+                    weight: 1,
+                }],
+                compression: Compression::None,
+                max_in_flight: 4,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        max_outbox_bytes: None,
+        max_pending_batches: None,
+        storage: rouse_core::StorageBackend::Disk,
+        push_schema: None,
+        schema_validation: false,
+        batching: None,
+        durability: None,
+    };
+    let mut bootstrap_streams = std::collections::BTreeMap::new();
+    bootstrap_streams.insert("db.t".to_owned(), minimal_route);
     let snap = RuntimeSnapshot {
         generation: Generation(1),
         bundle_hash: BundleHash::ZERO,
         routes: rouse_core::RouteSnapshot {
             generation: Generation(1),
-            streams: Default::default(),
+            streams: bootstrap_streams,
         },
         schemas: rouse_core::SchemaSnapshot {
             generation: Generation(1),

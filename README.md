@@ -916,13 +916,20 @@ ID схемы передаётся заголовком `X-Rouse-Schema-Id` (HTT
     группы); ошибка парсинга на окне ≥2 → деление окна пополам на той же `pos`; на окне из 1 кадра → выброс
     этого кадра. `dedup_token` подкуска детерминирован по отсортированным исходным `batch_id`.
 - **Метрика выбросов и rate-limit логов:** единый счётчик
-  `rouse_delivery_dropped_total{reason="..."}` с пятью фиксированными значениями `reason` (без `batch_id`
+  `rouse_delivery_dropped_total{reason="..."}` с шестью фиксированными значениями `reason` (без `batch_id`
   и кодов в labels): `parse_value` (6/62), `parse_json` (26/27), `truncated_binary` (32/33),
-  `unknown_table` (60 при `drop_missing_table=true`), `unknown_column` (16 при `drop_missing_column=true`).
+  `unknown_table` (60 при `drop_missing_table=true`), `unknown_column` (16 при `drop_missing_column=true`),
+  `route_missing` (маршрут отсутствует в живом конфиге агента).
+  Маршрут считается существующим только при наличии потока в текущем активном снапшоте маршрутов агента:
+  если маршрута нет в живом конфиге, новый пакет отклоняется на admission до записи в WAL (`HTTP 400` /
+  `InvalidArgument` без `202`), а уже принятый ранее кадр из WAL при доставке снимается с Outbox через
+  `mark_delivered_many` в «чёрную дыру» — без отправки в ClickHouse, без ретрая и без записи в DLQ (счётчик
+  `route_missing` растёт строго после ack Outbox). Если же маршрут в живом конфиге есть, доставка по
+  закреплённому `pinned_route` и политика ретраев/`drop_missing_table`/`drop_missing_column` не меняются.
   Счётчик инкрементируется на **число выброшенных кадров (пакетов)** (например, снятие группы из 20 кадров
   целиком даёт +20, а не +1 за группу) и строго **после успешного ack Outbox**. Лог выброса с `batch_id`,
   `reason`, `dropped_count` и `clickhouse_code` ограничен не чаще 1 строки/с на каждый `reason` (CAS-окна
-  по всем пяти значениям).
+  по всем значениям, кроме событийного `route_missing` без rate-limit окна).
 - **Остальные временные/настроечные ошибки → экспоненциальный отложенный ретрай без занятия слота:**
   `Backpressure` (`Too many parts`, 429), `Transient` (таймауты 159, сетевые/5xx, `HTTP 503`), а также
   `code 242` (`TABLE_IS_READ_ONLY`, флагами не управляется — всегда ретрай) и `Max query size exceeded`

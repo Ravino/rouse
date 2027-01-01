@@ -512,6 +512,14 @@ impl Router {
         self.store.load_full()
     }
 
+    /// Проверяет наличие потока (без суффикса `@N`) в текущем живом снапшоте маршрутов.
+    ///
+    /// Не смотрит в `pinned_route` из WAL, закэшированные пулы или закреплённые старые
+    /// поколения снапшотов: удалённый из активного конфига маршрут сразу даёт `false`.
+    pub fn has_live_stream(&self, stream: &str) -> bool {
+        self.store.load().routes.streams.contains_key(stream)
+    }
+
     /// Разрешает маршрут батча по закреплённому `pinned_route` из WAL или по снэпшоту
     /// исходного поколения (для legacy-записей без `pinned_route`).
     pub fn resolve_batch(
@@ -1445,6 +1453,27 @@ mod tests {
         assert!(
             with_hysteresis * 2 < without_hysteresis,
             "гистерезис обязан подавлять шумовые изменения весов: with={with_hysteresis} without={without_hysteresis}"
+        );
+    }
+
+    #[test]
+    fn has_live_stream_tracks_only_active_snapshot_not_pools_or_pins() {
+        let store = Arc::new(SnapshotStore::new(snapshot_with_streams(vec![(
+            "db.t",
+            stream_route("pa", &[(1, "pb")], &[("pa", "http://a:8123")]),
+        )])));
+        let router = Router::new(Arc::clone(&store), RouterConfig::default());
+        assert!(router.has_live_stream("db.t"));
+        assert!(!router.has_live_stream("db.missing"));
+        // Формируем кэш пулов — он не должен влиять на has_live_stream после удаления маршрута.
+        let _ = router.resolve("db.t", RouteTarget::DefaultPool, None);
+        let mut next = snapshot_with_streams(Vec::new());
+        next.generation = Generation(2);
+        next.routes.generation = Generation(2);
+        store.activate(None, next).unwrap();
+        assert!(
+            !router.has_live_stream("db.t"),
+            "удалённый из живого снапшота поток не должен воскрешаться из кэша пулов"
         );
     }
 

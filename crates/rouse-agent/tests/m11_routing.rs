@@ -860,7 +860,7 @@ async fn retry_after_reload_uses_pinned_snapshot_generation() {
 }
 
 #[tokio::test]
-async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool() {
+async fn seventy_reloads_keep_pinned_batch_when_stream_live_and_removal_drops_it() {
     use rouse_agent::ingress::{IngressCore, IngressMetrics};
     use rouse_store::{WalConfig, WalOutbox};
 
@@ -918,43 +918,27 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
         created_at_unix_ms: 1,
         pinned_route: None,
     };
-    core.submit(meta, sample_ipc(1)).await.unwrap();
+    core.submit(meta.clone(), sample_ipc(1)).await.unwrap();
 
-    // 70 горячих reload: пул переключён на node_b, а в последнем поколении поток удалён вовсе.
-    for generation in 2..=71 {
-        let snap = if generation < 71 {
-            snapshot(
-                generation,
-                StreamRoute {
-                    storage: rouse_core::StorageBackend::Disk,
-                    push_schema: None,
-                    default_pool: "pb".into(),
-                    policy: ShardPolicy::Explicit,
-                    shards: BTreeMap::new(),
-                    pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
-                    max_outbox_bytes: None,
-                    max_pending_batches: None,
-                    schema_validation: false,
-                    batching: None,
-                    durability: None,
-                },
-            )
-        } else {
-            RuntimeSnapshot {
-                generation: Generation(generation),
-                bundle_hash: BundleHash::ZERO,
-                routes: rouse_core::RouteSnapshot {
-                    generation: Generation(generation),
-                    streams: BTreeMap::new(),
-                },
-                schemas: SchemaSnapshot {
-                    generation: Generation(generation),
-                    schemas: BTreeMap::new(),
-                },
-                transforms: Vec::new(),
-                created_at_unix_ms: 0,
-            }
-        };
+    // 69 горячих reload (2..=70): пул переключён на node_b, но поток db.events ЕСТЬ в живом конфиге —
+    // принятый ранее кадр обязан доехать по закреплённому pinned_route в исходный пул node_a.
+    for generation in 2..=70 {
+        let snap = snapshot(
+            generation,
+            StreamRoute {
+                storage: rouse_core::StorageBackend::Disk,
+                push_schema: None,
+                default_pool: "pb".into(),
+                policy: ShardPolicy::Explicit,
+                shards: BTreeMap::new(),
+                pools: BTreeMap::from([("pb".into(), pool_of(&node_b.url, 1))]),
+                max_outbox_bytes: None,
+                max_pending_batches: None,
+                schema_validation: false,
+                batching: None,
+                durability: None,
+            },
+        );
         store.activate(None, snap).unwrap();
     }
 
@@ -974,7 +958,7 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
     )
     .unwrap();
     let stats = loop_.stats();
-    tokio::spawn(loop_.run());
+    let handle = tokio::spawn(loop_.run());
 
     for _ in 0..200 {
         if stats.delivered() == 1 {
@@ -990,9 +974,67 @@ async fn seventy_reloads_and_stream_removal_keep_admitted_batch_on_original_pool
         "Compression::None пула обязан отключать глобальный Zstd"
     );
     assert!(node_b.captured().is_empty());
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+    // Второй кадр принят при живом маршруте (пин на текущий пул pb/node_b), затем маршрут удалён
+    // из живого конфига (поколение 71, `streams` пуст) — кадр снимается с Outbox без вставки и DLQ.
+    let mut second_meta = meta.clone();
+    second_meta.batch_id = BatchId::new();
+    core.submit(second_meta, sample_ipc(2)).await.unwrap();
+    assert_eq!(wal.checkpoint().await.unwrap().pending_count, 1);
+
+    let removed_snap = RuntimeSnapshot {
+        generation: Generation(71),
+        bundle_hash: BundleHash::ZERO,
+        routes: rouse_core::RouteSnapshot {
+            generation: Generation(71),
+            streams: BTreeMap::new(),
+        },
+        schemas: SchemaSnapshot {
+            generation: Generation(1),
+            schemas: BTreeMap::new(),
+        },
+        transforms: Vec::new(),
+        created_at_unix_ms: 0,
+    };
+    store.activate(None, removed_snap).unwrap();
+
+    let cancel2 = CancellationToken::new();
+    let loop2 = DeliveryLoop::new_with_router(
+        Arc::new(wal.clone()),
+        Arc::clone(&router),
+        DeliveryConfig {
+            max_concurrency: 2,
+            initial_backoff: Duration::from_millis(10),
+            idle_poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        },
+        cancel2.clone(),
+    )
+    .unwrap();
+    let handle2 = tokio::spawn(loop2.run());
+
+    for _ in 0..200 {
+        if wal.checkpoint().await.unwrap().pending_count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        wal.checkpoint().await.unwrap().pending_count,
+        0,
+        "кадр удалённого маршрута должен сняться с Outbox, а не зависнуть"
+    );
+    assert_eq!(node_a.captured().len(), 1);
+    assert!(
+        node_b.captured().is_empty(),
+        "кадр удалённого потока не должен попасть ни в старый, ни в новый пул"
+    );
     assert!(wal.dlq_entries().await.unwrap().is_empty());
 
-    cancel.cancel();
+    cancel2.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle2).await;
     router.shutdown();
     wal.shutdown().await.unwrap();
 }
