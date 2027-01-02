@@ -593,9 +593,10 @@ pub fn classify_clickhouse_error(
 
     // Code 252 бывает двух принципиально разных видов:
     // - `Too many partitions for single INSERT block` — детерминированный отказ блока (>100 партиций),
-    //   CH не записал ни одного part'а; оставляем Backpressure как транспортный класс, а решение
-    //   о fallback (merged) или DLQ (одиночный) принимает `delivery` по точной подстроке сообщения;
-    // - `Too many parts (...)` — временная нагрузка на мержи, обычный Backpressure retry.
+    //   CH не записал ни одного part'а; оставляем Backpressure, а разрез по строкам/кадрам решает
+    //   `delivery` по предикату `is_too_many_partitions_block`;
+    // - `Too many parts (...)` — временная нагрузка на мержи, обычный Backpressure с отложенным
+    //   экспоненциальным повтором в `delivery` (без разреза по строкам и без DLQ).
     if backpressure_code || backpressure_msg {
         return EgressError::Backpressure {
             retry_after: Duration::from_millis(250),
@@ -903,6 +904,16 @@ mod tests {
         let err = classify_clickhouse_error(400, Some(252), parts_msg);
         assert!(!err.is_too_many_partitions_block());
         assert!(matches!(err, EgressError::Backpressure { .. }));
+
+        for parts_text in [
+            "Code: 252. DB::Exception: Too many parts (100006) in all partitions in total in table 'm_db.t_part252'",
+            "Code: 252. DB::Exception: Too many parts: more than 300 active parts in partition",
+            "Code: 252. DB::Exception: TOO_MANY_PARTS without details",
+        ] {
+            let err = classify_clickhouse_error(400, Some(252), parts_text.to_owned());
+            assert!(matches!(err, EgressError::Backpressure { .. }));
+            assert!(!err.is_too_many_partitions_block());
+        }
 
         // Сообщение `Too many parts` внутри `backpressure_msg` не перехватывает partitions-вариант.
         let err = classify_clickhouse_error(

@@ -239,8 +239,7 @@ impl EgressError {
     pub fn is_too_many_partitions_block(&self) -> bool {
         matches!(
             self,
-            Self::Backpressure { reason, .. }
-                if reason.contains("Too many partitions for single INSERT block")
+            Self::Backpressure { reason, .. } if is_partition_block_252_message(reason)
         )
     }
 
@@ -277,6 +276,23 @@ pub fn is_value_parse_failure(code: Option<u32>, message: &str) -> bool {
         Some(62) => !message.contains("Max query size exceeded"),
         _ => false,
     }
+}
+
+/// Признак текста Code 252 о превышении лимита партиций одного INSERT-блока
+/// (`Too many partitions for single INSERT block` либо `Too many partitions` + `INSERT block`).
+/// Сообщения `Too many parts ...` (превышение числа частей, временная нагрузка на мержи)
+/// сюда намеренно не относятся, даже если в тексте встречается `more than`.
+pub fn is_partition_block_252_message(message: &str) -> bool {
+    !message.contains("Too many parts")
+        && message.contains("Too many partitions")
+        && message.contains("INSERT block")
+}
+
+/// Признак Code 252, который НЕ является лимитом партиций одного INSERT-блока
+/// (`Too many parts ...` и любой прочий Code 252): такие ошибки повторяются отложенно
+/// с экспоненциальным backoff без разреза по строкам и без DLQ.
+pub fn is_non_partition_code_252(code: Option<u32>, message: &str) -> bool {
+    code == Some(252) && !is_partition_block_252_message(message)
 }
 
 /// Ошибки CH, которые НЕ являются мусором и НЕ уходят в DLQ, а повторяются отложенно:
@@ -390,6 +406,33 @@ mod tests {
             reason: "CH http=500 code=Some(252): Too many partitions for single INSERT block (more than 100)".into(),
         };
         assert!(partitions.is_too_many_partitions_block());
+        assert!(!is_non_partition_code_252(
+            Some(252),
+            &partitions.to_string()
+        ));
+
+        for parts_text in [
+            "Code: 252. DB::Exception: Too many parts (100006) in all partitions in total in table 'm_db.t_part252'",
+            "Code: 252. DB::Exception: Too many parts (300). Merges are processing significantly slower than inserts",
+            "Code: 252. DB::Exception: Too many parts: more than 300 active parts in partition",
+        ] {
+            assert!(!is_partition_block_252_message(parts_text));
+            assert!(is_non_partition_code_252(Some(252), parts_text));
+            assert!(!is_non_partition_code_252(Some(60), parts_text));
+            let err = EgressError::Backpressure {
+                retry_after: Duration::from_millis(250),
+                reason: parts_text.to_owned(),
+            };
+            assert!(!err.is_too_many_partitions_block());
+            assert!(matches!(err, EgressError::Backpressure { .. }));
+        }
+
+        let variant = EgressError::Backpressure {
+            retry_after: Duration::from_millis(250),
+            reason: "CH code=Some(252): Too many partitions (more than 50) in INSERT block".into(),
+        };
+        assert!(variant.is_too_many_partitions_block());
+
         let permanent = EgressError::Permanent {
             http_status: Some(500),
             code: Some(252),

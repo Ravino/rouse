@@ -7,7 +7,7 @@
 //!   а не общий склеенный `payload` группы) и только для форматов с реальными границами строк
 //!   (`FORMAT Values` кортежи, `JSONEachRow` строки, декодированный `Arrow RecordBatch`,
 //!   многоблочный `Native` по границам блоков). Нерезаемые/однострочные тела возвращают `None`,
-//!   и вызывающий применяет прежний безопасный путь (`complete_dlq` по Code 252);
+//!   и вызывающий применяет прежний путь для нерезаемого лимита партиций блока (`complete_dlq`);
 //! - цель размера — `<= N` строк на кусок, где `N` парсится из текста ошибки CH (`max(1, N)`,
 //!   при отсутствии числа или `0` — запасной `100`): интервалы строк `[start, end)` длиннее `N`
 //!   делятся пополам без HTTP-отправки заведомо непроходного куска, интервалы `<= N` доставляются
@@ -29,6 +29,7 @@
 //!   и получает новый `query_id` на попытку через `EgressBatch::new`.
 
 use super::*;
+use crate::egress::{is_non_partition_code_252, is_partition_block_252_message};
 use arrow_array::RecordBatch;
 use rouse_codec::native_scan::{
     NativeColumnInput, NativeDataRef, NativeScanResult, build_native_block,
@@ -46,9 +47,13 @@ const MAX_LEAF_252_ATTEMPTS: u32 = 3;
 /// Извлекает лимит `N` партиций из текста ошибки CH вида
 /// `Too many partitions for single INSERT block (more than 100). The limit is controlled by ...`.
 ///
-/// Поддерживает также форму `more than (100)`; возвращает `None`, если числа после `more than` нет
+/// Поддерживает также форму `more than (100)`; возвращает `None`, если сообщение относится
+/// к `Too many parts` (в т.ч. с подстрокой `more than` внутри), числа после `more than` нет
 /// или оно не помещается в `u64`. Значение `0` возвращается как `Some(0)` (нормализуется вызывающим).
 pub(super) fn parse_max_partitions_from_err(message: &str) -> Option<u64> {
+    if message.contains("Too many parts") {
+        return None;
+    }
     const KEY: &str = "more than";
     let mut search_from = 0usize;
     while let Some(pos) = message[search_from..].find(KEY) {
@@ -458,15 +463,20 @@ async fn send_row_slice<E: Egress + ?Sized>(
                             return SliceStep::ParseFail(ack.clickhouse_code);
                         }
                         if ack.clickhouse_code == Some(252)
-                            && ack
-                                .message
-                                .contains("Too many partitions for single INSERT block")
+                            && is_partition_block_252_message(&ack.message)
                         {
                             Some((
                                 None,
                                 ChErrorClass::Backpressure,
                                 "too_many_partitions_block",
                                 true,
+                            ))
+                        } else if is_non_partition_code_252(ack.clickhouse_code, &ack.message) {
+                            Some((
+                                None,
+                                ChErrorClass::Backpressure,
+                                "too_many_parts_backpressure",
+                                false,
                             ))
                         } else if ack.status == AckStatus::Retryable
                             || is_deferred_retry_ch_error(ack.clickhouse_code, &ack.message)
@@ -511,7 +521,14 @@ async fn send_row_slice<E: Egress + ?Sized>(
                     if is_value_parse_failure(code, &message) {
                         return SliceStep::ParseFail(code);
                     }
-                    if is_deferred_retry_ch_error(code, &message) {
+                    if is_non_partition_code_252(code, &message) {
+                        Some((
+                            None,
+                            ChErrorClass::Backpressure,
+                            "too_many_parts_backpressure",
+                            false,
+                        ))
+                    } else if is_deferred_retry_ch_error(code, &message) {
                         Some((None, ChErrorClass::Transient, "deferred_retry", false))
                     } else {
                         return SliceStep::Permanent {
@@ -761,6 +778,18 @@ mod tests {
         assert_eq!(partition_row_target("more than 0"), 100);
         assert_eq!(partition_row_target("(more than 1)"), 1);
         assert_eq!(partition_row_target("(more than 7)"), 7);
+
+        for parts_msg in [
+            "Code: 252. DB::Exception: Too many parts (100006) in all partitions in total in table 'm_db.t_part252'",
+            "Code: 252. DB::Exception: Too many parts (300). Merges are processing significantly slower than inserts",
+            "Code: 252. DB::Exception: Too many parts: more than 250 parts in one partition",
+        ] {
+            assert_eq!(parse_max_partitions_from_err(parts_msg), None);
+            assert_eq!(
+                partition_row_target(parts_msg),
+                DEFAULT_MAX_PARTITIONS as usize
+            );
+        }
     }
 
     #[test]

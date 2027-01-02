@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::egress::{
     Egress, EgressBatch, EgressError, EgressTarget, InsertFormat, is_deferred_retry_ch_error,
-    is_value_parse_failure,
+    is_non_partition_code_252, is_value_parse_failure,
 };
 use crate::telemetry::{ChErrorClass, Telemetry, ValueDropReason};
 
@@ -1949,6 +1949,17 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         note_deferred_retry(observers, None, config, &delivery, "transient");
                     return UnitCompletion::Pending { retry_after: delay };
                 }
+                // Code 252 кроме лимита партиций INSERT-блока (Too many parts и прочий 252):
+                // отложенный экспоненциальный ретрай без сплита и без DLQ (как при недоступности CH).
+                if is_non_partition_code_252(ack.clickhouse_code, &ack.message) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                    }
+                    delivery.set_error("too_many_parts_deferred_retry");
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "backpressure");
+                    return UnitCompletion::Pending { retry_after: delay };
+                }
                 if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
                     delivery.set_error("value_parse_ack");
                     return handle_unit_value_parse(
@@ -2041,6 +2052,14 @@ async fn deliver_unit<O: Outbox + ?Sized, E: Egress + ?Sized>(
                 }
                 delivery.set_error("deferred_retry_permanent");
                 let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
+                return UnitCompletion::Pending { retry_after: delay };
+            }
+            if is_non_partition_code_252(code, &message) {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                }
+                delivery.set_error("too_many_parts_deferred_retry");
+                let delay = note_deferred_retry(observers, None, config, &delivery, "backpressure");
                 return UnitCompletion::Pending { retry_after: delay };
             }
             if is_value_parse_failure(code, &message) {
@@ -2529,6 +2548,12 @@ fn classify_window_result(
                         class: ChErrorClass::Transient,
                     };
                 }
+                if is_non_partition_code_252(ack.clickhouse_code, &ack.message) {
+                    return WindowStep::Retry {
+                        retry_after: None,
+                        class: ChErrorClass::Backpressure,
+                    };
+                }
                 if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
                     return WindowStep::ParseFail(ack.clickhouse_code);
                 }
@@ -2556,6 +2581,11 @@ fn classify_window_result(
                 WindowStep::Retry {
                     retry_after: None,
                     class: ChErrorClass::Transient,
+                }
+            } else if is_non_partition_code_252(*code, message) {
+                WindowStep::Retry {
+                    retry_after: None,
+                    class: ChErrorClass::Backpressure,
                 }
             } else if is_value_parse_failure(*code, message) {
                 WindowStep::ParseFail(*code)
@@ -3317,10 +3347,33 @@ async fn send_split_node<E: Egress + ?Sized>(
             Ok(ack) => match ack.status {
                 AckStatus::Delivered => return NodeStep::Delivered,
                 AckStatus::Permanent => {
-                    if let Some(t) = telemetry {
-                        t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                    if is_non_partition_code_252(ack.clickhouse_code, &ack.message) {
+                        if let Some(t) = telemetry {
+                            t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                        }
+                        match retry_or_stop(
+                            attempt,
+                            config,
+                            cancel,
+                            observers,
+                            None,
+                            delivery,
+                            "backpressure",
+                        )
+                        .await
+                        {
+                            RetryDecision::Continue => {}
+                            RetryDecision::Cancelled => return NodeStep::Cancelled,
+                            RetryDecision::Exhausted => {
+                                return NodeStep::Exhausted { retry_after: None };
+                            }
+                        }
+                    } else {
+                        if let Some(t) = telemetry {
+                            t.inc_delivery_ch_error(ChErrorClass::Permanent);
+                        }
+                        return NodeStep::Unresolvable;
                     }
-                    return NodeStep::Unresolvable;
                 }
                 AckStatus::Cancelled => return NodeStep::Cancelled,
                 AckStatus::Retryable => {
@@ -3346,6 +3399,30 @@ async fn send_split_node<E: Egress + ?Sized>(
                     }
                 }
             },
+            Err(EgressError::Permanent {
+                ref code,
+                ref message,
+                ..
+            }) if is_non_partition_code_252(*code, message) => {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                }
+                match retry_or_stop(
+                    attempt,
+                    config,
+                    cancel,
+                    observers,
+                    None,
+                    delivery,
+                    "backpressure",
+                )
+                .await
+                {
+                    RetryDecision::Continue => {}
+                    RetryDecision::Cancelled => return NodeStep::Cancelled,
+                    RetryDecision::Exhausted => return NodeStep::Exhausted { retry_after: None },
+                }
+            }
             Err(EgressError::Permanent { .. }) => {
                 if let Some(t) = telemetry {
                     t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -3567,6 +3644,15 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                         note_deferred_retry(observers, None, config, &delivery, "transient");
                     return EntryCompletion::Pending { retry_after: delay };
                 }
+                if is_non_partition_code_252(ack.clickhouse_code, &ack.message) {
+                    if let Some(t) = telemetry {
+                        t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                    }
+                    delivery.set_error("too_many_parts_deferred_retry");
+                    let delay =
+                        note_deferred_retry(observers, None, config, &delivery, "backpressure");
+                    return EntryCompletion::Pending { retry_after: delay };
+                }
                 if is_value_parse_failure(ack.clickhouse_code, &ack.message) {
                     if let Some(t) = telemetry {
                         t.inc_delivery_ch_error(ChErrorClass::Permanent);
@@ -3637,6 +3723,14 @@ async fn deliver_entry<O: Outbox + ?Sized, E: Egress + ?Sized>(
                     t.inc_delivery_ch_error(ChErrorClass::Transient);
                 }
                 let delay = note_deferred_retry(observers, None, config, &delivery, "transient");
+                return EntryCompletion::Pending { retry_after: delay };
+            }
+            if is_non_partition_code_252(code, &message) {
+                if let Some(t) = telemetry {
+                    t.inc_delivery_ch_error(ChErrorClass::Backpressure);
+                }
+                delivery.set_error("too_many_parts_deferred_retry");
+                let delay = note_deferred_retry(observers, None, config, &delivery, "backpressure");
                 return EntryCompletion::Pending { retry_after: delay };
             }
             if is_value_parse_failure(code, &message) {
@@ -7270,6 +7364,335 @@ mod tests {
         );
         assert!(split_out.is_none());
         assert_eq!(outbox.dlq_entries().unwrap().len(), 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum TooManyPartsMockKind {
+        Backpressure,
+        PermanentErr,
+        PermanentAck,
+    }
+
+    struct TooManyPartsMock {
+        kind: TooManyPartsMockKind,
+        reason: &'static str,
+        fail_until: std::sync::Mutex<Option<std::time::Instant>>,
+        fail_calls_left: AtomicU64,
+        calls: AtomicU64,
+        timestamps: std::sync::Mutex<Vec<std::time::Instant>>,
+        sent_bodies: std::sync::Mutex<Vec<Bytes>>,
+        inserted_ids: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl TooManyPartsMock {
+        fn new(kind: TooManyPartsMockKind, reason: &'static str, fail_calls: u64) -> Self {
+            Self {
+                kind,
+                reason,
+                fail_until: std::sync::Mutex::new(None),
+                fail_calls_left: AtomicU64::new(fail_calls),
+                calls: AtomicU64::new(0),
+                timestamps: std::sync::Mutex::new(Vec::new()),
+                sent_bodies: std::sync::Mutex::new(Vec::new()),
+                inserted_ids: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Egress for TooManyPartsMock {
+        async fn send(&self, batch: EgressBatch) -> Result<rouse_core::DeliveryAck, EgressError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.timestamps
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
+            self.sent_bodies.lock().unwrap().push(batch.payload.clone());
+            let by_time = self
+                .fail_until
+                .lock()
+                .unwrap()
+                .is_some_and(|until| std::time::Instant::now() < until);
+            let by_count = self.fail_calls_left.load(Ordering::Relaxed) > 0;
+            if by_count {
+                self.fail_calls_left.fetch_sub(1, Ordering::Relaxed);
+            }
+            if by_time || by_count {
+                return match self.kind {
+                    TooManyPartsMockKind::Backpressure => Err(EgressError::Backpressure {
+                        retry_after: Duration::from_millis(1),
+                        reason: self.reason.to_owned(),
+                    }),
+                    TooManyPartsMockKind::PermanentErr => Err(EgressError::Permanent {
+                        http_status: Some(400),
+                        code: Some(252),
+                        message: self.reason.to_owned(),
+                    }),
+                    TooManyPartsMockKind::PermanentAck => Ok(rouse_core::DeliveryAck {
+                        batch_id: batch.metadata.batch_id,
+                        status: AckStatus::Permanent,
+                        rows_written: 0,
+                        http_status: Some(400),
+                        clickhouse_code: Some(252),
+                        message: self.reason.to_owned(),
+                    }),
+                };
+            }
+            let ids = parse_values_tuples_first_col(&batch.payload);
+            self.inserted_ids.lock().unwrap().extend(&ids);
+            Ok(rouse_core::DeliveryAck::delivered(
+                batch.metadata.batch_id,
+                ids.len() as u64,
+            ))
+        }
+    }
+
+    fn parse_values_tuples_first_col(body: &[u8]) -> Vec<usize> {
+        std::str::from_utf8(body)
+            .expect("utf8 Values")
+            .split("),(")
+            .map(|pair| {
+                let pair = pair.trim_matches(|c| c == '(' || c == ')');
+                pair.split_once(',')
+                    .expect("кортеж без запятой")
+                    .0
+                    .parse()
+                    .expect("числовой id")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn too_many_parts_252_never_splits_or_goes_to_dlq_in_unit_paths() {
+        const PARTS_TOTAL_MSG: &str = "Code: 252. DB::Exception: Too many parts (100006) in all partitions in total in table 'm_db.t_part252' (TOO_MANY_PARTS)";
+        const MERGES_MSG: &str = "Code: 252. DB::Exception: Too many parts (300). Merges are processing significantly slower than inserts";
+        const MORE_THAN_PARTS_MSG: &str =
+            "Code: 252. DB::Exception: Too many parts: more than 300 active parts in partition";
+
+        for (kind, reason) in [
+            (TooManyPartsMockKind::Backpressure, PARTS_TOTAL_MSG),
+            (TooManyPartsMockKind::Backpressure, MERGES_MSG),
+            (TooManyPartsMockKind::Backpressure, MORE_THAN_PARTS_MSG),
+            (TooManyPartsMockKind::PermanentErr, PARTS_TOTAL_MSG),
+            (TooManyPartsMockKind::PermanentAck, PARTS_TOTAL_MSG),
+        ] {
+            for is_merged in [false, true] {
+                let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+                let entries = if is_merged {
+                    let a = make_multirow_values_entry(BatchId::new(), 130, false);
+                    let mut b = make_multirow_values_entry(BatchId::new(), 120, false);
+                    b.sequence = a.sequence + 1;
+                    b.payload = Bytes::from(
+                        (130..250)
+                            .map(|k| format!("({k},{})", k % 120))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                    vec![a, b]
+                } else {
+                    vec![make_multirow_values_entry(BatchId::new(), 250, false)]
+                };
+                append_entries(&outbox, &entries).await;
+                let mock = Arc::new(TooManyPartsMock::new(kind, reason, 5));
+                let cancel = CancellationToken::new();
+                let stats = DeliveryStats::default();
+                let mut split_out = None;
+
+                if is_merged {
+                    let data = encode_values_group(&entries);
+                    let expected_sent = data.payload.clone();
+                    let completion = deliver_unit(
+                        &*outbox,
+                        &*mock,
+                        None,
+                        DeliverUnitBatch {
+                            entries: &entries,
+                            pre_encoded: Some(data),
+                            is_merged: true,
+                        },
+                        &test_delivery_config(),
+                        &cancel,
+                        test_observers(&stats),
+                        &mut split_out,
+                    )
+                    .await;
+                    assert!(
+                        matches!(completion, UnitCompletion::Pending { .. }),
+                        "merged {reason}: ожидался Pending без Fallback/DLQ, получено {completion:?}"
+                    );
+                    assert_eq!(
+                        mock.sent_bodies.lock().unwrap().as_slice(),
+                        [expected_sent],
+                        "merged корень повторяется целиком без разреза: {reason}"
+                    );
+                } else {
+                    let expected_sent = entries[0].payload.clone();
+                    let completion = deliver_entry(
+                        &*outbox,
+                        &*mock,
+                        None,
+                        entries[0].clone(),
+                        &test_delivery_config(),
+                        &cancel,
+                        test_observers(&stats),
+                    )
+                    .await;
+                    assert!(
+                        matches!(completion, EntryCompletion::Pending { .. }),
+                        "одиночный {reason}: ожидался Pending без DLQ, получено {completion:?}"
+                    );
+                    assert_eq!(
+                        mock.sent_bodies.lock().unwrap().as_slice(),
+                        [expected_sent],
+                        "run_row_split_252 не вызывался — срезов нет: {reason}"
+                    );
+                }
+
+                assert_eq!(
+                    mock.calls.load(Ordering::Relaxed),
+                    1,
+                    "никаких повторных/срезовых отправок за один цикл задачи: {reason}"
+                );
+                assert_eq!(stats.dlq(), 0);
+                assert_eq!(stats.delivered(), 0);
+                assert!(outbox.dlq_entries().unwrap().is_empty());
+                assert_eq!(
+                    outbox.checkpoint().await.unwrap().pending_count,
+                    entries.len() as u64
+                );
+            }
+        }
+
+        // Любой прочий Code 252 без лимита партиций INSERT-блока — тоже отложенный ретрай.
+        let other = TooManyPartsMock::new(
+            TooManyPartsMockKind::Backpressure,
+            "Code: 252. DB::Exception: TOO_MANY_PARTS",
+            1,
+        );
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 150, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+        let stats = DeliveryStats::default();
+        let completion = deliver_entry(
+            &*outbox,
+            &other,
+            None,
+            entry.clone(),
+            &test_delivery_config(),
+            &CancellationToken::new(),
+            test_observers(&stats),
+        )
+        .await;
+        assert!(matches!(completion, EntryCompletion::Pending { .. }));
+        assert_eq!(
+            other.sent_bodies.lock().unwrap().as_slice(),
+            [entry.payload]
+        );
+        assert!(outbox.dlq_entries().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_many_parts_252_loop_backoff_retries_without_dlq_and_delivers_once() {
+        let outbox = Arc::new(InMemoryOutbox::new(64 << 20));
+        let entry = make_multirow_values_entry(BatchId::new(), 240, false);
+        append_entries(&outbox, std::slice::from_ref(&entry)).await;
+
+        let mock = Arc::new(TooManyPartsMock::new(
+            TooManyPartsMockKind::Backpressure,
+            "Code: 252. DB::Exception: Too many parts (100006) in all partitions in total in table 'm_db.t_part252' (TOO_MANY_PARTS)",
+            0,
+        ));
+        *mock.fail_until.lock().unwrap() =
+            Some(std::time::Instant::now() + Duration::from_millis(600));
+
+        let cancel = CancellationToken::new();
+        let loop_ = DeliveryLoop::new(
+            outbox.clone(),
+            mock.clone(),
+            DeliveryConfig {
+                max_concurrency: 2,
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(100),
+                idle_poll_interval: Duration::from_millis(2),
+                compression: Compression::None,
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap()
+        .with_coalesce(crate::config::BatchingConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        let stats = loop_.stats();
+        let handle = tokio::spawn(loop_.run());
+
+        // В середине окна отказов 252 Too many parts: ни ack, ни DLQ, кадр ждёт в Outbox.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(stats.dlq(), 0, "во время отказа Too many parts нет DLQ");
+        assert_eq!(
+            stats.delivered(),
+            0,
+            "во время отказа нет преждевременного ack"
+        );
+        assert!(outbox.dlq_entries().unwrap().is_empty());
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 1);
+
+        // Ждём успешной доставки после «переваривания» частей CH.
+        let mut delivered_ok = false;
+        for _ in 0..300 {
+            if stats.delivered() == 1 {
+                delivered_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap();
+
+        assert!(
+            delivered_ok,
+            "кадр обязан доставиться после восстановления CH"
+        );
+        assert_eq!(
+            stats.delivered(),
+            1,
+            "подтверждение исходного кадра ровно один раз"
+        );
+        assert_eq!(stats.dlq(), 0);
+        assert!(outbox.dlq_entries().unwrap().is_empty());
+        assert_eq!(outbox.checkpoint().await.unwrap().pending_count, 0);
+
+        let bodies = mock.sent_bodies.lock().unwrap();
+        assert!(
+            bodies.len() >= 4,
+            "за окно отказа должно быть несколько повторных попыток: {}",
+            bodies.len()
+        );
+        assert!(
+            bodies.iter().all(|b| b == &entry.payload),
+            "каждая попытка отправляла исходный кадр целиком без row-split"
+        );
+        let mut inserted = mock.inserted_ids.lock().unwrap().clone();
+        inserted.sort_unstable();
+        assert_eq!(
+            inserted,
+            (0..240).collect::<Vec<_>>(),
+            "все строки вставлены ровно один раз (при стабильном dedup_token), без потерь"
+        );
+
+        let timestamps = mock.timestamps.lock().unwrap();
+        let gaps: Vec<Duration> = timestamps.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.len() >= 3,
+            "нужны интервалы повторов для проверки backoff"
+        );
+        assert!(
+            *gaps.last().unwrap() > gaps[0],
+            "экспоненциальный backoff должен расти: первый интервал {:?}, последний {:?}",
+            gaps[0],
+            gaps.last().unwrap()
+        );
     }
 
     /// Парсит значения первого столбца каждого кортежа `(id, p)` из тела `FORMAT Values`.
