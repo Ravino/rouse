@@ -453,6 +453,8 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                         }
                         revocation.complete(RevocationOutcome::Aborted);
                     } else {
+                        self.forget_revoked_dedup(&revocation.assignment.partitions)
+                            .await?;
                         self.handle_revocation(revocation).await;
                     }
                 }
@@ -1120,6 +1122,44 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
         }
     }
 
+    /// Сбрасывает диапазоны `kafka_dedup.log` для отозванных партиций перед освобождением назначения.
+    ///
+    /// Отзыв/переназначение возвращает чтение к committed offset брокера; записанные ранее в WAL
+    /// покрытые диапазоны могут уже не соответствовать содержимому лога после усечения хвоста
+    /// при жёстком падении брокера. Незакоммиченный хвост при перечитывании просто попадёт в WAL
+    /// повторно (идентичные микробатчи погасит `batch_id`-дедуп WAL), зато новые записи под
+    /// переиспользованными offsets никогда не будут молча пропущены до commit.
+    async fn forget_revoked_dedup(
+        &self,
+        partitions: &[KafkaPartition],
+    ) -> Result<(), KafkaSourceError> {
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        self.ensure_offset_index().await?;
+        let keys: Vec<OffsetKey> = partitions
+            .iter()
+            .map(|partition| OffsetKey {
+                group_id: self.config.group_id.clone(),
+                partition: partition.clone(),
+            })
+            .collect();
+        let slot = Arc::clone(&self.offsets);
+        tokio::task::spawn_blocking(move || -> Result<(), KafkaSourceError> {
+            let mut guard = slot
+                .lock()
+                .map_err(|_| Self::journal_err("блокировка индекса повреждена"))?;
+            let index = guard
+                .as_mut()
+                .ok_or_else(|| Self::journal_err("индекс не инициализирован"))?;
+            index
+                .forget_partitions(&keys)
+                .map_err(|err| Self::journal_err(err.to_string()))
+        })
+        .await
+        .map_err(|err| Self::journal_err(err.to_string()))?
+    }
+
     fn journal_err(message: impl Into<String>) -> KafkaSourceError {
         KafkaSourceError::Broker(format!("журнал дедупликации Kafka: {}", message.into()))
     }
@@ -1362,7 +1402,13 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
         for (partition, offset) in max_offsets {
             commits.push(KafkaCommitOffset::after_record(partition, offset)?);
         }
-        loop {
+        // Ограниченный бюджет попыток, как и у memory-маршрута: при 40-секундном outage брокера
+        // нельзя держать цикл событий в бесконечном ретрае commit — иначе `Revoked`/`Assigned`
+        // застревают в `event_tx`. Незакоммиченные offsets уже durably записаны в WAL/DLQ и
+        // будут перечитаны (дедуп по `kafka_dedup.log` не даст повторной записи в WAL), а commit
+        // любой следующей порции этой партиции продвинет позицию на брокере за обе.
+        const MAX_COMMIT_ATTEMPTS: u32 = 3;
+        for attempt in 0..MAX_COMMIT_ATTEMPTS {
             if self.cancel.is_cancelled() {
                 return Err(KafkaSourceError::Stopped);
             }
@@ -1393,11 +1439,22 @@ impl<S: KafkaSource> KafkaPullEngine<S> {
                     return Ok(());
                 }
                 Err(err) => {
-                    tracing::warn!(%err, "временная ошибка ручного commit offsets Kafka");
-                    self.sleep_retry().await;
+                    tracing::warn!(%err, attempt, "временная ошибка ручного commit offsets Kafka");
+                    if attempt + 1 < MAX_COMMIT_ATTEMPTS {
+                        let delay = self
+                            .config
+                            .retry_backoff
+                            .min(Duration::from_millis(50))
+                            .max(Duration::from_millis(5));
+                        tokio::select! {
+                            _ = self.cancel.cancelled() => return Err(KafkaSourceError::Stopped),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     async fn flush_wal_with_retry(&self) -> Result<(), KafkaSourceError> {
@@ -3030,6 +3087,271 @@ mod tests {
             .unwrap();
         assert!(matches!(result, Ok(()) | Err(KafkaSourceError::Stopped)));
         assert_eq!(stats.stale_generation_total(), 0);
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_broker_outage_commit_timeout_returns_to_events_and_does_not_lose_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        // Брокер недоступен для commit дольше окна outage: сотни неудачных попыток подряд.
+        source
+            .commit_failures_left
+            .store(1_000, std::sync::atomic::Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        let mut pull_cfg = KafkaPullConfig::new("db.events", "cg-outage", SchemaId(1));
+        pull_cfg.durability = Durability::GroupSync;
+        // Большой backoff: без bounded-бюджета попыток цикл событий завис бы на 30 с на попытку.
+        pull_cfg.retry_backoff = Duration::from_secs(30);
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            wal.clone(),
+            test_store(),
+            IngressConfig::default(),
+            pull_cfg,
+            cancel.clone(),
+        )
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        let assignment = KafkaAssignment {
+            generation: 1,
+            partitions: vec![record(0, b"").partition],
+        };
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
+            assignment.clone(),
+        )))
+        .unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"r0"}"#),
+            record(1, br#"{"id":2,"name":"r1"}"#),
+        ]))
+        .unwrap();
+
+        // Пока брокер недоступен: записи 0,1 durably в WAL, commit на брокер НЕ ушёл.
+        wait_until(|| {
+            source
+                .commit_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 3
+        })
+        .await;
+        assert!(source.committed.lock().unwrap().is_empty());
+
+        // Rebalance во время outage и возврат брокера: pipeline обязан дойти до Revoked и Assigned,
+        // а не застрять в бесконечном retry commit. Затем Kafka перечитывает с committed=0.
+        let (revocation, waiter) = KafkaRevocation::new(assignment.clone());
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(
+            revocation,
+        )))
+        .unwrap();
+        source
+            .commit_failures_left
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
+            assignment.clone(),
+        )))
+        .unwrap();
+        tx.send(KafkaSourceEvent::Records(vec![
+            record(0, br#"{"id":1,"name":"r0"}"#),
+            record(1, br#"{"id":2,"name":"r1"}"#),
+            record(2, br#"{"id":3,"name":"r2"}"#),
+            record(3, br#"{"id":4,"name":"r3"}"#),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+                .await
+                .expect("pipeline застрял в retry commit при outage брокера")
+                .unwrap(),
+            RevocationOutcome::Appended
+        );
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.next_offset == KafkaOffset(4))
+        })
+        .await;
+
+        // Все строки с id 1..=4 durably присутствуют в WAL до продвижения commit=4: после
+        // неудачного commit и Revoke незакоммиченные 0,1 перечитаны и могут дать повторную копию
+        // в WAL при сдвиге границ микробатча (at-least-once без потери), но не теряются.
+        let mut row_ids: Vec<u64> = Vec::new();
+        let entries = wal
+            .read(OutboxCursor::default(), ReadLimits::default())
+            .await
+            .unwrap();
+        for entry in entries {
+            let b = decode_arrow_ipc(&entry.payload).unwrap();
+            for row in 0..b.num_rows() {
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap();
+                row_ids.push(col.value(row));
+            }
+        }
+        row_ids.sort_unstable();
+        for expected_id in 1..=4u64 {
+            assert!(
+                row_ids.contains(&expected_id),
+                "строка id={expected_id} потеряна при outage брокера: {row_ids:?}"
+            );
+        }
+
+        cancel.cancel();
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_forgets_dedup_ranges_on_revoke_so_reused_offsets_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalOutbox::open(test_wal_config(dir.path())).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = Arc::new(MockSource::new(rx));
+        let cancel = CancellationToken::new();
+        let engine = KafkaPullEngine::from_snapshot(
+            Arc::clone(&source),
+            wal.clone(),
+            test_store(),
+            IngressConfig::default(),
+            KafkaPullConfig::new("db.events", "cg-reuse", SchemaId(1)),
+            cancel.clone(),
+        )
+        .unwrap();
+        let handle = tokio::spawn(async move { engine.run().await });
+        let assignment = KafkaAssignment {
+            generation: 1,
+            partitions: vec![record(0, b"").partition],
+        };
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
+            assignment.clone(),
+        )))
+        .unwrap();
+        // 0..5 пишутся в WAL и коммитятся; 5..9 пишутся в WAL, но commit недоступен.
+        tx.send(KafkaSourceEvent::Records(
+            (0..5)
+                .map(|i| {
+                    record(
+                        i,
+                        format!(r#"{{"id":{},"name":"old{i}"}}"#, 10 + i).as_bytes(),
+                    )
+                })
+                .collect(),
+        ))
+        .unwrap();
+        wait_until(|| !source.committed.lock().unwrap().is_empty()).await;
+
+        source
+            .commit_failures_left
+            .store(10, std::sync::atomic::Ordering::Relaxed);
+        tx.send(KafkaSourceEvent::Records(
+            (5..9)
+                .map(|i| {
+                    record(
+                        i,
+                        format!(r#"{{"id":{},"name":"tail{i}"}}"#, 10 + i).as_bytes(),
+                    )
+                })
+                .collect(),
+        ))
+        .unwrap();
+        wait_until(|| {
+            source
+                .commit_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 4
+        })
+        .await;
+
+        // Отзыв партиций: offsets 5..9 на брокере НЕ закоммичены.
+        let (revocation, waiter) = KafkaRevocation::new(assignment.clone());
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Revoked(
+            revocation,
+        )))
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+                .await
+                .unwrap()
+                .unwrap(),
+            RevocationOutcome::Appended
+        );
+
+        // Брокер перезапустился и при восстановлении лога усечал хвост 5..9; новые сообщения
+        // производителя заняли ТЕ ЖЕ offsets 5..8 с НОВЫМ содержимым (id 100..103).
+        source
+            .commit_failures_left
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        tx.send(KafkaSourceEvent::Rebalance(RebalanceEvent::Assigned(
+            assignment.clone(),
+        )))
+        .unwrap();
+        tx.send(KafkaSourceEvent::Records(
+            (5..9)
+                .map(|i| {
+                    record(
+                        i,
+                        format!(r#"{{"id":{},"name":"new{i}"}}"#, 100 + (i - 5)).as_bytes(),
+                    )
+                })
+                .chain(std::iter::once(record(
+                    9,
+                    br#"{"id":104,"name":"new-next"}"#,
+                )))
+                .collect(),
+        ))
+        .unwrap();
+
+        wait_until(|| {
+            source
+                .committed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.next_offset == KafkaOffset(10))
+        })
+        .await;
+
+        let mut ids: Vec<u64> = Vec::new();
+        let mut cursor = OutboxCursor::default();
+        loop {
+            let page = wal.read(cursor, ReadLimits::default()).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor.from_sequence = page.last().unwrap().sequence + 1;
+            for entry in page {
+                let b = decode_arrow_ipc(&entry.payload).unwrap();
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap();
+                for row in 0..b.num_rows() {
+                    ids.push(col.value(row));
+                }
+            }
+        }
+        ids.sort_unstable();
+        for expected_id in 100..=104u64 {
+            assert!(
+                ids.contains(&expected_id),
+                "новое сообщение id={expected_id} под переиспользованным offset пропущено: {ids:?}"
+            );
+        }
+
+        cancel.cancel();
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         wal.shutdown().await.unwrap();
     }
 

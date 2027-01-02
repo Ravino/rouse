@@ -42,7 +42,6 @@ pub(crate) enum ContextRebalance {
 /// Абстракция consumer для тестирования actor без живого брокера.
 pub(crate) trait ConsumerBackend: Send + Sync + 'static {
     fn subscribe(&self, topics: &[&str]) -> Result<(), KafkaSourceError>;
-    fn incremental_unassign(&self, partitions: &[KafkaPartition]) -> Result<(), KafkaSourceError>;
     fn unassign_all(&self) -> Result<(), KafkaSourceError>;
     fn pause(&self, partitions: &[KafkaPartition]) -> Result<(), KafkaSourceError>;
     fn resume(&self, partitions: &[KafkaPartition]) -> Result<(), KafkaSourceError>;
@@ -100,7 +99,7 @@ struct RdkafkaContextInner {
     source_slot: Option<SourceHandle>,
 }
 
-/// Контекст consumer с ручным commit offsets и отложенным cooperative unassign.
+/// Контекст consumer с ручным commit offsets и синхронным cooperative unassign в rebalance-callback.
 #[derive(Clone)]
 pub(crate) struct RdkafkaContext {
     inner: Arc<RdkafkaContextInner>,
@@ -251,13 +250,26 @@ impl ConsumerContext for RdkafkaContext {
                 if self.inner.cancel.is_cancelled() {
                     // Источник останавливается: немедленно подтверждаем unassign,
                     // чтобы rd_kafka_consumer_close не ждал решения уже остановленного actor.
-                    let _ = base_consumer.incremental_unassign(tpl);
+                    if self.inner.cooperative {
+                        let _ = base_consumer.incremental_unassign(tpl);
+                    } else {
+                        let _ = base_consumer.unassign();
+                    }
                     return;
                 }
-                // Останавливаем выборку с отзываемых партиций сразу, но НЕ вызываем
-                // incremental_unassign до решения агента через KafkaRevocation::complete.
-                if let Err(error) = base_consumer.pause(tpl) {
-                    tracing::warn!(%error, "не удалось приостановить отзываемые партиции");
+                // Unassign выполняется синхронно внутри rebalance-callback (как требует контракт
+                // librdkafka и делает штатный rdkafka `ConsumerContext::rebalance`). Отложенный
+                // unassign после ответа pipeline приводил к тому, что партиция переназначалась в C
+                // без сброса позиции чтения: записи из буферов actor отбрасывались, а librdkafka
+                // продолжал выборку со своей уже продвинутой позиции (пропуская offsets, которые
+                // затем перекрывались commit после записи более поздней порции в WAL).
+                let unassign_res = if self.inner.cooperative {
+                    base_consumer.incremental_unassign(tpl)
+                } else {
+                    base_consumer.unassign()
+                };
+                if let Err(error) = unassign_res {
+                    tracing::warn!(%error, "не удалось снять отзываемые партиции в rebalance-callback");
                 }
                 if let Ok(partitions) = tpl_partitions(tpl)
                     && !partitions.is_empty()
@@ -274,6 +286,28 @@ impl ConsumerContext for RdkafkaContext {
                 }
             }
             _ => {
+                // Ошибочный rebalance (UNKNOWN_MEMBER_ID, REBALANCE_IN_PROGRESS, истечение сессии
+                // и т.п.): librdkafka ожидает освобождения локального назначения. Снимаем ВСЁ
+                // назначение синхронно, чтобы ни одна партиция не продолжила фетч с старой позиции,
+                // но НЕ останавливаем источник — librdkafka сам перезайдёт в группу через poll.
+                let current = base_consumer.assignment();
+                if let Ok(current_tpl) = &current {
+                    let unassign_res = if self.inner.cooperative {
+                        if current_tpl.elements().is_empty() {
+                            Ok(())
+                        } else {
+                            base_consumer.incremental_unassign(current_tpl)
+                        }
+                    } else {
+                        base_consumer.unassign()
+                    };
+                    if let Err(error) = unassign_res {
+                        tracing::warn!(%error, "не удалось снять назначение при ошибке rebalance");
+                    }
+                }
+                if let Ok(mut assigned_since) = self.inner.assigned_since.lock() {
+                    assigned_since.clear();
+                }
                 let code: rdkafka::error::RDKafkaErrorCode = err.into();
                 let message = format!("ошибка rebalance: {code}");
                 let _ = self
@@ -572,16 +606,6 @@ fn convert_message(msg: &BorrowedMessage<'_>) -> crate::kafka::KafkaRecord {
 impl ConsumerBackend for RdkafkaBackend {
     fn subscribe(&self, topics: &[&str]) -> Result<(), KafkaSourceError> {
         self.consumer()?.subscribe(topics).map_err(map_kafka_err)
-    }
-
-    fn incremental_unassign(&self, partitions: &[KafkaPartition]) -> Result<(), KafkaSourceError> {
-        if self.cooperative {
-            self.consumer()?
-                .incremental_unassign(&to_tpl(partitions)?)
-                .map_err(map_kafka_err)
-        } else {
-            self.consumer()?.unassign().map_err(map_kafka_err)
-        }
     }
 
     fn unassign_all(&self) -> Result<(), KafkaSourceError> {
@@ -1038,5 +1062,95 @@ mod tests {
             out.contains("rouse_kafka_statistics_total{result=\"decode_error\"} 1\n"),
             "{out}"
         );
+    }
+
+    fn local_test_consumer(
+        cooperative: bool,
+        group_id: &str,
+    ) -> (
+        Arc<BaseConsumer<RdkafkaContext>>,
+        RdkafkaContext,
+        mpsc::UnboundedReceiver<ContextRebalance>,
+    ) {
+        let mut cfg = ClientConfig::new();
+        cfg.set("bootstrap.servers", "127.0.0.1:1")
+            .set("group.id", group_id)
+            .set("enable.auto.commit", "false")
+            .set("session.timeout.ms", "15000")
+            .set(
+                "partition.assignment.strategy",
+                if cooperative {
+                    "cooperative-sticky"
+                } else {
+                    "range"
+                },
+            );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let context = RdkafkaContext::new(tx, cooperative, CancellationToken::new(), None);
+        let consumer: BaseConsumer<RdkafkaContext> =
+            BaseConsumer::from_config_and_context(&cfg, context.clone()).unwrap();
+        (Arc::new(consumer), context, rx)
+    }
+
+    #[test]
+    fn rebalance_revoke_unassigns_synchronously_in_callback_both_modes() {
+        for cooperative in [true, false] {
+            let (consumer, context, mut rx) =
+                local_test_consumer(cooperative, &format!("revoke-cb-{cooperative}"));
+            let mut tpl = TopicPartitionList::new();
+            tpl.add_partition_offset("events", 0, Offset::Invalid)
+                .unwrap();
+            tpl.add_partition_offset("events", 1, Offset::Invalid)
+                .unwrap();
+            let assigned = if cooperative {
+                consumer.incremental_assign(&tpl)
+            } else {
+                consumer.assign(&tpl)
+            };
+            assert!(
+                assigned.is_ok(),
+                "локальный assign должен пройти: {assigned:?}"
+            );
+            assert_eq!(consumer.assignment().unwrap().elements().len(), 2);
+
+            context.rebalance(
+                &consumer,
+                RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS,
+                &mut tpl.clone(),
+            );
+
+            assert!(
+                consumer.assignment().unwrap().elements().is_empty(),
+                "rebalance callback обязан сразу снять партиции в C (cooperative={cooperative}), \
+                 иначе повторный assign продолжит фетч со старой позиции мимо committed offset"
+            );
+            match rx.try_recv() {
+                Ok(ContextRebalance::Revoke(parts)) => assert_eq!(parts.len(), 2),
+                other => panic!("ожидался ContextRebalance::Revoke, получено {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rebalance_group_error_unassigns_in_callback_without_losing_liveness() {
+        let (consumer, context, mut rx) = local_test_consumer(false, "lost-cb-test");
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset("events", 0, Offset::Invalid)
+            .unwrap();
+        consumer.assign(&tpl).unwrap();
+        assert_eq!(consumer.assignment().unwrap().elements().len(), 1);
+
+        context.rebalance(
+            &consumer,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_MEMBER_ID,
+            &mut tpl,
+        );
+
+        assert!(
+            consumer.assignment().unwrap().elements().is_empty(),
+            "при ошибочном rebalance локальное назначение в C должно быть снято"
+        );
+        assert!(matches!(rx.try_recv(), Ok(ContextRebalance::Lost(_))));
+        assert!(!context.inner.cancel.is_cancelled());
     }
 }

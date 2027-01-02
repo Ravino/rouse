@@ -184,6 +184,29 @@ impl KafkaOffsetIndex {
         Ok(())
     }
 
+    /// Забывает диапазоны указанных партиций этого `group_id` (под общей блокировкой, с атомарной
+    /// перезаписью журнала).
+    ///
+    /// Вызывается при `Revoke` партиций: после отзыва и повторного назначения consumer читает
+    /// с committed offset на брокере. Если брокер при жёстком рестарте усечал хвост лога и
+    /// переиспользовал offsets под НОВЫЕ сообщения, старые диапазоны дедупликации ошибочно
+    /// отбрасывали бы эти новые записи как «уже записанные в WAL». Сброс на `Revoke` сохраняет
+    /// дедупликацию внутри поколения чтения (и между рестартами без отзыва), устраняя пропуск.
+    pub fn forget_partitions(&mut self, keys: &[OffsetKey]) -> std::io::Result<()> {
+        let _lock = lock_journal(&self.dir)?;
+        self.refresh_locked()?;
+        let mut removed = false;
+        for key in keys {
+            if self.ranges.remove(key).is_some() {
+                removed = true;
+            }
+        }
+        if removed {
+            self.compact_locked()?;
+        }
+        Ok(())
+    }
+
     /// Переоткрывает актуальный `kafka_dedup.log` и сливает хвост, дописанный другими движками.
     ///
     /// После атомарной компактификации соседним движком прежний FD указывает на отвязанный inode,
@@ -712,5 +735,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forget_partitions_clears_only_selected_group_and_refreshes_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx1 = KafkaOffsetIndex::open(dir.path(), true).unwrap();
+        let other_key = OffsetKey {
+            group_id: "cg-other".to_owned(),
+            partition: KafkaPartition {
+                topic: "events".to_owned(),
+                partition: 0,
+            },
+        };
+        idx1.mark_durable_batch([(key(0), 0, 10), (key(1), 0, 10), (other_key.clone(), 0, 10)])
+            .unwrap();
+        let mut idx2 = KafkaOffsetIndex::open(dir.path(), true).unwrap();
+        assert!(idx2.contains(&key(0), 5));
+
+        idx1.forget_partitions(std::slice::from_ref(&key(0)))
+            .unwrap();
+        assert!(!idx1.contains(&key(0), 5));
+        assert!(idx1.contains(&key(1), 5));
+        assert!(idx1.contains(&other_key, 5));
+
+        // Соседний handle перечитывает атомарно заменённый файл и продолжает писать в новый inode.
+        idx2.refresh().unwrap();
+        assert!(!idx2.contains(&key(0), 5));
+        assert!(idx2.contains(&key(1), 5));
+        idx2.mark_durable_batch([(key(0), 0, 4)]).unwrap();
+        idx1.refresh().unwrap();
+        assert!(idx1.contains(&key(0), 3));
+        assert!(!idx1.contains(&key(0), 4));
     }
 }
